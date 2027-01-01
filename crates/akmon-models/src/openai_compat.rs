@@ -615,7 +615,8 @@ fn apply_openai_sse_line(
 ) -> Result<Vec<StreamEvent>, ModelError> {
     let mut out: Vec<StreamEvent> = Vec::new();
 
-    if let Some(u) = v.get("usage") {
+    // With `include_usage`, every chunk before the last carries `"usage": null`.
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
         *usage_acc = Some(usage_report_from_openai_json(u));
     }
 
@@ -689,9 +690,6 @@ fn apply_openai_sse_line(
                     arguments,
                 });
             }
-        }
-        if let Some(snap) = usage_acc.clone() {
-            out.push(StreamEvent::UsageReport(snap));
         }
         out.push(StreamEvent::Done {
             stop_reason: stop,
@@ -785,6 +783,38 @@ fn openai_post_request(inner: &OpenAiCompatInner, body: &Value) -> reqwest::Requ
         }
     }
     req.json(body)
+}
+
+/// How long to wait, after the model finished, for a server that neither sends usage nor ends the
+/// stream.
+const TRAILING_USAGE_WAIT: Duration = Duration::from_secs(3);
+
+/// Reads the rest of a finished stream for its token usage.
+///
+/// OpenAI and most compatible servers send usage in one more chunk with empty `choices`, after the
+/// chunk that carries `finish_reason`. The answer is already complete here, so a stream that fails,
+/// stalls or ends only means that the usage is unknown.
+async fn read_trailing_usage<S>(
+    buf: &mut String,
+    stream: &mut S,
+    wait: Duration,
+) -> Option<UsageReport>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    let read = async {
+        while let Ok(Some(block)) = read_next_sse_event(buf, stream).await {
+            // `[DONE]` and a malformed block both end the search.
+            let Ok(Some(chunk)) = sse_block_to_json(&block) else {
+                return None;
+            };
+            if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+                return Some(usage_report_from_openai_json(usage));
+            }
+        }
+        None
+    };
+    tokio::time::timeout(wait, read).await.ok().flatten()
 }
 
 async fn run_openai_stream(
@@ -1073,8 +1103,6 @@ async fn run_openai_stream(
 
         let mut tools: BTreeMap<u32, ToolPart> = BTreeMap::new();
         let mut usage_acc: Option<UsageReport> = None;
-        // Sent only after the attempt is recorded: the journaling wrapper closes the provider call
-        // as soon as it sees `Done`, and an attempt recorded later would be lost.
         let mut final_done: Option<StreamEvent> = None;
         let mut pending = Some(first);
         loop {
@@ -1113,33 +1141,8 @@ async fn run_openai_stream(
 
             let v = match sse_block_to_json(&block) {
                 Ok(Some(x)) => x,
+                // `[DONE]`
                 Ok(None) => {
-                    if final_done.is_none() {
-                        if let Some(snap) = usage_acc.clone() {
-                            let usage_ev = StreamEvent::UsageReport(snap);
-                            if let Some(obs) = observer.as_ref()
-                                && let Ok(bytes) =
-                                    canonical_cbor_bytes(&StreamChunkRecord::from(&usage_ev))
-                                && let Ok(hash) = obs.put_object(&bytes)
-                            {
-                                chunk_hashes.push(hash);
-                            }
-                            let _ = tx.send(Ok(usage_ev)).await;
-                        }
-                        let done_ev = StreamEvent::Done {
-                            stop_reason: StopReason::EndTurn,
-                            tool_calls: vec![],
-                        };
-                        if let Some(obs) = observer.as_ref()
-                            && let Ok(bytes) =
-                                canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
-                            && let Ok(hash) = obs.put_object(&bytes)
-                        {
-                            chunk_hashes.push(hash);
-                        }
-                        response_synth.accumulate(&done_ev);
-                        final_done = Some(done_ev);
-                    }
                     break;
                 }
                 Err(e) => {
@@ -1199,6 +1202,11 @@ async fn run_openai_stream(
             };
 
             for ev in events {
+                // Recorded below, after the usage that may still follow it on the wire.
+                if matches!(ev, StreamEvent::Done { .. }) {
+                    final_done = Some(ev);
+                    break;
+                }
                 if let Some(obs) = observer.as_ref()
                     && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&ev))
                     && let Ok(hash) = obs.put_object(&bytes)
@@ -1206,10 +1214,6 @@ async fn run_openai_stream(
                     chunk_hashes.push(hash);
                 }
                 response_synth.accumulate(&ev);
-                if matches!(ev, StreamEvent::Done { .. }) {
-                    final_done = Some(ev);
-                    break;
-                }
                 if tx.send(Ok(ev)).await.is_err() {
                     return;
                 }
@@ -1219,29 +1223,25 @@ async fn run_openai_stream(
             }
         }
 
-        if final_done.is_none() {
-            if let Some(snap) = usage_acc {
-                let usage_ev = StreamEvent::UsageReport(snap);
-                if let Some(obs) = observer.as_ref()
-                    && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&usage_ev))
-                    && let Ok(hash) = obs.put_object(&bytes)
-                {
-                    chunk_hashes.push(hash);
-                }
-                let _ = tx.send(Ok(usage_ev)).await;
-            }
-            let done_ev = StreamEvent::Done {
-                stop_reason: StopReason::EndTurn,
-                tool_calls: vec![],
-            };
+        if final_done.is_some() && usage_acc.is_none() {
+            usage_acc = read_trailing_usage(&mut buf, &mut byte_stream, TRAILING_USAGE_WAIT).await;
+        }
+        let done_ev = final_done.unwrap_or(StreamEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            tool_calls: vec![],
+        });
+        let usage_ev = usage_acc.map(StreamEvent::UsageReport);
+        for ev in usage_ev.iter().chain([&done_ev]) {
             if let Some(obs) = observer.as_ref()
-                && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
+                && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(ev))
                 && let Ok(hash) = obs.put_object(&bytes)
             {
                 chunk_hashes.push(hash);
             }
-            response_synth.accumulate(&done_ev);
-            final_done = Some(done_ev);
+            response_synth.accumulate(ev);
+        }
+        if let Some(usage_ev) = usage_ev {
+            let _ = tx.send(Ok(usage_ev)).await;
         }
 
         if let Some(request_hash) = request_hash
@@ -1276,9 +1276,9 @@ async fn run_openai_stream(
                 error_message: None,
             });
         }
-        if let Some(done_ev) = final_done {
-            let _ = tx.send(Ok(done_ev)).await;
-        }
+        // Last, because the journaling wrapper closes the provider call as soon as it sees `Done`;
+        // an attempt recorded later would be lost.
+        let _ = tx.send(Ok(done_ev)).await;
         return;
     }
 }
@@ -1494,6 +1494,23 @@ mod tests {
         });
         let ev2 = apply_openai_sse_line(&v2, &mut tools, &mut usage).expect("ok");
         assert!(ev2.iter().any(|e| matches!(e, StreamEvent::Done { stop_reason, .. } if *stop_reason == StopReason::ToolUse)));
+    }
+
+    #[test]
+    fn null_usage_is_not_a_report() {
+        let mut usage = None;
+        let v = json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": null});
+        apply_openai_sse_line(&v, &mut BTreeMap::new(), &mut usage).expect("ok");
+        assert_eq!(usage, None);
+    }
+
+    /// A server that keeps the connection open after the answer must not stall the turn.
+    #[tokio::test]
+    async fn trailing_usage_wait_is_bounded() {
+        let mut silent = futures::stream::pending::<Result<Bytes, reqwest::Error>>();
+        let wait = Duration::from_millis(20);
+        let usage = read_trailing_usage(&mut String::new(), &mut silent, wait).await;
+        assert_eq!(usage, None);
     }
 
     #[test]

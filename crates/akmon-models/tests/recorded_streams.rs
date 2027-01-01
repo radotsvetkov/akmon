@@ -110,6 +110,29 @@ async fn openai_usage_is_recorded_with_its_value_and_the_attempt_is_never_lost()
     }
 }
 
+/// OpenAI's own form: null usage until a last chunk that has no choices.
+#[tokio::test]
+async fn openai_usage_after_the_finish_chunk_is_recorded() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (server, _mock) = server_with("/chat/completions", body).await;
+    let backend = OpenAiCompatBackend::custom(server.url(), "k".into(), "gpt-4o".into());
+    let (attempts, chunks) = record(Arc::new(backend)).await;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, AttemptStatus::Success);
+    let usage = recorded_usage(&chunks).expect("usage value");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+    let kinds: Vec<&str> = chunks.iter().map(|c| c.kind.as_str()).collect();
+    assert!(
+        kinds.ends_with(&["text_delta", "usage_report", "done"]),
+        "{kinds:?}"
+    );
+}
+
 #[tokio::test]
 async fn anthropic_usage_is_recorded_with_its_value() {
     let body = concat!(
