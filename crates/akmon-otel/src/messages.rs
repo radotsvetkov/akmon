@@ -10,6 +10,8 @@ use crate::json_text::parse_lenient;
 use crate::legacy;
 use crate::semconv;
 use serde_json::{Map, Value};
+use std::cell::Cell;
+use std::collections::HashSet;
 
 /// Where a message records which call a tool response answers, in the provider form.
 const TOOL_CALL_ID_FIELD: &str = "tool_call_id";
@@ -42,6 +44,44 @@ pub(crate) struct Message {
 pub(crate) struct Cursor {
     message: usize,
     part: usize,
+}
+
+/// How many message parts one import may compare before it stops searching. A trace can repeat its
+/// content so that every copy would be compared with every message; real ones need far less.
+const MAX_COMPARISONS: u64 = 50_000_000;
+
+/// The comparisons an import has left. Without any, a value counts as not found and is reported,
+/// because a repetition does less harm than a loss.
+#[derive(Debug)]
+pub(crate) struct Effort(Cell<u64>);
+
+impl Default for Effort {
+    fn default() -> Self {
+        Self(Cell::new(MAX_COMPARISONS))
+    }
+}
+
+impl Effort {
+    /// Uses up one comparison; false when there is none left.
+    fn spend(&self) -> bool {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(1));
+        left > 0
+    }
+}
+
+/// The finish reasons recorded as metadata of a call.
+#[derive(Debug, Default)]
+pub(crate) struct FinishReasons(HashSet<String>);
+
+impl FinishReasons {
+    pub(crate) fn of<'a>(reasons: impl Iterator<Item = &'a str>) -> Self {
+        Self(reasons.map(|r| spelled(r).to_owned()).collect())
+    }
+
+    pub(crate) fn contain(&self, reason: &str) -> bool {
+        self.0.contains(spelled(reason))
+    }
 }
 
 impl Message {
@@ -121,14 +161,23 @@ impl Message {
 
     /// True when `sealed` holds all of this message from part `start` on. Returns the
     /// position after the last part found.
-    fn within(&self, sealed: &Self, start: usize, finish_reasons: &[String]) -> Option<usize> {
+    fn within(
+        &self,
+        sealed: &Self,
+        start: usize,
+        finish_reasons: &FinishReasons,
+        effort: &Effort,
+    ) -> Option<usize> {
+        if !effort.spend() {
+            return None;
+        }
         let rest_kept = self
             .rest
             .iter()
             .all(|(key, value)| sealed.rest.get(key) == Some(value));
         let finish_kept = self.finish_reason().is_none_or(|reason| {
             sealed.finish_reason().map_or_else(
-                || has_finish_reason(finish_reasons, reason),
+                || finish_reasons.contain(reason),
                 |kept| same_finish_reason(kept, reason),
             )
         });
@@ -138,7 +187,11 @@ impl Message {
         let mut next = start;
         for part in &self.parts {
             let later = sealed.parts.get(next..)?;
-            next += later.iter().position(|kept| part_within(part, kept))? + 1;
+            let found = |kept: &Value| !effort.spend() || part_within(part, kept);
+            next += later.iter().position(found)? + 1;
+            if effort.0.get() == 0 {
+                return None;
+            }
         }
         Some(next)
     }
@@ -168,7 +221,8 @@ pub(crate) fn find<'a>(
     message: &Message,
     sealed: &'a [Message],
     cursor: &mut Cursor,
-    finish_reasons: &[String],
+    finish_reasons: &FinishReasons,
+    effort: &Effort,
 ) -> Option<&'a Message> {
     for (index, candidate) in sealed.iter().enumerate().skip(cursor.message) {
         let start = if index == cursor.message {
@@ -176,7 +230,7 @@ pub(crate) fn find<'a>(
         } else {
             0
         };
-        if let Some(part) = message.within(candidate, start, finish_reasons) {
+        if let Some(part) = message.within(candidate, start, finish_reasons, effort) {
             *cursor = if message.parts.is_empty() {
                 Cursor {
                     message: index + 1,
@@ -194,18 +248,16 @@ pub(crate) fn find<'a>(
     None
 }
 
-/// True when the reason is among `known`.
-pub(crate) fn has_finish_reason(known: &[String], reason: &str) -> bool {
-    known.iter().any(|k| same_finish_reason(k, reason))
+pub(crate) fn same_finish_reason(a: &str, b: &str) -> bool {
+    spelled(a) == spelled(b)
 }
 
 /// The message events spell one reason `tool_calls`, the structured form `tool_call`.
-pub(crate) fn same_finish_reason(a: &str, b: &str) -> bool {
-    let spelled = |reason| match reason {
+fn spelled(reason: &str) -> &str {
+    match reason {
         "tool_calls" => "tool_call",
         other => other,
-    };
-    spelled(a) == spelled(b)
+    }
 }
 
 fn is_known_role(role: &str) -> bool {
@@ -338,10 +390,11 @@ mod tests {
 
     fn covered(sealed: &Value, source: &Value) -> bool {
         let sealed = read_list(sealed, None);
+        let (reasons, effort) = (FinishReasons::default(), Effort::default());
         let mut cursor = Cursor::default();
         read_list(source, None)
             .iter()
-            .all(|message| find(message, &sealed, &mut cursor, &[]).is_some())
+            .all(|message| find(message, &sealed, &mut cursor, &reasons, &effort).is_some())
     }
 
     #[test]

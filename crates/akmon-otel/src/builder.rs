@@ -7,6 +7,7 @@ use crate::calls::{
 };
 use crate::content::{self, ContentSources, Slot, SpanContent, assistant_contents};
 use crate::coverage::{Sealed, missing_content, unrecorded_items};
+use crate::messages::Effort;
 use crate::objects::{metadata_envelope_bytes, real_content_bytes, tool_error_bytes};
 use crate::otlp::NormalizedSpan;
 use crate::semconv::{self, CaptureLevel, Operation};
@@ -93,6 +94,8 @@ pub(crate) struct Builder {
     pub(crate) window: Option<SpanTimes>,
     /// Size budget shared by all metadata of the config object.
     pub(crate) budget: Budget,
+    /// Comparisons left for finding content that is missing from the objects.
+    effort: Effort,
     definition_index: HashMap<String, usize>,
     /// The previous provider span's input history (for trailing-user detection).
     prev_input: Vec<Value>,
@@ -374,7 +377,7 @@ impl Builder {
         let sequence = self.events.len() + 1;
         for span in spans {
             self.stats.unrecorded_items += unrecorded_items(span);
-            let missing = missing_content(span, sealed);
+            let missing = missing_content(span, sealed, &self.effort);
             metadata.extend(missing.metadata);
             for variant in missing.variants {
                 let omitted = (self.variants.omitted, self.budget.omitted);

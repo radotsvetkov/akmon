@@ -57,6 +57,36 @@ pub(crate) fn is_fragment_of(cut: &str, whole: &str) -> bool {
     cut.len() < whole.len() && whole.starts_with(without_cut_marker(cut)) && looks_cut_off(cut)
 }
 
+/// Most texts that begin like a cut-off one which are looked at.
+const MAX_CANDIDATES: usize = 1_000;
+
+/// Recorded texts, sorted so that those with a common beginning are next to each other.
+pub(crate) struct Texts<'a>(Vec<&'a str>);
+
+impl<'a> Texts<'a> {
+    pub(crate) fn new(texts: impl Iterator<Item = &'a str>) -> Self {
+        let mut texts: Vec<&str> = texts.collect();
+        texts.sort_unstable();
+        texts.dedup();
+        Self(texts)
+    }
+
+    /// True when `cut` is the beginning of one of the texts, cut off.
+    pub(crate) fn hold_more_than(&self, cut: &str) -> bool {
+        if !looks_cut_off(cut) {
+            return false;
+        }
+        let beginning = without_cut_marker(cut);
+        let first = self.0.partition_point(|text| *text < beginning);
+        self.0
+            .iter()
+            .skip(first)
+            .take(MAX_CANDIDATES)
+            .take_while(|text| text.starts_with(beginning))
+            .any(|text| text.len() > cut.len())
+    }
+}
+
 /// The text without trailing whitespace and truncation marker.
 fn without_cut_marker(raw: &str) -> &str {
     let raw = raw.trim_end();

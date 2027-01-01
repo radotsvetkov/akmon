@@ -397,9 +397,12 @@ pub(crate) fn tool_attr<'a>(
         ..ContentSources::default()
     };
     let mut best = (span.attributes.get(key), on_span);
+    let mut best_state = read_tool_value(best.0).state;
     for event in span.events_named(semconv::EVENT_INFERENCE_DETAILS) {
         let value = event.attributes.get(key);
-        if read_tool_value(value).state > read_tool_value(best.0).state {
+        let state = read_tool_value(value).state;
+        if state > best_state {
+            best_state = state;
             let source = ContentSources {
                 details_event: true,
                 log_records: event.from_log,

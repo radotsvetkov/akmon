@@ -26,6 +26,7 @@ use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv;
 use crate::value::AnyValue;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 /// The structured equivalents of a span's legacy message bodies.
 #[derive(Debug, Default)]
@@ -77,6 +78,8 @@ pub(crate) struct Routed<'a> {
     pub(crate) is_output: bool,
     /// The position among the choices of the call.
     pub(crate) rank: usize,
+    /// How many earlier events of the span have the same name.
+    pub(crate) occurrence: usize,
 }
 
 /// The message events of one source (the span, or the log records joined to it), in
@@ -86,35 +89,47 @@ pub(crate) fn routed_events(
     failed: bool,
     from_log: bool,
 ) -> Vec<Routed<'_>> {
-    let (mut choices, history): (Vec<&NormalizedEvent>, Vec<&NormalizedEvent>) = span
-        .events
-        .iter()
-        .filter(|e| {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let numbered = span.events.iter().map(|event| {
+        let count = seen.entry(event.name.as_str()).or_default();
+        *count += 1;
+        (event, *count - 1)
+    });
+    let (mut choices, history): (Vec<(&NormalizedEvent, usize)>, Vec<_>) = numbered
+        .filter(|(e, _)| {
             e.from_log == from_log && semconv::SUPPORTED_LEGACY_EVENTS.contains(&e.name.as_str())
         })
-        .partition(|e| e.name == semconv::EVENT_CHOICE);
-    choices.sort_by_key(|e| e.attr_i64(semconv::BODY_INDEX).unwrap_or(0));
+        .partition(|(e, _)| e.name == semconv::EVENT_CHOICE);
+    choices.sort_by_key(|(e, _)| e.attr_i64(semconv::BODY_INDEX).unwrap_or(0));
     let has_choice = span.events_named(semconv::EVENT_CHOICE).next().is_some();
     let response = history
         .iter()
-        .rposition(|e| e.name != semconv::EVENT_SYSTEM_MESSAGE)
+        .rposition(|(e, _)| e.name != semconv::EVENT_SYSTEM_MESSAGE)
         .filter(|&last| {
             !has_choice
                 && !failed
                 && history
                     .get(last)
-                    .is_some_and(|e| e.name == semconv::EVENT_ASSISTANT_MESSAGE)
+                    .is_some_and(|(e, _)| e.name == semconv::EVENT_ASSISTANT_MESSAGE)
         });
-    let history = history.into_iter().enumerate().map(|(i, event)| Routed {
-        event,
-        is_output: response == Some(i),
-        rank: 0,
-    });
-    let choices = choices.into_iter().enumerate().map(|(rank, event)| Routed {
-        event,
-        is_output: true,
-        rank,
-    });
+    let history = history
+        .into_iter()
+        .enumerate()
+        .map(|(i, (event, occurrence))| Routed {
+            event,
+            occurrence,
+            is_output: response == Some(i),
+            rank: 0,
+        });
+    let choices = choices
+        .into_iter()
+        .enumerate()
+        .map(|(rank, (event, occurrence))| Routed {
+            event,
+            occurrence,
+            is_output: true,
+            rank,
+        });
     history.chain(choices).collect()
 }
 

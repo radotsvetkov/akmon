@@ -11,7 +11,8 @@
 //! 3. the value synthesized from the legacy message events (see [`crate::legacy`]),
 //!    span events before log records.
 //!
-//! The first source with *usable* content wins. A source that is present but
+//! The first source with *usable* content wins, unless it has messages without their content and
+//! a later one does not. A source that is present but
 //! damaged (truncated JSON, an unreducible body) never counts as captured: it is
 //! kept as evidence in the slot only when no other source supplies it. Content of
 //! the other sources that the winner lacks is recorded by [`crate::coverage`].
@@ -67,6 +68,11 @@ impl Slot {
     /// True when the slot counts as captured content.
     pub(crate) fn is_captured(&self) -> bool {
         self.state == SlotState::Captured
+    }
+
+    /// Orders slots by how much they supply: of two captured ones, the one that lacks nothing.
+    fn rank(&self) -> (SlotState, bool) {
+        (self.state, self.is_captured() && !self.content_missing)
     }
 
     /// True when the slot holds only damaged content.
@@ -138,6 +144,9 @@ pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
     if is_blank(&json) {
         return Slot::default();
     }
+    let content_missing = json
+        .as_array()
+        .is_some_and(|messages| messages.iter().any(message_lacks_content));
     let state = match json.as_array() {
         _ if value.is_some_and(AnyValue::has_invalid) => SlotState::Unparseable,
         Some(messages) if messages.iter().all(Value::is_object) => {
@@ -152,7 +161,7 @@ pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
     Slot {
         state,
         value: Some(json),
-        ..Slot::default()
+        content_missing,
     }
 }
 
@@ -171,8 +180,10 @@ fn read_system(value: Option<&AnyValue>) -> Slot {
             } else {
                 SlotState::Captured
             },
+            content_missing: json
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(part_lacks_content)),
             value: Some(json),
-            ..Slot::default()
         },
     }
 }
@@ -279,6 +290,40 @@ pub(crate) fn part_has_content(part: &Value) -> bool {
     }
 }
 
+/// True when a message object was recorded without what it says, as by a source that strips the
+/// content of some messages. An empty text is content that was recorded.
+fn message_lacks_content(message: &Value) -> bool {
+    let Some(object) = message.as_object() else {
+        return false;
+    };
+    if let Some(Value::Array(parts)) = object.get("parts") {
+        return parts.is_empty() || parts.iter().any(part_lacks_content);
+    }
+    !object.iter().any(|(key, value)| match key.as_str() {
+        semconv::BODY_ROLE | semconv::BODY_INDEX | semconv::BODY_FINISH_REASON | "type" => false,
+        semconv::BODY_CONTENT => !value.is_null(),
+        _ => !is_blank(value),
+    })
+}
+
+/// The same for one part of a message.
+fn part_lacks_content(part: &Value) -> bool {
+    let Some(object) = part.as_object() else {
+        return false;
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some("tool_call_response") => !["response", "result", "content"]
+            .iter()
+            .any(|key| object.contains_key(*key)),
+        Some("text" | "reasoning" | "transcription" | "compaction" | "blob") => {
+            !["content", "text"]
+                .iter()
+                .any(|key| object.get(*key).is_some_and(|v| !v.is_null()))
+        }
+        _ => !part_has_content(part),
+    }
+}
+
 /// Resolves the content slots of a span once (see the module docs). `failed` says
 /// whether the span records a failure, which decides how the legacy events route.
 pub(crate) fn span_content(span: &NormalizedSpan, failed: bool) -> SpanContent {
@@ -291,7 +336,7 @@ pub(crate) fn span_content(span: &NormalizedSpan, failed: bool) -> SpanContent {
         };
         let mut best = (read(span.attributes.get(key)), attributes);
         let mut offer = |slot: Slot, source: ContentSources| {
-            if slot.state > best.0.state {
+            if slot.rank() > best.0.rank() {
                 best = (slot, source);
             } else if best.0.state == SlotState::Absent {
                 best.0.content_missing |= slot.content_missing;

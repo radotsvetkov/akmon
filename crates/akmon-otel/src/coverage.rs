@@ -16,14 +16,14 @@
 
 use crate::calls::{attr, insert_str, is_named_metadata, is_recorded_metadata};
 use crate::content::{is_blank, read_tool_value};
-use crate::json_text::is_fragment_of;
+use crate::json_text::Texts;
 use crate::legacy;
-use crate::messages::{self, Cursor, Message};
+use crate::messages::{self, Cursor, Effort, FinishReasons, Message};
 use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv::{self, CONTENT_KEYS, GenAiEventClass, classify_event};
 use crate::value::AnyValue;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Attributes every SDK or logger may add to an event; they are not content.
 const AMBIENT_PREFIXES: [&str; 5] = ["event.", "log.", "thread.", "code.", "exception."];
@@ -42,6 +42,9 @@ const CONTENT_FIELDS: [&str; 3] = [
     semconv::BODY_CONTENT,
     semconv::BODY_TOOL_CALLS,
 ];
+
+/// Most attributes of one message event that are repeated with its variants, over all of them.
+const MAX_REPEATED_ATTRIBUTES: usize = 10_000;
 
 /// One recorded value with its place in the trace.
 struct Source<'a> {
@@ -104,17 +107,48 @@ impl<'a> Sealed<'a> {
     }
 }
 
+/// The attributes of a span and its details events, the first value of each (see [`attr`]).
+struct Attributes<'a>(HashMap<&'a str, &'a AnyValue>);
+
+impl<'a> Attributes<'a> {
+    fn of(span: &'a NormalizedSpan) -> Self {
+        let mut first = HashMap::new();
+        let details = span.events_named(semconv::EVENT_INFERENCE_DETAILS);
+        for attributes in std::iter::once(&span.attributes).chain(details.map(|e| &e.attributes)) {
+            for (key, value) in attributes.iter().filter(|(_, v)| !v.is_missing()) {
+                first.entry(key.as_str()).or_insert(value);
+            }
+        }
+        Self(first)
+    }
+
+    /// True when the metadata of the call holds the value of this attribute. The provider
+    /// has an old and a new name.
+    fn hold(&self, key: &str, value: &AnyValue) -> bool {
+        let keys: &[&str] = match key {
+            semconv::SYSTEM_DEPRECATED | semconv::PROVIDER_NAME => {
+                &[semconv::SYSTEM_DEPRECATED, semconv::PROVIDER_NAME]
+            }
+            _ => &[key],
+        };
+        keys.iter().any(|key| self.0.get(key) == Some(&value))
+    }
+}
+
 /// The sealed messages of a call, prepared for comparison.
-struct Conversation {
+struct Conversation<'a> {
     system: Vec<Message>,
     input: Vec<Message>,
     output: Vec<Message>,
-    /// The finish reasons recorded as metadata of the call.
-    finish_reasons: Vec<String>,
+    /// Every sealed value, opened (see [`messages::opened`]).
+    opened: Vec<(&'static str, Value)>,
+    finish_reasons: FinishReasons,
+    attributes: Attributes<'a>,
+    effort: &'a Effort,
 }
 
-impl Conversation {
-    fn of(span: &NormalizedSpan, sealed: &Sealed<'_>) -> Self {
+impl<'a> Conversation<'a> {
+    fn of(span: &'a NormalizedSpan, sealed: &Sealed<'_>, effort: &'a Effort) -> Self {
         let read = |key: &str| {
             sealed
                 .get(key)
@@ -125,11 +159,19 @@ impl Conversation {
             system: read(semconv::SYSTEM_INSTRUCTIONS),
             input: read(semconv::INPUT_MESSAGES),
             output: read(semconv::OUTPUT_MESSAGES),
-            finish_reasons: reasons
-                .unwrap_or_default()
+            opened: sealed
+                .slots
                 .iter()
-                .filter_map(|r| r.as_str().map(str::to_owned))
+                .map(|(key, value)| (*key, messages::opened(value)))
                 .collect(),
+            finish_reasons: FinishReasons::of(
+                reasons
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(AnyValue::as_str),
+            ),
+            attributes: Attributes::of(span),
+            effort,
         }
     }
 
@@ -138,17 +180,24 @@ impl Conversation {
         let mut cursor = Cursor::default();
         messages.iter().all(|message| {
             is_recorded_hollow(message, &self.finish_reasons)
-                || messages::find(message, sealed, &mut cursor, &self.finish_reasons).is_some()
+                || messages::find(
+                    message,
+                    sealed,
+                    &mut cursor,
+                    &self.finish_reasons,
+                    self.effort,
+                )
+                .is_some()
         })
     }
 }
 
 /// True for a message without content whose finish reason is known elsewhere.
-fn is_recorded_hollow(message: &Message, finish_reasons: &[String]) -> bool {
+fn is_recorded_hollow(message: &Message, finish_reasons: &FinishReasons) -> bool {
     message.is_hollow(None)
         && message
             .finish_reason()
-            .is_none_or(|reason| messages::has_finish_reason(finish_reasons, reason))
+            .is_none_or(|reason| finish_reasons.contain(reason))
 }
 
 /// Reads the value of a message attribute. The system instructions are the parts of
@@ -164,8 +213,12 @@ fn read_slot(key: &str, value: &Value) -> Vec<Message> {
 }
 
 /// What is recorded on `span` but missing from `sealed`.
-pub(crate) fn missing_content(span: &NormalizedSpan, sealed: &Sealed<'_>) -> Missing {
-    let conversation = Conversation::of(span, sealed);
+pub(crate) fn missing_content(
+    span: &NormalizedSpan,
+    sealed: &Sealed<'_>,
+    effort: &Effort,
+) -> Missing {
+    let conversation = Conversation::of(span, sealed, effort);
     let mut missing = Missing::default();
     structured_content(span, sealed, &conversation, &mut missing);
     for from_log in [false, true] {
@@ -178,6 +231,7 @@ pub(crate) fn missing_content(span: &NormalizedSpan, sealed: &Sealed<'_>) -> Mis
                 event: routed.event,
                 is_output: routed.is_output,
                 rank: routed.rank,
+                occurrence: routed.occurrence,
             };
             record.compare(&mut cursors, &mut missing);
         }
@@ -199,25 +253,33 @@ pub(crate) fn missing_content(span: &NormalizedSpan, sealed: &Sealed<'_>) -> Mis
 fn structured_content(
     span: &NormalizedSpan,
     sealed: &Sealed<'_>,
-    conversation: &Conversation,
+    conversation: &Conversation<'_>,
     missing: &mut Missing,
 ) {
     let sources = structured_sources(span);
+    let mut texts: HashMap<&str, Vec<&str>> = HashMap::new();
+    for source in &sources {
+        if let Some(text) = source.value.as_str() {
+            texts.entry(source.key).or_default().push(text);
+        }
+    }
+    let texts: HashMap<&str, Texts<'_>> = texts
+        .into_iter()
+        .map(|(key, texts)| (key, Texts::new(texts.into_iter())))
+        .collect();
     let is_fragment = |source: &Source<'_>| {
-        let Some(text) = source.value.as_str() else {
-            return false;
-        };
         CONTENT_KEYS.contains(&source.key)
-            && sources.iter().any(|other| {
-                let whole = other.value.as_str();
-                other.key == source.key && whole.is_some_and(|whole| is_fragment_of(text, whole))
+            && source.value.as_str().is_some_and(|cut| {
+                texts
+                    .get(source.key)
+                    .is_some_and(|texts| texts.hold_more_than(cut))
             })
     };
     for source in &sources {
         if is_unknown_and_empty(source) {
             let entry = metadata_entry(span, source.place, source.key, source.value);
             missing.metadata.push(entry);
-        } else if !covers(span, sealed, conversation, source) && !is_fragment(source) {
+        } else if !covers(sealed, conversation, source) && !is_fragment(source) {
             missing.variant(source, Map::new());
         }
     }
@@ -249,12 +311,7 @@ fn metadata_entry(
 }
 
 /// True when nothing of a structured source is missing from its slot.
-fn covers(
-    span: &NormalizedSpan,
-    sealed: &Sealed<'_>,
-    conversation: &Conversation,
-    source: &Source<'_>,
-) -> bool {
+fn covers(sealed: &Sealed<'_>, conversation: &Conversation<'_>, source: &Source<'_>) -> bool {
     let key = source.key;
     let json = source.value.to_json();
     if is_blank(&json) && !matches!(json, Value::Object(_) | Value::Array(_)) {
@@ -268,8 +325,15 @@ fn covers(
                 .is_none_or(|value| value == *slot);
         }
         _ if is_blank(&json) => return true,
-        (_, Some(slot)) if messages::opened(&json) == messages::opened(slot) => return true,
-        _ if is_recorded_metadata(key) => return call_has(span, key, source.value),
+        (_, Some(_))
+            if conversation
+                .opened
+                .iter()
+                .any(|(k, slot)| *k == key && *slot == messages::opened(&json)) =>
+        {
+            return true;
+        }
+        _ if is_recorded_metadata(key) => return conversation.attributes.hold(key, source.value),
         _ => {}
     }
     let kept = match key {
@@ -279,18 +343,6 @@ fn covers(
         _ => return is_blank(&messages::opened(&json)),
     };
     conversation.holds(kept, &read_slot(key, &json))
-}
-
-/// True when the metadata of the call holds the value of this attribute. The provider
-/// has an old and a new name.
-fn call_has(span: &NormalizedSpan, key: &str, value: &AnyValue) -> bool {
-    let keys: &[&str] = match key {
-        semconv::SYSTEM_DEPRECATED | semconv::PROVIDER_NAME => {
-            &[semconv::SYSTEM_DEPRECATED, semconv::PROVIDER_NAME]
-        }
-        _ => &[key],
-    };
-    keys.iter().any(|key| attr(span, key) == Some(value))
 }
 
 /// How far the events of one source have been found in the sealed messages.
@@ -305,11 +357,13 @@ struct Cursors {
 struct EventRecord<'a> {
     span: &'a NormalizedSpan,
     sealed: &'a Sealed<'a>,
-    conversation: &'a Conversation,
+    conversation: &'a Conversation<'a>,
     event: &'a NormalizedEvent,
     is_output: bool,
     /// The position among the choices of the call.
     rank: usize,
+    /// How many earlier events of the span have the same name.
+    occurrence: usize,
 }
 
 impl EventRecord<'_> {
@@ -319,7 +373,7 @@ impl EventRecord<'_> {
         let mut found: Option<&Message> = None;
         let mut lost: Vec<Source<'_>> = Vec::new();
         let mut in_result = false;
-        for source in event_sources(self.span, event) {
+        for source in event_sources(&self.conversation.attributes, event) {
             if is_unknown_and_empty(&source) {
                 let entry = self.metadata_entry(source.key, source.value);
                 missing.metadata.push(entry);
@@ -344,7 +398,7 @@ impl EventRecord<'_> {
         for (key, value) in &event.shadowed {
             let source = self.source(key, value);
             let is_metadata = DESCRIBING.contains(&key.as_str()) || is_recorded_metadata(key);
-            if is_metadata && !value.is_missing() && !call_has(self.span, key, value) {
+            if is_metadata && !value.is_missing() && !self.call_has(key, value) {
                 lost.push(source);
             }
         }
@@ -362,9 +416,21 @@ impl EventRecord<'_> {
         let attributes: Map<String, Value> = describing
             .map(|(key, value)| (key.clone(), value.to_json()))
             .collect();
+        // Repeating them with every variant would let a small event fill the memory.
+        let repeats = lost.len().saturating_mul(attributes.len()) <= MAX_REPEATED_ATTRIBUTES;
+        let mut attributes = Some(attributes);
         for source in &lost {
-            missing.variant(source, attributes.clone());
+            let attributes = if repeats {
+                attributes.clone()
+            } else {
+                attributes.take()
+            };
+            missing.variant(source, attributes.unwrap_or_default());
         }
+    }
+
+    fn call_has(&self, key: &str, value: &AnyValue) -> bool {
+        self.conversation.attributes.hold(key, value)
     }
 
     fn source<'s>(&'s self, key: &'s str, value: &'s AnyValue) -> Source<'s> {
@@ -378,9 +444,7 @@ impl EventRecord<'_> {
     fn metadata_entry(&self, key: &str, value: &AnyValue) -> Map<String, Value> {
         let mut entry = metadata_entry(self.span, &self.event.name, key, value);
         // Tells apart the events of one name.
-        let same_name = self.span.events_named(&self.event.name);
-        let earlier = same_name.take_while(|e| !std::ptr::eq(*e, self.event));
-        entry.insert("occurrence".to_owned(), Value::from(earlier.count()));
+        entry.insert("occurrence".to_owned(), Value::from(self.occurrence));
         entry
     }
 
@@ -415,7 +479,13 @@ impl EventRecord<'_> {
     fn find(&self, message: &Message, cursors: &mut Cursors) -> Option<&Message> {
         let conversation = self.conversation;
         let search = |sealed, cursor: &mut Cursor| {
-            messages::find(message, sealed, cursor, &conversation.finish_reasons)
+            messages::find(
+                message,
+                sealed,
+                cursor,
+                &conversation.finish_reasons,
+                conversation.effort,
+            )
         };
         if self.is_output {
             return search(&conversation.output, &mut cursors.output);
@@ -450,13 +520,13 @@ impl EventRecord<'_> {
             semconv::BODY_FINISH_REASON => text.is_some_and(|reason| {
                 let kept = found.and_then(Message::finish_reason);
                 kept.is_some_and(|kept| messages::same_finish_reason(kept, reason))
-                    || messages::has_finish_reason(&self.conversation.finish_reasons, reason)
+                    || self.conversation.finish_reasons.contain(reason)
             }),
             semconv::BODY_ID | semconv::TOOL_CALL_ID if is_reference => {
-                (found.is_some() && !in_result) || call_has(self.span, semconv::TOOL_CALL_ID, value)
+                (found.is_some() && !in_result) || self.call_has(semconv::TOOL_CALL_ID, value)
             }
             semconv::BODY_ID => false,
-            _ => call_has(self.span, key, value),
+            _ => self.call_has(key, value),
         }
     }
 }
@@ -523,12 +593,13 @@ pub(crate) fn carries_content(span: &NormalizedSpan) -> bool {
                 _ => true,
             }
     });
+    let attributes = Attributes::of(span);
     let on_messages = span
         .events
         .iter()
         .filter(|event| classify_event(&event.name) == GenAiEventClass::SupportedLegacy)
         .any(|event| {
-            event_sources(span, event).iter().any(|source| {
+            event_sources(&attributes, event).iter().any(|source| {
                 source.value.has_invalid()
                     || !readings(event, source.key, &source.value.to_json()).is_empty()
             })
@@ -631,13 +702,13 @@ fn structured_sources(span: &NormalizedSpan) -> Vec<Source<'_>> {
 
 /// Every value of a message event that is, or may be, content, in the order in which
 /// the reader of the event takes them.
-fn event_sources<'a>(span: &NormalizedSpan, event: &'a NormalizedEvent) -> Vec<Source<'a>> {
+fn event_sources<'a>(recorded: &Attributes<'_>, event: &'a NormalizedEvent) -> Vec<Source<'a>> {
     let attributes = event.attributes.iter().map(|(k, v)| (k.as_str(), v));
     let shadowed = event.shadowed.iter().map(|(k, v)| (k.as_str(), v));
     let mut out: Vec<Source<'a>> = attributes
         .chain(shadowed)
         .filter(|(key, value)| {
-            let on_call = is_recorded_metadata(key) && call_has(span, key, value);
+            let on_call = is_recorded_metadata(key) && recorded.hold(key, value);
             !DESCRIBING.contains(key) && !is_event_metadata(key) && !is_ambient(key) && !on_call
         })
         .map(|(key, value)| Source {
