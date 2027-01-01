@@ -21,3 +21,4 @@ pub use status_bar::{
     render_status_bar,
 };
 pub use viewport_paint::{paint_message_viewport, paint_terminal_too_small};
+pub use wrap::{prompt_rows, terminal_columns};

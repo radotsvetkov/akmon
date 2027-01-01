@@ -4,7 +4,7 @@ use std::io::{Stdout, Write, stdout};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     self, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent,
@@ -28,6 +28,7 @@ use crate::agent::{AgentTurn, BridgeMsg, run_agent_loop};
 use crate::app::{ExternalEditTarget, Overlay};
 use crate::command::{SessionSideEffect, UiCommand};
 use crate::config::TuiLaunchConfig;
+use crate::confirm_keys::{self, Answer};
 use crate::cost_estimate::estimate_cost_usd_with_rows;
 use crate::layout::{self, rect_contains};
 use crate::message::TuiMessage;
@@ -49,8 +50,7 @@ use crate::slash_exec::{
     session_list_enter,
 };
 use crate::state::{
-    AgentDisplayState, ConfigTab, ConfirmChoice, ESTIMATE_ROW_CANCEL, ESTIMATE_ROW_SAVE,
-    OperationType, SettingsOverlayState,
+    AgentDisplayState, ConfigTab, ESTIMATE_ROW_CANCEL, ESTIMATE_ROW_SAVE, SettingsOverlayState,
 };
 use crate::theme::{
     ACCENT, ACCENT_DIM, BORDER, ERR, FG_MUTED, FG_PRIMARY, OK_GREEN, SELECT_BG, WARN,
@@ -347,6 +347,9 @@ fn run_loop(
                     )?;
                 }
                 Event::Paste(text) => {
+                    if let Some(dlg) = app.overlays.confirmation_dialog.as_mut() {
+                        dlg.restart_answer_delay(Instant::now());
+                    }
                     app.input_paste(&text);
                     app.recompute_scroll_after_append(msg_h, size.width);
                 }
@@ -701,6 +704,23 @@ fn submit_slash_autocomplete_or_line(
     Ok(true)
 }
 
+/// Sends the user's answer to the agent and closes the prompt.
+fn answer_confirmation(app: &mut TuiApp, answer: Answer) {
+    let allow = answer != Answer::Deny;
+    if let Some(tx) = app.ui_command_tx.as_ref() {
+        let _ = tx.send(UiCommand::Confirm {
+            allow,
+            remember_for_session: answer == Answer::AllowSame,
+            allow_all_writes_session: answer == Answer::AllowAllWrites,
+            shell_allow_prefix: match answer {
+                Answer::AllowShellPrefix(prefix) => Some(prefix),
+                _ => None,
+            },
+        });
+    }
+    app.mark_confirmation_answered(allow);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_key(
     app: &mut TuiApp,
@@ -793,143 +813,19 @@ fn handle_key(
             ));
         }
         let viewport = message_viewport(term_width, term_height, app);
-        let send_confirm = |app: &mut TuiApp,
-                            allow: bool,
-                            remember: bool,
-                            allow_all_writes: bool,
-                            shell_prefix: Option<String>| {
-            if let Some(tx) = app.ui_command_tx.as_ref() {
-                let _ = tx.send(UiCommand::Confirm {
-                    allow,
-                    remember_for_session: remember,
-                    allow_all_writes_session: allow_all_writes,
-                    shell_allow_prefix: if allow { shell_prefix } else { None },
-                });
-            }
-        };
         let is_hidden = layout::terminal_too_small(Rect::new(0, 0, term_width, term_height));
         if let Some(ref mut dlg) = app.overlays.confirmation_dialog {
-            // The screen shows only a resize notice: nothing can be approved unseen.
-            let denies = matches!(key.code, KeyCode::Char('n' | 'N') | KeyCode::Esc);
-            if is_hidden && !denies {
-                return Ok(true);
+            if is_hidden {
+                // The screen shows only a resize notice: nothing can be approved unseen.
+                dlg.mark_hidden();
             }
-            let (max_scroll, page) = crate::render::confirmation_scroll_limits(viewport, dlg);
-            let scroll = dlg.scroll_offset.min(max_scroll);
-            match key.code {
-                KeyCode::Tab => {
-                    if key.modifiers.contains(KeyModifiers::SHIFT) {
-                        dlg.cycle_choice_back();
-                    } else {
-                        dlg.cycle_choice();
-                    }
-                    return Ok(true);
-                }
-                KeyCode::Left => {
-                    dlg.cycle_choice_back();
-                    return Ok(true);
-                }
-                KeyCode::Right => {
-                    dlg.cycle_choice();
-                    return Ok(true);
-                }
-                KeyCode::PageUp => {
-                    dlg.scroll_offset = scroll.saturating_sub(page);
-                    return Ok(true);
-                }
-                KeyCode::PageDown => {
-                    dlg.scroll_offset = scroll.saturating_add(page).min(max_scroll);
-                    return Ok(true);
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    dlg.scroll_offset = scroll.saturating_sub(1);
-                    return Ok(true);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    dlg.scroll_offset = scroll.saturating_add(1).min(max_scroll);
-                    return Ok(true);
-                }
-                KeyCode::Enter => {
-                    let shell_pfx = match &dlg.operation {
-                        OperationType::RunShell { command, .. } if dlg.broad_choice_enabled => {
-                            crate::render::shell_prefix_hint(command)
-                        }
-                        _ => None,
-                    };
-                    let (allow, remember, allow_all_wr, sh_pfx) = match dlg.selected_option {
-                        ConfirmChoice::Allow => (true, false, false, None),
-                        ConfirmChoice::AllowAlways => (true, true, false, None),
-                        ConfirmChoice::AllowBroad => {
-                            if dlg.broad_choice_enabled {
-                                match &dlg.operation {
-                                    OperationType::RunShell { .. } => {
-                                        (true, false, false, shell_pfx)
-                                    }
-                                    _ => (true, false, true, None),
-                                }
-                            } else {
-                                (false, false, false, None)
-                            }
-                        }
-                        ConfirmChoice::Deny | ConfirmChoice::ViewMore => {
-                            (false, false, false, None)
-                        }
-                    };
-                    send_confirm(app, allow, remember, allow_all_wr, sh_pfx);
-                    app.mark_confirmation_answered(allow);
-                    app.recompute_scroll_after_append(msg_h, term_width);
-                    return Ok(true);
-                }
-                KeyCode::Char('1') | KeyCode::Char('y') => {
-                    send_confirm(app, true, false, false, None);
-                    app.mark_confirmation_answered(true);
-                    app.recompute_scroll_after_append(msg_h, term_width);
-                    return Ok(true);
-                }
-                KeyCode::Char('2')
-                | KeyCode::Char('Y')
-                | KeyCode::Char('s')
-                | KeyCode::Char('S') => {
-                    send_confirm(app, true, true, false, None);
-                    app.mark_confirmation_answered(true);
-                    app.recompute_scroll_after_append(msg_h, term_width);
-                    return Ok(true);
-                }
-                KeyCode::Char('p') | KeyCode::Char('P')
-                    if dlg.broad_choice_enabled
-                        && matches!(
-                            dlg.operation,
-                            OperationType::WriteFile { .. } | OperationType::EditFile { .. }
-                        ) =>
-                {
-                    send_confirm(app, true, false, true, None);
-                    app.mark_confirmation_answered(true);
-                    app.recompute_scroll_after_append(msg_h, term_width);
-                    return Ok(true);
-                }
-                KeyCode::Char('r') | KeyCode::Char('R')
-                    if dlg.broad_choice_enabled
-                        && matches!(dlg.operation, OperationType::RunShell { .. }) =>
-                {
-                    let shell_pfx = match &dlg.operation {
-                        OperationType::RunShell { command, .. } => {
-                            crate::render::shell_prefix_hint(command)
-                        }
-                        _ => None,
-                    };
-                    send_confirm(app, true, false, false, shell_pfx);
-                    app.mark_confirmation_answered(true);
-                    app.recompute_scroll_after_append(msg_h, term_width);
-                    return Ok(true);
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    send_confirm(app, false, false, false, None);
-                    app.mark_confirmation_answered(false);
-                    app.recompute_scroll_after_append(msg_h, term_width);
-                    return Ok(true);
-                }
-                _ => return Ok(true),
+            let (max, page) = crate::render::confirmation_scroll_limits(viewport, dlg);
+            let limits = confirm_keys::ScrollLimits { max, page };
+            if let Some(answer) = confirm_keys::press(dlg, key, limits, Instant::now()) {
+                answer_confirmation(app, answer);
+                app.recompute_scroll_after_append(msg_h, term_width);
             }
+            return Ok(true);
         } else {
             // Desync (e.g. resumed session): deny so the agent run cannot hang with a dead UI.
             if let Some(tx) = app.ui_command_tx.as_ref() {
@@ -1426,6 +1322,9 @@ fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
     app.layout_rects = layout::compute_layout(area, show_ctx, input_inner, ac_h);
 
     if layout::terminal_too_small(area) {
+        if let Some(dlg) = app.overlays.confirmation_dialog.as_mut() {
+            dlg.mark_hidden();
+        }
         paint_terminal_too_small(f, area, app.overlays.awaiting_confirmation);
         return;
     }
@@ -1488,7 +1387,8 @@ fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     if app.overlays.awaiting_confirmation {
         draw_transcript_dim_layer(f, vp);
-        if let Some(ref dlg) = app.overlays.confirmation_dialog {
+        if let Some(dlg) = app.overlays.confirmation_dialog.as_mut() {
+            dlg.mark_shown(Instant::now());
             render_confirmation_overlay(f, vp, dlg);
         }
     } else if app.overlays.awaiting_question {
@@ -1520,7 +1420,7 @@ fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
         app.input_body_inner = None;
         f.render_widget(Clear, inp);
         let hint = Paragraph::new(Line::from(vec![Span::styled(
-            "  Compose locked — use the permission dialog (Tab to choose, then Enter or Esc)",
+            "  Compose locked — answer the permission prompt above (y allows once, Esc denies)",
             Style::default().fg(FG_MUTED),
         )]))
         .block(
@@ -2037,6 +1937,53 @@ mod input_mouse_tests {
             assert!(matches!(
                 ui_rx.try_recv(),
                 Ok(UiCommand::Confirm { allow: false, .. })
+            ));
+        }
+    }
+
+    /// Keys and frames in the order of the event loop, for two prompts in a row.
+    #[test]
+    fn keys_typed_before_a_prompt_could_be_read_do_not_approve_it() {
+        use ratatui::backend::TestBackend;
+        let (width, height) = (80, 24);
+        let area = Rect::new(0, 0, width, height);
+        let mut app = TuiApp::new(cfg());
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        app.set_ui_command_tx(ui_tx);
+        let config = Arc::new(Mutex::new(cfg()));
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let (task_tx, _task_rx) = mpsc::unbounded_channel();
+        let (project_tx, _project_rx) = mpsc::unbounded_channel();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        for path in ["x1", "x2"] {
+            app.apply_agent_event(akmon_core::AgentEvent::ConfirmationRequired {
+                request: akmon_core::ConfirmationRequest::FileChange { path: path.into() },
+                diff_preview: Some("+a".into()),
+            });
+            let mut press = |app: &mut TuiApp, code| {
+                terminal.draw(|f| draw_frame(f, app, area)).unwrap();
+                let key = KeyEvent::new(code, KeyModifiers::NONE);
+                let jobs = project_tx.clone();
+                handle_key(app, key, width, height, &task_tx, &interrupt, &config, jobs).unwrap();
+            };
+            for code in "please y1".chars().map(KeyCode::Char) {
+                press(&mut app, code);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(ui_rx.try_recv().is_err(), "{path}");
+            assert!(app.overlays.awaiting_confirmation);
+
+            let dlg = app.overlays.confirmation_dialog.as_mut().expect("prompt");
+            dlg.quiet_since = Instant::now().checked_sub(confirm_keys::ANSWER_DELAY);
+            press(&mut app, KeyCode::Char('y'));
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(UiCommand::Confirm {
+                    allow: true,
+                    remember_for_session: false,
+                    allow_all_writes_session: false,
+                    shell_allow_prefix: None,
+                })
             ));
         }
     }

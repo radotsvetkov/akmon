@@ -5,9 +5,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use akmon_core::{ConfirmationRequest, escape_inline, escape_text};
+use akmon_core::{ConfirmationRequest, escape_inline, escape_preview, escape_text};
 
-use super::wrap::{columns, expand_tabs, hard_wrap, show_zero_width};
+use super::wrap::{columns, expand_tabs, hard_wrap, prompt_rows, show_zero_width};
 use crate::layout::centered_rect;
 use crate::state::{ConfirmChoice, ConfirmationDialog, OperationType};
 
@@ -115,7 +115,7 @@ impl DialogRows {
         // One row between body and footer tells how much of the body is out of view.
         let free = usize::from(inner.height).saturating_sub(1);
         let room = free.saturating_sub(Self::MIN_BODY.min(body.len()));
-        let mut footer = choice_lines(dlg);
+        let mut footer = choice_lines(dlg, usize::from(inner.width.max(1)));
         if footer.len() <= room {
             footer.extend(hint_lines());
             footer.truncate(room);
@@ -197,7 +197,8 @@ pub fn render_confirmation_overlay(
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn choice_lines(dlg: &ConfirmationDialog) -> Vec<Line<'static>> {
+/// One choice per line. Choices that are wider than `width` columns continue on the next row.
+fn choice_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
     let (remember, broad) = match &dlg.operation {
         OperationType::WriteFile { .. } | OperationType::EditFile { .. } => (
             " [s] Remember for session (auto-approve same file path) ",
@@ -229,7 +230,7 @@ fn choice_lines(dlg: &ConfirmationDialog) -> Vec<Line<'static>> {
     choices.push((" [n] Deny ", ConfirmChoice::Deny));
     choices
         .into_iter()
-        .map(|(label, choice)| choice_line(label, choice, dlg.selected_option))
+        .flat_map(|(label, choice)| choice_rows(label, choice, dlg.selected_option, width))
         .collect()
 }
 
@@ -264,8 +265,8 @@ fn compact_choices(dlg: &ConfirmationDialog) -> Line<'static> {
 fn hint_lines() -> Vec<Line<'static>> {
     [
         "  Tab / Shift+Tab · ← / → — move focus    PgUp / PgDn / ↑ / ↓ — scroll",
-        "  Enter confirms · [s] stores one exact permission for the rest of this session",
-        "  1/y once · 2/s remember · p/r broad (when shown) · Esc or n deny",
+        "  y allows once · Esc or n denies · s, p and r select, then Enter confirms",
+        "  A prompt ignores typing until it was on screen for half a second.",
     ]
     .into_iter()
     .map(|hint| {
@@ -284,7 +285,7 @@ fn body_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
     let red = Style::default().fg(RED).add_modifier(Modifier::BOLD);
     let mut lines = Vec::new();
     let mut push = |text: &str, style: Style| {
-        for row in hard_wrap(&show_zero_width(&expand_tabs(text)), width) {
+        for row in prompt_rows(text, width) {
             lines.push(Line::from(Span::styled(row, style)));
         }
     };
@@ -325,8 +326,12 @@ fn body_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
         }
     }
     if let Some(diff) = &dlg.diff_or_preview {
+        let (diff, hidden) = escape_preview(diff);
+        if hidden > 0 {
+            push(&ConfirmationRequest::hidden_in_preview(hidden), red);
+        }
         push("", grey);
-        for line in escape_text(diff).lines() {
+        for line in diff.lines() {
             let color = if line.starts_with('+') && !line.starts_with("+++") {
                 GREEN
             } else if line.starts_with('-') && !line.starts_with("---") {
@@ -342,18 +347,31 @@ fn body_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn choice_line(label: &str, me: ConfirmChoice, sel: ConfirmChoice) -> Line<'static> {
-    let sym = if sel == me { "●" } else { "○" };
-    let st = if sel == me {
-        Style::default().fg(AMBER).add_modifier(Modifier::BOLD)
+fn choice_rows(
+    label: &str,
+    me: ConfirmChoice,
+    selected: ConfirmChoice,
+    width: usize,
+) -> Vec<Line<'static>> {
+    const INDENT: usize = 4;
+    let (symbol, style) = if selected == me {
+        let style = Style::default().fg(AMBER).add_modifier(Modifier::BOLD);
+        ("●", style)
     } else {
-        Style::default().fg(GREY)
+        ("○", Style::default().fg(GREY))
     };
-    Line::from(vec![
-        Span::styled("  ", Style::default()),
-        Span::styled(format!("{sym} "), st),
-        Span::styled(label.to_string(), st),
-    ])
+    hard_wrap(label.trim_end(), width.saturating_sub(INDENT).max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let start = if i == 0 {
+                format!("  {symbol} ")
+            } else {
+                " ".repeat(INDENT)
+            };
+            Line::from(vec![Span::styled(start, style), Span::styled(row, style)])
+        })
+        .collect()
 }
 
 /// Builds the dialog for a [`crate::message::TuiMessage::Confirmation`].
@@ -394,10 +412,11 @@ pub fn dialog_from_confirmation(
         title: "Approve this action?".into(),
         operation: op,
         diff_or_preview: diff_owned,
-        selected_option: ConfirmChoice::Allow,
+        selected_option: ConfirmChoice::Deny,
         scroll_offset: 0,
         broad_choice_enabled,
         broad_choice_label,
+        quiet_since: None,
     }
 }
 
@@ -575,5 +594,30 @@ mod tests {
             rows.contains("Network fetch: https://example.com/\\u{009b}A"),
             "{rows}"
         );
+    }
+
+    #[test]
+    fn the_prefix_choice_is_readable_at_every_width() {
+        let word = "./scripts/build-ok/evil-really";
+        for width in 60..120 {
+            let rows = screen(&shell(&format!("{word} hi")), width, 30);
+            let start = rows
+                .iter()
+                .position(|row| row.contains("[r]"))
+                .expect("prefix choice");
+            let label = rows[start..start + 2].concat().replace(' ', "");
+            assert!(label.contains(&format!("`{word}`")), "{width}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_characters_in_a_preview_are_shown_and_announced() {
+        let request = ConfirmationRequest::FileChange {
+            path: "c.js".into(),
+        };
+        let dlg = dialog_from_confirmation(&request, Some("+d(\"x\u{e0101}\u{e0102}\")"));
+        let rows = screen(&dlg, 100, 30).join("\n");
+        assert!(rows.contains("+d(\"x\\u{e0101}\\u{e0102}\")"), "{rows}");
+        assert!(rows.contains("contains 2 control or invisible"), "{rows}");
     }
 }

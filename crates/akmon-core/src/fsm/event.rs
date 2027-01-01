@@ -118,6 +118,14 @@ impl ConfirmationRequest {
     pub const HIDDEN_CHARACTERS_WARNING: &'static str =
         "Warning: contains control or invisible characters, shown here as \\x.. or \\u{..}.";
 
+    /// Shown with a preview in which [`crate::escape_preview`] escaped `count` characters.
+    #[must_use]
+    pub fn hidden_in_preview(count: usize) -> String {
+        format!(
+            "Warning: the preview contains {count} control or invisible characters, shown as \\x.. or \\u{{..}}."
+        )
+    }
+
     /// Whether the request holds characters that a terminal would act on or not show.
     #[must_use]
     pub fn has_hidden_characters(&self) -> bool {

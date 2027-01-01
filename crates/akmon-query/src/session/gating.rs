@@ -1,5 +1,8 @@
 //! Validates requested tool calls and resolves policy for them.
 
+use std::io::ErrorKind;
+use std::path::Path;
+
 use akmon_core::{
     AgentError, AgentEvent, ConfirmationRequest, InteractivePolicyReply, Permission,
     PolicyDecision, PolicyEngineError, PolicyEngineMode, PolicyVerdict, Sandbox, SandboxError,
@@ -61,13 +64,17 @@ async fn file_change_diff(sandbox: &Sandbox, tool_name: &str, args: &Value) -> O
         "write_file" => {
             let path = args.get("path").and_then(|v| v.as_str())?;
             let new_c = args.get("content").and_then(|v| v.as_str())?;
-            let old = match sandbox.resolve(path) {
-                Ok(full) => tokio::fs::read_to_string(&full).await.unwrap_or_default(),
+            let (note, old) = match sandbox.resolve(path) {
+                Ok(full) => existing_text(&full).await,
                 // A new file: all of its content is shown as added.
-                Err(SandboxError::Canonicalize(_)) => String::new(),
+                Err(SandboxError::Canonicalize(e)) if e.kind() == ErrorKind::NotFound => {
+                    (String::new(), String::new())
+                }
+                Err(SandboxError::Canonicalize(e)) => (unreadable_note(&e), String::new()),
                 Err(SandboxError::PathEscape { .. }) => return None,
             };
-            Some(unified_diff_text(&old, new_c, &escape_inline(path)))
+            let diff = unified_diff_text(&old, new_c, &escape_inline(path));
+            Some(format!("{note}{diff}"))
         }
         "edit" => {
             let path = args.get("path").and_then(|v| v.as_str())?;
@@ -92,6 +99,34 @@ async fn file_change_diff(sandbox: &Sandbox, tool_name: &str, args: &Value) -> O
             .map(str::to_owned),
         _ => None,
     }
+}
+
+/// Text that a write would replace. When it cannot be shown, a note says what is there instead, so
+/// that the diff does not look like the one of a new file.
+async fn existing_text(path: &Path) -> (String, String) {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            let size = bytes.len();
+            match String::from_utf8(bytes) {
+                Ok(text) => (String::new(), text),
+                Err(_) => {
+                    let note = format!(
+                        "Replaces an existing file of {size} bytes that is not UTF-8 text. Its content is not shown.\n\n"
+                    );
+                    (note, String::new())
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (String::new(), String::new()),
+        Err(e) => (unreadable_note(&e), String::new()),
+    }
+}
+
+fn unreadable_note(error: &std::io::Error) -> String {
+    format!(
+        "This path could not be read ({}), so it may hold a file that is replaced. Its content is not shown.\n\n",
+        error.kind()
+    )
 }
 
 /// `decision` value of a journaled permission gate.

@@ -1,6 +1,7 @@
 //! Akmon CLI entry point: parses the command line and dispatches to one module per command.
 
 mod agent_setup;
+mod approval_prompt;
 mod audit_cmd;
 mod bundle_attest;
 mod bundle_cmd;

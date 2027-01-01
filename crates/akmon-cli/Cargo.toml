@@ -42,8 +42,14 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.22.1"
 time.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["termios"] }
+
 [dev-dependencies]
 akmon-journal = { path = "../akmon-journal", features = ["test-utils"] }
 async-trait = "0.1"
 ring = "0.17"
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["fs", "pty", "termios"] }

@@ -88,7 +88,7 @@ pub use policy_profiles::{
 };
 pub use sandbox::{Sandbox, SandboxError};
 pub use secret::Secret;
-pub use terminal::{escape_inline, escape_text, is_unsafe_in_terminal};
+pub use terminal::{escape_inline, escape_preview, escape_text, is_unsafe_in_terminal};
 pub use text::{truncate_at_char_boundary, truncate_string_at_char_boundary};
 pub use timestamp::{TimestampError, UtcTimestamp};
 

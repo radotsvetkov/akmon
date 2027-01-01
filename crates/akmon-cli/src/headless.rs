@@ -9,7 +9,7 @@ use akmon_config::AkmonGlobalConfig;
 use akmon_core::UtcTimestamp;
 use akmon_core::{
     AgentConfig, AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyEngine,
-    PolicyEngineMode, PolicyVerdict, Sandbox, escape_inline, escape_text, write_audit_jsonl,
+    PolicyEngineMode, Sandbox, escape_inline, escape_text, write_audit_jsonl,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::Message;
@@ -31,7 +31,7 @@ use crate::run_report::{
     RunTotals, UnattendedDenial, build_run_report, exit_code_for_agent_error, print_run_report,
     write_evidence_artifact,
 };
-use crate::{policy_cmd, session_transcript};
+use crate::{approval_prompt, policy_cmd, session_transcript};
 
 /// Everything the sessions of one headless invocation share.
 struct HeadlessContext<'a> {
@@ -561,11 +561,7 @@ async fn run_event_printer(
                 request,
                 diff_preview,
             } => {
-                eprintln!("{}", request.terminal_text());
-                if let Some(diff) = diff_preview {
-                    let colored = akmon_tools::colorize_unified_diff(&escape_text(&diff));
-                    eprint!("{colored}");
-                }
+                approval_prompt::show(&request, diff_preview.as_deref());
                 if let Some(reason) = no_approver {
                     eprintln!(
                         "akmon: denied: {reason}; allow it with a policy (--policy-profile, --policy-pack)"
@@ -579,29 +575,9 @@ async fn run_event_printer(
                         .await;
                     continue;
                 }
-                let line: String = tokio::task::spawn_blocking(|| {
-                    eprint!("Allow? [y=once / Y=remember session / n=N]: ");
-                    let _ = std::io::stderr().flush();
-                    let mut buf = String::new();
-                    let _ = std::io::stdin().read_line(&mut buf);
-                    buf
-                })
-                .await
-                .unwrap_or_default();
-                let t = line.trim();
-                let reply = if t == "Y" {
-                    InteractivePolicyReply {
-                        verdict: PolicyVerdict::Allow,
-                        remember_for_session: true,
-                        allow_all_writes_session: false,
-                        shell_allow_prefix: None,
-                        denial_reason: None,
-                    }
-                } else if t.eq_ignore_ascii_case("y") {
-                    InteractivePolicyReply::allow_once()
-                } else {
-                    InteractivePolicyReply::deny()
-                };
+                let reply = tokio::task::spawn_blocking(approval_prompt::ask)
+                    .await
+                    .unwrap_or_else(|_| InteractivePolicyReply::deny());
                 let _ = policy_tx.send(reply).await;
             }
             AgentEvent::UsageReport {

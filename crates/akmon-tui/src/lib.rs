@@ -9,6 +9,7 @@ mod agent;
 mod app;
 mod command;
 mod config;
+mod confirm_keys;
 mod cost_estimate;
 mod layout;
 mod message;
@@ -33,7 +34,9 @@ pub use command::{SessionSideEffect, UiCommand};
 pub use config::TuiLaunchConfig;
 pub use cost_estimate::estimate_cost_usd;
 pub use message::TuiMessage;
-pub use render::{message_line_count, message_to_lines, paint_message_viewport};
+pub use render::{
+    message_line_count, message_to_lines, paint_message_viewport, prompt_rows, terminal_columns,
+};
 pub use runner::{TuiRunError, run_blocking, run_interactive};
 pub use session_index::{SessionEntry, SessionIndex, canonical_key};
 pub use session_persist::{

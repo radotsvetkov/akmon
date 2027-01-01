@@ -1,0 +1,242 @@
+//! Which keys answer a permission prompt, and when.
+//!
+//! Keys typed before the user could read the prompt must not approve anything. So a prompt takes
+//! approving keys only after it was on screen for [`ANSWER_DELAY`] without typing, starts on Deny,
+//! and asks for Enter after any choice that lasts for the whole session.
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::state::{ConfirmChoice, ConfirmationDialog, OperationType};
+
+/// How long a prompt must be on screen without typing before a key can approve it.
+pub(crate) const ANSWER_DELAY: Duration = Duration::from_millis(500);
+
+/// A final answer to a permission prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Deny,
+    AllowOnce,
+    /// The same request for the rest of the session.
+    AllowSame,
+    /// Every file write for the rest of the session.
+    AllowAllWrites,
+    /// Every shell command that starts with this word for the rest of the session.
+    AllowShellPrefix(String),
+}
+
+/// Scroll range of the prompt as it is drawn now.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScrollLimits {
+    pub(crate) max: u16,
+    pub(crate) page: u16,
+}
+
+/// Applies `key` to `dlg` and returns the answer that it gives, if any.
+pub(crate) fn press(
+    dlg: &mut ConfirmationDialog,
+    key: KeyEvent,
+    limits: ScrollLimits,
+    now: Instant,
+) -> Option<Answer> {
+    let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+    let scroll = dlg.scroll_offset.min(limits.max);
+    match key.code {
+        // Denying is always possible.
+        KeyCode::Esc => return Some(Answer::Deny),
+        KeyCode::Char('n' | 'N') if plain => return Some(Answer::Deny),
+        KeyCode::PageUp => dlg.scroll_offset = scroll.saturating_sub(limits.page),
+        KeyCode::PageDown => {
+            dlg.scroll_offset = scroll.saturating_add(limits.page).min(limits.max);
+        }
+        KeyCode::Up => dlg.scroll_offset = scroll.saturating_sub(1),
+        KeyCode::Down => dlg.scroll_offset = scroll.saturating_add(1).min(limits.max),
+        _ if !dlg.takes_answers(now) => dlg.restart_answer_delay(now),
+        KeyCode::Char('k') if plain => dlg.scroll_offset = scroll.saturating_sub(1),
+        KeyCode::Char('j') if plain => {
+            dlg.scroll_offset = scroll.saturating_add(1).min(limits.max);
+        }
+        KeyCode::BackTab | KeyCode::Left => dlg.cycle_choice_back(),
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => dlg.cycle_choice_back(),
+        KeyCode::Tab | KeyCode::Right => dlg.cycle_choice(),
+        KeyCode::Enter if plain => return Some(selected_answer(dlg)),
+        KeyCode::Char('1' | 'y') if plain => return Some(Answer::AllowOnce),
+        KeyCode::Char('2' | 'Y' | 's' | 'S') if plain => {
+            dlg.selected_option = ConfirmChoice::AllowAlways;
+        }
+        KeyCode::Char('p' | 'P') if plain && broad_answer(dlg) == Some(Answer::AllowAllWrites) => {
+            dlg.selected_option = ConfirmChoice::AllowBroad;
+        }
+        KeyCode::Char('r' | 'R')
+            if plain && matches!(broad_answer(dlg), Some(Answer::AllowShellPrefix(_))) =>
+        {
+            dlg.selected_option = ConfirmChoice::AllowBroad;
+        }
+        // Not an answer: the user is typing something else.
+        _ => dlg.restart_answer_delay(now),
+    }
+    None
+}
+
+fn selected_answer(dlg: &ConfirmationDialog) -> Answer {
+    match dlg.selected_option {
+        ConfirmChoice::Allow => Answer::AllowOnce,
+        ConfirmChoice::AllowAlways => Answer::AllowSame,
+        ConfirmChoice::AllowBroad => broad_answer(dlg).unwrap_or(Answer::Deny),
+        ConfirmChoice::Deny | ConfirmChoice::ViewMore => Answer::Deny,
+    }
+}
+
+/// What the broad choice of `dlg` allows, if it offers one.
+fn broad_answer(dlg: &ConfirmationDialog) -> Option<Answer> {
+    if !dlg.broad_choice_enabled {
+        return None;
+    }
+    match &dlg.operation {
+        OperationType::WriteFile { .. } | OperationType::EditFile { .. } => {
+            Some(Answer::AllowAllWrites)
+        }
+        OperationType::RunShell { command, .. } => {
+            crate::render::shell_prefix_hint(command).map(Answer::AllowShellPrefix)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akmon_core::ConfirmationRequest;
+
+    const LIMITS: ScrollLimits = ScrollLimits { max: 9, page: 3 };
+
+    fn write() -> ConfirmationDialog {
+        let request = ConfirmationRequest::FileChange { path: "x1".into() };
+        crate::render::dialog_from_confirmation(&request, Some("+a"))
+    }
+
+    fn shell() -> ConfirmationDialog {
+        let request = ConfirmationRequest::Shell {
+            command: "touch one".into(),
+            cwd: "/work".into(),
+        };
+        crate::render::dialog_from_confirmation(&request, None)
+    }
+
+    fn char_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    /// Presses `keys` with `gap` between them, the first one `gap` after the prompt was drawn.
+    fn type_keys(
+        dlg: &mut ConfirmationDialog,
+        keys: impl IntoIterator<Item = KeyEvent>,
+        gap: Duration,
+    ) -> Option<Answer> {
+        let mut now = Instant::now();
+        dlg.quiet_since = Some(now);
+        keys.into_iter().find_map(|key| {
+            now += gap;
+            press(dlg, key, LIMITS, now)
+        })
+    }
+
+    #[test]
+    fn typing_that_runs_into_a_prompt_does_not_approve_it() {
+        let gap = ANSWER_DELAY - Duration::from_millis(1);
+        for mut dlg in [write(), shell()] {
+            let mut keys: Vec<_> = "yes please sYpPrR12".chars().map(char_key).collect();
+            keys.push(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            keys.push(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(type_keys(&mut dlg, keys, gap), None);
+            assert_eq!(dlg.selected_option, ConfirmChoice::Deny);
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_was_never_drawn_can_only_be_denied() {
+        let later = Instant::now() + ANSWER_DELAY * 10;
+        let mut dlg = write();
+        assert_eq!(press(&mut dlg, char_key('y'), LIMITS, later), None);
+        assert_eq!(
+            press(&mut dlg, char_key('n'), LIMITS, later),
+            Some(Answer::Deny)
+        );
+    }
+
+    #[test]
+    fn session_wide_answers_need_enter() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let cases = [
+            (write(), 'p', Answer::AllowAllWrites),
+            (shell(), 'r', Answer::AllowShellPrefix("touch".into())),
+            (write(), 's', Answer::AllowSame),
+            (shell(), 'Y', Answer::AllowSame),
+        ];
+        for (dlg, key, expected) in cases {
+            assert_eq!(
+                type_keys(&mut dlg.clone(), [char_key(key)], ANSWER_DELAY),
+                None
+            );
+            let answer = type_keys(&mut dlg.clone(), [char_key(key), enter], ANSWER_DELAY);
+            assert_eq!(answer, Some(expected));
+            // The rest of a word takes the choice back.
+            let keys = [char_key(key), char_key('l'), enter];
+            let answer = type_keys(&mut dlg.clone(), keys, ANSWER_DELAY);
+            assert_eq!(answer, Some(Answer::Deny));
+        }
+    }
+
+    #[test]
+    fn enter_alone_denies_and_y_allows_once() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            type_keys(&mut write(), [enter], ANSWER_DELAY),
+            Some(Answer::Deny)
+        );
+        for key in ['y', '1'] {
+            let answer = type_keys(&mut write(), [char_key(key)], ANSWER_DELAY);
+            assert_eq!(answer, Some(Answer::AllowOnce));
+        }
+    }
+
+    #[test]
+    fn control_and_alt_combinations_are_no_answers() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for mut dlg in [write(), shell()] {
+                for key in "y1s2prYPRn".chars() {
+                    let key = KeyEvent::new(KeyCode::Char(key), modifiers);
+                    assert_eq!(type_keys(&mut dlg, [key], ANSWER_DELAY), None, "{key:?}");
+                    assert_eq!(dlg.selected_option, ConfirmChoice::Deny, "{key:?}");
+                }
+                let key = KeyEvent::new(KeyCode::Enter, modifiers);
+                assert_eq!(type_keys(&mut dlg, [key], ANSWER_DELAY), None);
+                assert_eq!(
+                    type_keys(&mut dlg, [enter], ANSWER_DELAY),
+                    Some(Answer::Deny)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_choice_that_is_not_offered_cannot_be_selected() {
+        for (mut dlg, key) in [(write(), 'r'), (shell(), 'p')] {
+            assert_eq!(type_keys(&mut dlg, [char_key(key)], ANSWER_DELAY), None);
+            assert_eq!(dlg.selected_option, ConfirmChoice::Deny);
+        }
+    }
+
+    #[test]
+    fn scrolling_works_at_once_and_does_not_restart_the_delay() {
+        let mut dlg = write();
+        let start = Instant::now();
+        dlg.mark_shown(start);
+        let down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+        press(&mut dlg, down, LIMITS, start + ANSWER_DELAY / 2);
+        assert_eq!(dlg.scroll_offset, 3);
+        assert!(dlg.takes_answers(start + ANSWER_DELAY));
+    }
+}

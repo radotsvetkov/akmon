@@ -35,7 +35,7 @@ mod write_file;
 pub use apply_patch::ApplyPatchTool;
 pub use ask_followup::AskFollowupTool;
 pub use context::{ToolContext, project_hash_for_root};
-pub use diff_render::{colorize_unified_diff, render_diff, unified_diff_text};
+pub use diff_render::{colorize_unified_diff, diff_line_color, render_diff, unified_diff_text};
 pub use edit::EditTool;
 pub use git::{GitTool, git_call_is_read_only, git_command_line, try_auto_commit_after_file_tool};
 pub use journaling::JournalingTool;

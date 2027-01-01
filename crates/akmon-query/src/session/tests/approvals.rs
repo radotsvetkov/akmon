@@ -193,3 +193,26 @@ async fn changed_files_come_from_the_tool_and_not_from_error_text() {
         assert_eq!(modified, expected);
     }
 }
+
+#[tokio::test]
+async fn replacing_a_file_that_cannot_be_shown_does_not_look_like_a_new_file() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    std::fs::write(tmp.path().join("latin1.txt"), b"caf\xe9 secret\n").expect("write");
+    std::fs::write(tmp.path().join("text.txt"), "old\n").expect("write");
+    std::fs::create_dir(tmp.path().join("dir")).expect("dir");
+    let write = |path: &str| ("write_file", json!({"path": path, "content": "new\n"}));
+    let calls = ["latin1.txt", "dir", "text.txt", "new.txt"].map(write);
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(akmon_tools::WriteFileTool::new())];
+    let deny = InteractivePolicyReply::deny();
+    let (shown, _) = prompts(tmp.path(), tools, &calls, &deny).await;
+    let previews: Vec<&str> = shown.iter().filter_map(|(_, p)| p.as_deref()).collect();
+    assert_eq!(previews.len(), 4, "{shown:?}");
+    assert!(
+        previews[0].starts_with("Replaces an existing file of 12 bytes that is not UTF-8"),
+        "{}",
+        previews[0]
+    );
+    assert!(previews[1].starts_with("This path could not be read"));
+    assert!(previews[2].starts_with("---") && previews[2].contains("-old"));
+    assert!(previews[3].starts_with("---") && previews[3].contains("+new"));
+}

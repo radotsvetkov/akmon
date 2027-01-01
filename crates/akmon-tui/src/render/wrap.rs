@@ -97,6 +97,23 @@ pub(crate) fn hard_wrap(line: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// Rows of at most `width` columns that show all of `line`, for approval prompts.
+///
+/// `line` must already be escaped with one of the functions in [`akmon_core::terminal`].
+#[must_use]
+pub fn prompt_rows(line: &str, width: usize) -> Vec<String> {
+    hard_wrap(&show_zero_width(&expand_tabs(line)), width)
+}
+
+/// Columns of the terminal, or 80 when they are not known.
+#[must_use]
+pub fn terminal_columns() -> usize {
+    match crossterm::terminal::size() {
+        Ok((columns, _)) if columns > 0 => usize::from(columns),
+        _ => 80,
+    }
+}
+
 /// Escapes the clusters that take no column, which `ratatui` would leave out.
 #[must_use]
 pub(crate) fn show_zero_width(text: &str) -> Cow<'_, str> {

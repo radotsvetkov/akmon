@@ -16,19 +16,28 @@ pub fn unified_diff_text(original: &str, new_content: &str, path: &str) -> Strin
 pub fn colorize_unified_diff(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().saturating_mul(2));
     for line in raw.lines() {
-        let colored = if line.starts_with('+') && !line.starts_with("+++") {
-            format!("\x1b[32m{line}\x1b[0m")
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            format!("\x1b[31m{line}\x1b[0m")
-        } else if line.starts_with("@@") {
-            format!("\x1b[2;36m{line}\x1b[0m")
-        } else {
-            line.to_string()
+        let colored = match diff_line_color(line) {
+            Some(color) => format!("{color}{line}\x1b[0m"),
+            None => line.to_string(),
         };
         out.push_str(&colored);
         out.push('\n');
     }
     out
+}
+
+/// ANSI sequence that starts the color of a unified diff line, if it has one.
+#[must_use]
+pub fn diff_line_color(line: &str) -> Option<&'static str> {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        Some("\x1b[32m")
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        Some("\x1b[31m")
+    } else if line.starts_with("@@") {
+        Some("\x1b[2;36m")
+    } else {
+        None
+    }
 }
 
 /// Full ANSI-colored unified diff (for stdout/stderr in headless mode).

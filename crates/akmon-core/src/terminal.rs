@@ -43,6 +43,59 @@ pub fn escape_text(value: &str) -> Cow<'_, str> {
     }
 }
 
+/// Escapes what a user is asked to approve, and counts the characters that had to be escaped.
+///
+/// Like [`escape_text`], but every invisible character is shown, because text can be hidden in
+/// them. Only a single variation selector or joiner inside an emoji stays as it is.
+#[must_use]
+pub fn escape_preview(value: &str) -> (String, usize) {
+    let value = value.replace("\r\n", "\n");
+    let mut out = String::with_capacity(value.len() + 16);
+    let mut hidden = 0;
+    // The two characters before the current one.
+    let (mut before, mut last) = (None, None);
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let in_emoji = match ch {
+            '\u{fe0f}' => last.is_some_and(is_emoji),
+            '\u{200d}' => {
+                let base = if last == Some('\u{fe0f}') {
+                    before
+                } else {
+                    last
+                };
+                base.is_some_and(is_emoji) && chars.peek().copied().is_some_and(is_emoji)
+            }
+            _ => false,
+        };
+        let is_hidden = match ch {
+            '\n' | '\t' => false,
+            _ => ch.is_control() || (is_invisible(ch) && !in_emoji),
+        };
+        if is_hidden {
+            hidden += 1;
+            out.push_str(&escape(ch.encode_utf8(&mut [0; 4]), |_| true));
+        } else {
+            out.push(ch);
+        }
+        (before, last) = (last, Some(ch));
+    }
+    (out, hidden)
+}
+
+/// Symbols that variation selectors and joiners combine into emoji. All of them can be seen.
+fn is_emoji(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139
+            | 0x2190..=0x21FF
+            | 0x2300..=0x27BF
+            | 0x2900..=0x297F
+            | 0x2B00..=0x2BFF
+            | 0x1F000..=0x1FAFF
+    )
+}
+
 /// Whether `ch` must not reach a terminal cell: a control character (line breaks and tabs included)
 /// or an invisible character that [`escape_text`] escapes.
 #[must_use]
@@ -199,6 +252,34 @@ mod tests {
         assert_eq!(escape_text(prose), prose);
         assert!(!prose.chars().any(is_unsafe_in_terminal));
         assert_eq!(escape_text("a\u{fff0}\u{e0002}"), "a\\u{fff0}\\u{e0002}");
+    }
+
+    #[test]
+    fn a_preview_shows_every_invisible_character_outside_emoji() {
+        for emoji in [
+            "\u{2764}\u{fe0f}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}",
+            "a\r\n\tb",
+        ] {
+            assert_eq!(escape_preview(emoji), (emoji.replace("\r\n", "\n"), 0));
+        }
+        for (text, shown, count) in [
+            ("x\u{e0100}\u{fe0f}", "x\\u{e0100}\\u{fe0f}", 2),
+            ("\u{2764}\u{fe0f}\u{fe0f}", "\u{2764}\u{fe0f}\\u{fe0f}", 1),
+            (
+                "\u{1f469}\u{200d}\u{200d}x",
+                "\u{1f469}\\u{200d}\\u{200d}x",
+                2,
+            ),
+            (
+                "a\u{3164}\u{ad}\u{200b}\x1b",
+                "a\\u{3164}\\u{00ad}\\u{200b}\\x1b",
+                4,
+            ),
+        ] {
+            assert_eq!(escape_preview(text), (shown.to_owned(), count));
+        }
     }
 
     #[test]

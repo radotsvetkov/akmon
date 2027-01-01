@@ -87,6 +87,7 @@ dependencies = [
  "hex",
  "reqwest 0.12.28",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
