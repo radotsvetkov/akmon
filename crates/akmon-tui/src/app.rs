@@ -666,12 +666,12 @@ impl TuiApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::path::Path;
 
-    fn sample_config() -> TuiLaunchConfig {
+    pub(crate) fn sample_config() -> TuiLaunchConfig {
         TuiLaunchConfig {
             version: "1.3.0-test".into(),
             project_root: Path::new("/tmp/Akmon").to_path_buf(),

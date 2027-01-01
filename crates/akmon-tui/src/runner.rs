@@ -483,6 +483,9 @@ fn drain_bridge_messages(
                 }
                 app.recompute_scroll_after_append(msg_h, width);
             }
+            BridgeMsg::SessionChanged => {
+                crate::slash_exec::sync_app_with_session(app, &lock_config_clone(shared_config));
+            }
             BridgeMsg::OllamaCatalog(probe) => {
                 app.runtime.ollama_probe = probe;
             }
@@ -1752,7 +1755,7 @@ fn print_exit_summary(app: &TuiApp) {
     println!("  {bar}");
     println!();
 
-    println!("  {dim}Audit log{reset}  .akmon/audit/{sid_short}.jsonl");
+    println!("  {dim}Audit log{reset}  {}", app.audit_log_path.display());
     println!();
     println!("  {amber}Goodbye!{reset}");
     println!();

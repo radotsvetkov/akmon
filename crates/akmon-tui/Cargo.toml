@@ -25,4 +25,5 @@ unicode-width = "0.2"
 uuid = { workspace = true }
 
 [dev-dependencies]
+akmon-journal = { path = "../akmon-journal" }
 tempfile = "3"

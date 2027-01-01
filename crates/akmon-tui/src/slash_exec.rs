@@ -135,6 +135,14 @@ fn refresh_app_provider_labels(app: &mut TuiApp, cfg: &TuiLaunchConfig) {
     app.runtime.free_local_inference = cfg.is_free_local_inference();
 }
 
+/// Shows the session id, audit log and model of `cfg`, which the agent session now uses.
+pub(crate) fn sync_app_with_session(app: &mut TuiApp, cfg: &TuiLaunchConfig) {
+    app.session_id = cfg.session_id;
+    app.audit_log_path.clone_from(&cfg.audit_log_path);
+    app.model_name.clone_from(&cfg.model_name);
+    refresh_app_provider_labels(app, cfg);
+}
+
 /// Outcome of handling one slash line (buffer already consumed by caller).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashHandled {
@@ -179,11 +187,11 @@ fn dispatch(
                 let _ = tx.send(SessionSideEffect::ClearAgentContext);
             }
             let mut info = String::from(
-                "Cleared on-screen history. Requested agent context clear; AKMON.md and specs on disk preserved.",
+                "Cleared on-screen history. AKMON.md and .akmon/specs notes are unchanged.",
             );
             if arg.is_some_and(|a| a.trim() == "--hard") {
                 info.push_str(
-                    " `--hard` was removed: Akmon no longer deletes your `.akmon/specs/*.md` notes.",
+                    " `--hard` was removed: Akmon never deletes or moves your .akmon/specs notes.",
                 );
             }
             app.push_system_info(info);
@@ -214,6 +222,8 @@ fn dispatch(
                 };
                 g.session_id = new_id;
                 g.audit_log_path = audit.clone();
+                g.journal_resume = false;
+                g.resume_messages = None;
             }
             app.session_id = new_id;
             app.audit_log_path = audit;

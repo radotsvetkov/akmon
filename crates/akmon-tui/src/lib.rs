@@ -18,6 +18,7 @@ mod overlay;
 mod paths;
 mod render;
 mod runner;
+mod session_host;
 mod session_persist;
 mod slash;
 mod slash_exec;

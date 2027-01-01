@@ -1,47 +1,25 @@
-//! Tokio task that runs [`AgentSession`] and bridges events to the blocking TUI thread.
+//! Tokio task that runs [`AgentSession`](akmon_query::AgentSession) and bridges events to the
+//! blocking TUI thread.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use akmon_core::{
-    AgentConfig, AgentEvent, InteractivePolicyReply, McpServerConfig, PolicyEngine,
-    PolicyEngineMode, PolicyVerdict, Sandbox, save_plan_markdown, write_audit_jsonl,
+    AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyVerdict, save_plan_markdown,
+    write_audit_jsonl,
 };
-use akmon_models::{LlmProvider, Message, MessageRole, OllamaProbe};
-use akmon_query::{
-    AgentSession, DefaultAgentSession, open_or_resume_default_journal_handle, write_handoff_file,
-};
-use akmon_tools::{
-    ApplyPatchTool, AskFollowupTool, EditTool, GitTool, ListDirectoryTool, MemoryWriteTool,
-    PatchTool, ReadFileTool, SearchTool, ShellTool, TodoWriteTool, WebFetchTool, WriteFileTool,
-    discover_mcp_tools,
-};
+use akmon_models::OllamaProbe;
+use akmon_query::write_handoff_file;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
 use crate::command::UiCommand;
 use crate::config::TuiLaunchConfig;
-use crate::message::TuiMessage;
+use crate::session_host::{OpenSession, PolicySenderSlot, SessionHost, report_error};
+use crate::session_persist::default_audit_log_path;
 
-fn tui_messages_to_model_messages(msgs: &[TuiMessage]) -> Vec<Message> {
-    msgs.iter()
-        .filter_map(|m| match m {
-            TuiMessage::User { content } => Some(Message {
-                role: MessageRole::User,
-                content: content.clone(),
-            }),
-            TuiMessage::Assistant {
-                content,
-                complete: true,
-                ..
-            } => Some(Message {
-                role: MessageRole::Assistant,
-                content: content.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
+/// Planner used for `/architect` when none is configured.
+const DEFAULT_PLANNER_MODEL: &str = "llama3.2";
 
 /// One user-submitted agent invocation from the TUI input loop.
 #[derive(Debug, Clone)]
@@ -75,201 +53,116 @@ pub enum BridgeMsg {
         /// When `true`, reload `AKMON.md` from disk into [`TuiLaunchConfig`] and rebuild the agent session.
         reload_akmon_md: bool,
     },
+    /// The agent session now has the id, audit log and model found in the shared launch
+    /// configuration.
+    SessionChanged,
     /// Ollama `/api/tags` probe finished (startup background refresh or explicit `/model`).
     OllamaCatalog(OllamaProbe),
 }
 
-type PolicySenderSlot = Arc<tokio::sync::Mutex<Option<mpsc::Sender<InteractivePolicyReply>>>>;
 type QuestionAnswerSenderSlot = Arc<tokio::sync::Mutex<Option<mpsc::Sender<String>>>>;
 
-fn build_tool_registry(
-    shell_allow: &[String],
-    web_fetch: bool,
-    has_git_root: bool,
-    plan_mode: bool,
-) -> Vec<Box<dyn akmon_tools::Tool>> {
-    if plan_mode {
-        let mut tools: Vec<Box<dyn akmon_tools::Tool>> = vec![
-            Box::new(ReadFileTool::new()),
-            Box::new(ListDirectoryTool::new()),
-            Box::new(SearchTool::new()),
-            Box::new(AskFollowupTool),
-            Box::new(TodoWriteTool),
-            Box::new(MemoryWriteTool),
-        ];
-        if web_fetch {
-            tools.push(Box::new(WebFetchTool::new()));
-        }
-        return tools;
-    }
-    let mut tools: Vec<Box<dyn akmon_tools::Tool>> = vec![
-        Box::new(ReadFileTool::new()),
-        Box::new(WriteFileTool::new()),
-        Box::new(ListDirectoryTool::new()),
-        Box::new(SearchTool::new()),
-        Box::new(EditTool::new()),
-        Box::new(PatchTool::new()),
-        Box::new(ApplyPatchTool::new()),
-        Box::new(AskFollowupTool),
-        Box::new(TodoWriteTool),
-        Box::new(MemoryWriteTool),
-    ];
-    if web_fetch {
-        tools.push(Box::new(WebFetchTool::new()));
-    }
-    if !shell_allow.is_empty() {
-        tools.push(Box::new(ShellTool::new(shell_allow.to_vec())));
-    }
-    if has_git_root {
-        tools.push(Box::new(GitTool::new()));
-    }
-    tools
+/// Runs tasks on agent sessions and streams their events to the UI.
+struct TurnRunner {
+    bridge_tx: std::sync::mpsc::SyncSender<BridgeMsg>,
+    question_tx_slot: QuestionAnswerSenderSlot,
+    interrupt: Arc<AtomicBool>,
 }
 
-async fn build_agent_session(
-    config: &TuiLaunchConfig,
-    policy_tx_slot: &PolicySenderSlot,
-    plan_mode: bool,
-    model_override: Option<&str>,
-) -> Result<(DefaultAgentSession, mpsc::Receiver<InteractivePolicyReply>), String> {
-    let (policy_tx, policy_rx) = mpsc::channel::<InteractivePolicyReply>(32);
-    {
-        let mut guard = policy_tx_slot.lock().await;
-        *guard = Some(policy_tx);
-    }
-
-    let model = model_override
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| config.model_name.clone());
-    let provider: Arc<dyn LlmProvider> = match config.llm_connect_for_model(model).resolve() {
-        Ok(p) => p,
-        Err(e) => return Err(e.to_string()),
-    };
-
-    let policy_mode = if config.auto_yes {
-        if config.web_fetch && config.yes_web {
-            PolicyEngineMode::AutoApproveReadsAndFetch {
-                confirm_writes: true,
-            }
-        } else {
-            PolicyEngineMode::AutoApproveReads {
-                confirm_writes: true,
-            }
-        }
-    } else {
-        PolicyEngineMode::Interactive
-    };
-    let policy = Arc::new(PolicyEngine::new(policy_mode));
-    let sandbox = Arc::new(Sandbox::with_git_root(
-        config.project_root.clone(),
-        config.sandbox_has_git_root,
-    ));
-
-    let mut tools = build_tool_registry(
-        &config.shell_allow,
-        config.web_fetch,
-        config.sandbox_has_git_root,
-        plan_mode,
-    );
-    if !plan_mode {
-        for url in &config.mcp_servers {
-            let server = McpServerConfig {
-                name: url.to_string(),
-                url: url.to_string(),
-                description: String::new(),
-            };
-            if let Ok(mcp_tools) = discover_mcp_tools(&server).await {
-                for t in mcp_tools {
-                    tools.push(Box::new(t));
+impl TurnRunner {
+    async fn run(&self, open: &mut OpenSession, task: String) -> Result<(), AgentError> {
+        let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
+        let bridge_ev = self.bridge_tx.clone();
+        let forward = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if bridge_ev.send(BridgeMsg::Agent(ev)).is_err() {
+                    break;
                 }
             }
+        });
+        let (q_tx, q_rx) = mpsc::channel::<String>(8);
+        *self.question_tx_slot.lock().await = Some(q_tx);
+        let outcome = open
+            .session
+            .run(
+                task,
+                ev_tx,
+                &mut open.policy_rx,
+                &mut Some(q_rx),
+                Some(Arc::clone(&self.interrupt)),
+            )
+            .await;
+        *self.question_tx_slot.lock().await = None;
+        let _ = forward.await;
+        outcome
+    }
+
+    fn status(&self, message: String) {
+        let _ = self.bridge_tx.send(BridgeMsg::StatusInfo(message));
+    }
+
+    fn write_audit(&self, path: &std::path::Path, events: &[AuditEvent]) {
+        if let Err(e) = write_audit_jsonl(path, events) {
+            report_error(&self.bridge_tx, format!("audit write: {e}"));
         }
     }
 
-    let agent_config = AgentConfig {
-        max_iterations: config.max_iterations,
-        confirmation_timeout_secs: 30,
-        session_id: config.session_id,
-        auto_commit: if plan_mode { false } else { config.auto_commit },
-        model_estimates: config.model_estimates.clone(),
-        ..AgentConfig::default()
-    };
-
-    let journal =
-        open_or_resume_default_journal_handle(agent_config.session_id, config.journal_resume)
-            .map_err(|e| format!("journal: {e}"))?;
-    let mut session = AgentSession::new(
-        agent_config,
-        Arc::clone(&policy),
-        provider,
-        tools,
-        Arc::clone(&sandbox),
-        config.akmon_md.clone(),
-        plan_mode,
-        journal,
-    )
-    .map_err(|e| format!("session: {e}"))?;
-    if config.journal_resume {
-        if let Some(msgs) = &config.resume_messages {
-            let model_msgs = tui_messages_to_model_messages(msgs);
-            if !model_msgs.is_empty() {
-                session.restore_context_from_messages(model_msgs);
-            }
-        }
+    /// Plain or `/plan` turn. Returns the plan text of a successful `/plan` turn.
+    async fn run_turn(
+        &self,
+        host: &mut SessionHost,
+        turn: &AgentTurn,
+    ) -> Result<Option<String>, String> {
+        let open = host.ensure_open().await?;
+        open.select_tools(turn.plan_only).await;
+        // A failed run has already reported its error as an event.
+        let outcome = self.run(open, turn.task.clone()).await;
+        Ok((turn.plan_only && outcome.is_ok()).then(|| open.session.result_text().to_string()))
     }
 
-    Ok((session, policy_rx))
-}
-
-fn apply_plan_tool_state(session: &mut DefaultAgentSession, cfg: &TuiLaunchConfig) {
-    let tools = build_tool_registry(
-        &cfg.shell_allow,
-        cfg.web_fetch,
-        cfg.sandbox_has_git_root,
-        true,
-    );
-    session.replace_tools(tools);
-    session.set_plan_mode(true);
-}
-
-async fn apply_full_tools_with_mcp(
-    session: &mut DefaultAgentSession,
-    cfg: &TuiLaunchConfig,
-) -> Result<(), String> {
-    let mut tools = build_tool_registry(
-        &cfg.shell_allow,
-        cfg.web_fetch,
-        cfg.sandbox_has_git_root,
-        false,
-    );
-    for url in &cfg.mcp_servers {
-        let server = McpServerConfig {
-            name: url.to_string(),
-            url: url.to_string(),
-            description: String::new(),
+    /// `/architect` turn: a planning session, then the plan on the main model.
+    async fn run_architect(&self, host: &mut SessionHost, turn: &AgentTurn) -> Result<(), String> {
+        let configured = host.ensure_open().await?.config.planner_model.clone();
+        let planner_model = match configured.trim() {
+            "" => DEFAULT_PLANNER_MODEL,
+            model => model,
         };
-        if let Ok(mcp_tools) = discover_mcp_tools(&server).await {
-            for t in mcp_tools {
-                tools.push(Box::new(t));
-            }
+        self.status(format!("Planner: {planner_model} — analyzing…"));
+        let mut planner = host.open_planner(planner_model).await?;
+        let outcome = self.run(&mut planner, turn.task.clone()).await;
+        let audit_path =
+            default_audit_log_path(&planner.config.project_root, planner.session.session_id());
+        self.write_audit(&audit_path, planner.session.audit_events());
+        let plan = planner.session.result_text().to_string();
+        // The journal has one writer: close the planner before the main session opens again.
+        drop(planner);
+        if let Err(e) = outcome {
+            return Err(format!("planning failed, nothing was implemented: {e}"));
         }
-    }
-    session.replace_tools(tools);
-    session.set_plan_mode(false);
-    Ok(())
-}
-
-fn lock_config(shared: &Arc<Mutex<TuiLaunchConfig>>) -> TuiLaunchConfig {
-    match shared.lock() {
-        Ok(g) => g.clone(),
-        Err(e) => e.into_inner().clone(),
+        if self.interrupt.load(Ordering::SeqCst) {
+            self.status("Planning interrupted; nothing was implemented.".into());
+            return Ok(());
+        }
+        let open = host.ensure_open().await?;
+        open.select_tools(false).await;
+        self.status(format!(
+            "Implementer: {} — implementing…",
+            open.config.model_name
+        ));
+        let task = format!(
+            "Implement this plan exactly:\n\n{plan}\n\nOriginal task: {}\n\nFollow the plan step by step. Do not deviate from the plan without explaining why.",
+            turn.task
+        );
+        // A failed run has already reported its error as an event.
+        let _ = self.run(open, task).await;
+        Ok(())
     }
 }
 
 /// Owns the long-lived agent session and executes each user task sequentially.
 ///
-/// `shared_config` is updated by the TUI (`/reset`, `/model`, `/resume`); `reload_notify` triggers a
-/// rebuild of [`AgentSession`] between idle turns.
+/// `shared_config` is updated by the TUI (`/reset`, `/model`, `/resume`); `reload_notify` replaces
+/// the agent session between turns (see [`crate::session_host`]).
 pub async fn run_agent_loop(
     shared_config: Arc<Mutex<TuiLaunchConfig>>,
     reload_notify: Arc<Notify>,
@@ -320,248 +213,70 @@ pub async fn run_agent_loop(
         }
     });
 
-    let initial = lock_config(&shared_config);
-    let (mut session, policy_rx) =
-        match build_agent_session(&initial, &policy_tx_slot, false, None).await {
-            Ok(x) => x,
-            Err(msg) => {
-                let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
-                    error: akmon_core::AgentError::SessionFailed { message: msg },
-                    recoverable: false,
-                }));
-                return;
-            }
-        };
-    let mut policy_opt = Some(policy_rx);
+    let mut host = SessionHost::new(shared_config, policy_tx_slot, bridge_tx.clone());
+    let runner = TurnRunner {
+        bridge_tx: bridge_tx.clone(),
+        question_tx_slot,
+        interrupt,
+    };
+    if let Err(e) = host.ensure_open().await {
+        report_error(&bridge_tx, e);
+    }
 
     loop {
+        // In order: a task typed after `/model` or `/clear` must not run on the old session.
         tokio::select! {
+            biased;
             _ = reload_notify.notified() => {
-                let cfg = lock_config(&shared_config);
-                match build_agent_session(&cfg, &policy_tx_slot, false, None).await {
-                    Ok((s, prx)) => {
-                        session = s;
-                        policy_opt = Some(prx);
-                    }
-                    Err(msg) => {
-                        let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
-                            error: akmon_core::AgentError::SessionFailed { message: msg },
-                            recoverable: true,
-                        }));
-                    }
+                if let Err(e) = host.reload().await {
+                    report_error(&bridge_tx, e);
                 }
             }
-            eff = session_effect_rx.recv() => {
-                let Some(eff) = eff else { continue };
-                match eff {
-                    crate::command::SessionSideEffect::ClearAgentContext => {
-                        let cfg = lock_config(&shared_config);
-                        let _ = write_handoff_file(&session, &cfg.project_root, &cfg.model_name);
-                        if let Err(e) =
-                            session.clear_transcript_soft(&cfg.project_root, false)
-                        {
-                            let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
-                                error: akmon_core::AgentError::SessionFailed {
-                                    message: format!("/clear: {e}"),
-                                },
-                                recoverable: true,
-                            }));
-                        } else {
-                            let msg =
-                                "Agent transcript cleared; AKMON.md and specs on disk preserved.";
-                            let _ = bridge_tx.send(BridgeMsg::StatusInfo(msg.into()));
-                        }
+            Some(eff) = session_effect_rx.recv() => match eff {
+                crate::command::SessionSideEffect::ClearAgentContext => {
+                    if let Some(open) = host.current() {
+                        let cfg = &open.config;
+                        let _ =
+                            write_handoff_file(&open.session, &cfg.project_root, &cfg.model_name);
+                    }
+                    match host.clear_conversation() {
+                        Ok(()) => runner.status(
+                            "Agent context cleared. AKMON.md and .akmon/specs notes are unchanged."
+                                .into(),
+                        ),
+                        Err(e) => report_error(&bridge_tx, format!("/clear: {e}")),
                     }
                 }
-            }
+            },
             recv = task_rx.recv() => {
                 let Some(turn) = recv else {
                     break;
                 };
-                let cfg = lock_config(&shared_config);
-                interrupt.store(false, Ordering::SeqCst);
-
-                let mut captured_plan: Option<String> = None;
-
-                if turn.architect {
-                    let pm = cfg.planner_model.trim();
-                    let planner_model = if pm.is_empty() {
-                        "llama3.2"
-                    } else {
-                        pm
-                    };
-                    let _ = bridge_tx.send(BridgeMsg::StatusInfo(format!(
-                        "Planner: {planner_model} — analyzing…"
-                    )));
-                    match build_agent_session(&cfg, &policy_tx_slot, true, Some(planner_model)).await {
-                        Ok((mut planner_session, prx)) => {
-                            let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
-                            let bridge_ev = bridge_tx.clone();
-                            let forward = tokio::spawn(async move {
-                                while let Some(ev) = ev_rx.recv().await {
-                                    if bridge_ev.send(BridgeMsg::Agent(ev)).is_err() {
-                                        break;
-                                    }
-                                }
-                            });
-                            let mut pop: Option<mpsc::Receiver<InteractivePolicyReply>> = Some(prx);
-                            let (q_tx, q_rx) = mpsc::channel::<String>(8);
-                            {
-                                let mut g = question_tx_slot.lock().await;
-                                *g = Some(q_tx);
-                            }
-                            let mut q_rx_opt = Some(q_rx);
-                            let _ = planner_session
-                                .run(
-                                    turn.task.clone(),
-                                    ev_tx,
-                                    &mut pop,
-                                    &mut q_rx_opt,
-                                    Some(Arc::clone(&interrupt)),
-                                )
-                                .await;
-                            {
-                                let mut g = question_tx_slot.lock().await;
-                                *g = None;
-                            }
-                            let _ = forward.await;
-                            let plan = planner_session.result_text().to_string();
-                            let _ = bridge_tx.send(BridgeMsg::StatusInfo(format!(
-                                "Implementer: {} — implementing…",
-                                cfg.model_name
-                            )));
-                            match build_agent_session(&cfg, &policy_tx_slot, false, None).await {
-                                Ok((s, prx)) => {
-                                    session = s;
-                                    policy_opt = Some(prx);
-                                }
-                                Err(msg) => {
-                                    let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
-                                        error: akmon_core::AgentError::SessionFailed {
-                                            message: msg,
-                                        },
-                                        recoverable: true,
-                                    }));
-                                    continue;
-                                }
-                            }
-                            let impl_task = format!(
-                                "Implement this plan exactly:\n\n{plan}\n\nOriginal task: {}\n\nFollow the plan step by step. Do not deviate from the plan without explaining why.",
-                                turn.task
-                            );
-                            let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
-                            let bridge_ev = bridge_tx.clone();
-                            let forward = tokio::spawn(async move {
-                                while let Some(ev) = ev_rx.recv().await {
-                                    if bridge_ev.send(BridgeMsg::Agent(ev)).is_err() {
-                                        break;
-                                    }
-                                }
-                            });
-                            let (q_tx, q_rx) = mpsc::channel::<String>(8);
-                            {
-                                let mut g = question_tx_slot.lock().await;
-                                *g = Some(q_tx);
-                            }
-                            let mut q_rx_opt = Some(q_rx);
-                            let _ = session
-                                .run(
-                                    impl_task,
-                                    ev_tx,
-                                    &mut policy_opt,
-                                    &mut q_rx_opt,
-                                    Some(Arc::clone(&interrupt)),
-                                )
-                                .await;
-                            {
-                                let mut g = question_tx_slot.lock().await;
-                                *g = None;
-                            }
-                            let _ = forward.await;
-                        }
-                        Err(msg) => {
-                            let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
-                                error: akmon_core::AgentError::SessionFailed { message: msg },
-                                recoverable: true,
-                            }));
-                            continue;
-                        }
-                    }
+                runner.interrupt.store(false, Ordering::SeqCst);
+                let outcome = if turn.architect {
+                    runner.run_architect(&mut host, &turn).await.map(|()| None)
                 } else {
-                    if turn.plan_only {
-                        apply_plan_tool_state(&mut session, &cfg);
-                    } else if let Err(e) = apply_full_tools_with_mcp(&mut session, &cfg).await {
-                        let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
-                            error: akmon_core::AgentError::SessionFailed { message: e },
-                            recoverable: true,
-                        }));
-                        continue;
-                    }
-                    let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
-                    let bridge_ev = bridge_tx.clone();
-                    let forward = tokio::spawn(async move {
-                        while let Some(ev) = ev_rx.recv().await {
-                            if bridge_ev.send(BridgeMsg::Agent(ev)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-
-                    let (q_tx, q_rx) = mpsc::channel::<String>(8);
-                    {
-                        let mut g = question_tx_slot.lock().await;
-                        *g = Some(q_tx);
-                    }
-                    let mut q_rx_opt = Some(q_rx);
-                    let run_outcome = session
-                        .run(
-                            turn.task.clone(),
-                            ev_tx,
-                            &mut policy_opt,
-                            &mut q_rx_opt,
-                            Some(Arc::clone(&interrupt)),
-                        )
-                        .await;
-                    {
-                        let mut g = question_tx_slot.lock().await;
-                        *g = None;
-                    }
-
-                    let _ = forward.await;
-
-                    if turn.plan_only {
-                        captured_plan = Some(session.result_text().to_string());
-                    }
-
-                    if run_outcome.is_err() {
-                        captured_plan = None;
-                    }
-                }
-
-                let plan_saved_path = match captured_plan.as_ref() {
-                    Some(body) => match save_plan_markdown(&cfg.project_root, &turn.task, body) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            let _ = bridge_tx.send(BridgeMsg::StatusInfo(format!(
-                                "Could not save plan under .akmon/plans/: {e}"
-                            )));
-                            None
-                        }
-                    },
-                    None => None,
+                    runner.run_turn(&mut host, &turn).await
                 };
-
-                if let Err(e) = write_audit_jsonl(&cfg.audit_log_path, session.audit_events()) {
-                    let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
-                        error: akmon_core::AgentError::SessionFailed {
-                            message: format!("audit write: {e}"),
-                        },
-                        recoverable: true,
-                    }));
+                let captured_plan = outcome.unwrap_or_else(|e| {
+                    report_error(&bridge_tx, e);
+                    None
+                });
+                let mut plan_saved_path = None;
+                if let Some(open) = host.current() {
+                    let cfg = &open.config;
+                    if let Some(body) = &captured_plan {
+                        match save_plan_markdown(&cfg.project_root, &turn.task, body) {
+                            Ok(p) => plan_saved_path = Some(p),
+                            Err(e) => runner.status(format!(
+                                "Could not save plan under .akmon/plans/: {e}"
+                            )),
+                        }
+                    }
+                    runner.write_audit(&cfg.audit_log_path, open.session.audit_events());
+                    let _ = write_handoff_file(&open.session, &cfg.project_root, &cfg.model_name);
                 }
-
-                let _ = write_handoff_file(&session, &cfg.project_root, &cfg.model_name);
-
+                // Always sent: the input stays blocked until the UI sees it.
                 let _ = bridge_tx.send(BridgeMsg::RunFinished {
                     captured_plan,
                     plan_saved_path,
@@ -570,3 +285,6 @@ pub async fn run_agent_loop(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

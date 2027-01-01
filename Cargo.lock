@@ -283,6 +283,7 @@ version = "3.0.0"
 dependencies = [
  "akmon-config",
  "akmon-core",
+ "akmon-journal",
  "akmon-models",
  "akmon-query",
  "akmon-tools",
