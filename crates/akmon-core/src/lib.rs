@@ -16,6 +16,7 @@
 //! - [`reliability`] — run reliability counters
 //! - [`fsm`] — agent state machine types and transition validation
 //! - [`mcp`] — MCP server configuration
+//! - [`net`] — URL host extraction for policy and URL redaction for records
 
 #![warn(missing_docs)]
 
@@ -27,6 +28,7 @@ pub mod fsm;
 /// Stack detection and capped “project intelligence” snippets for model context.
 pub mod lang_profile;
 pub mod mcp;
+pub mod net;
 pub mod permission;
 pub mod policy;
 pub mod policy_profiles;
@@ -68,11 +70,13 @@ pub use lang_profile::{
     language_incremental_profile_for_root,
 };
 pub use mcp::McpServerConfig;
+pub use net::{redact_url, url_origin};
 pub use permission::Permission;
 pub use policy::{
     FilesystemPolicyConfig, McpPolicyConfig, NetworkPolicyConfig, PatternRuleSet, PolicyConfig,
     PolicyDecision, PolicyEngine, PolicyEngineError, PolicyEngineMode, ShellPolicyConfig,
     ToolPolicyConfig, policy_subject_path, policy_subjects_equivalent,
+    shell_prefix_matches,
 };
 pub use policy_profiles::{
     PolicyPackError, PolicyProfileName, built_in_policy_profile, merge_policy_config,

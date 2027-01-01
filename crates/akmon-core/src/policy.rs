@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::audit::{AuditEvent, PolicyVerdict};
+use crate::net::{PolicyHostError, normalize_domain_pattern, policy_host, redact_url};
 use crate::permission::Permission;
 
 /// Rule set loaded from project configuration.
@@ -135,18 +136,39 @@ impl PolicyConfig {
                 &self.shell.deny_prefixes,
             ),
             Permission::NetworkFetch { url } => {
-                let Some(domain) = extract_domain(url) else {
-                    return (
-                        PolicyVerdict::Deny,
-                        format!("denied: network URL has no valid domain: `{url}`"),
-                    );
+                let domain = match policy_host(url) {
+                    Ok(domain) => domain,
+                    Err(PolicyHostError::Credentials) => {
+                        return (
+                            PolicyVerdict::Deny,
+                            format!(
+                                "denied: network URL must not embed a username or password: `{}`",
+                                redact_url(url)
+                            ),
+                        );
+                    }
+                    Err(PolicyHostError::Invalid) => {
+                        return (
+                            PolicyVerdict::Deny,
+                            format!(
+                                "denied: network URL has no valid domain: `{}`",
+                                redact_url(url)
+                            ),
+                        );
+                    }
+                };
+                let normalize = |patterns: &[String]| -> Vec<String> {
+                    patterns
+                        .iter()
+                        .map(|p| normalize_domain_pattern(p))
+                        .collect()
                 };
                 evaluate_pattern_rules(
                     "network",
                     "domain",
                     &domain,
-                    &self.network.allow_domains,
-                    &self.network.deny_domains,
+                    &normalize(&self.network.allow_domains),
+                    &normalize(&self.network.deny_domains),
                 )
             }
         }
@@ -271,8 +293,8 @@ fn evaluate_prefix_rules(
     allow: &[String],
     deny: &[String],
 ) -> (PolicyVerdict, String) {
-    let deny_match = best_prefix_match(deny, subject);
-    let allow_match = best_prefix_match(allow, subject);
+    let deny_match = best_prefix_match(deny, subject, shell_deny_prefix_matches);
+    let allow_match = best_prefix_match(allow, subject, shell_prefix_matches);
     evaluate_matches(scope, subject_kind, subject, allow_match, deny_match)
 }
 
@@ -337,18 +359,22 @@ fn best_pattern_match_with(
         })
 }
 
-fn best_prefix_match(prefixes: &[String], subject: &str) -> Option<RuleMatch> {
+fn best_prefix_match(
+    prefixes: &[String],
+    subject: &str,
+    matches: fn(&str, &str) -> bool,
+) -> Option<RuleMatch> {
     prefixes
         .iter()
         .enumerate()
         .filter_map(|(idx, prefix)| {
-            let normalized = prefix.trim();
-            if normalized.is_empty() || !subject.starts_with(normalized) {
+            if !matches(subject, prefix) {
                 return None;
             }
+            let normalized = collapse_whitespace(prefix);
             Some(RuleMatch {
-                pattern: normalized.to_string(),
                 specificity: normalized.len(),
+                pattern: normalized,
                 declaration_index: idx,
             })
         })
@@ -357,6 +383,45 @@ fn best_prefix_match(prefixes: &[String], subject: &str) -> Option<RuleMatch> {
                 .cmp(&b.specificity)
                 .then_with(|| b.declaration_index.cmp(&a.declaration_index))
         })
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `command` starts with the whole tokens of `prefix`.
+///
+/// Both strings are split on whitespace exactly as the `shell` tool splits a command before running
+/// it, so `git  push x` (two spaces, or a tab) matches the prefix `git push`, while `gitfoo` does
+/// not match `git`. An empty or blank prefix matches nothing.
+///
+/// This compares text, not program semantics: options placed before a subcommand
+/// (`git -C . push`) or another spelling of the binary (`/usr/bin/git push`) are different tokens.
+/// Use narrow allow prefixes as the boundary rather than relying on deny prefixes.
+#[must_use]
+pub fn shell_prefix_matches(command: &str, prefix: &str) -> bool {
+    let mut prefix_tokens = prefix.split_whitespace().peekable();
+    if prefix_tokens.peek().is_none() {
+        return false;
+    }
+    let mut command_tokens = command.split_whitespace();
+    prefix_tokens.all(|token| command_tokens.next() == Some(token))
+}
+
+/// Deny-side prefix match: everything [`shell_prefix_matches`] matches, plus a partial last token
+/// when `prefix` does not end in whitespace.
+///
+/// A deny rule `git push --force` has always covered `git push --force-with-lease`; requiring whole
+/// tokens here would silently allow commands that existing policies deny. Ending the prefix with a
+/// space (`rm `) asks for whole tokens only, so `rmdir` is not caught.
+fn shell_deny_prefix_matches(command: &str, prefix: &str) -> bool {
+    if shell_prefix_matches(command, prefix) {
+        return true;
+    }
+    let normalized = collapse_whitespace(prefix);
+    !normalized.is_empty()
+        && !prefix.ends_with(char::is_whitespace)
+        && collapse_whitespace(command).starts_with(&normalized)
 }
 
 fn pattern_specificity(pattern: &str) -> usize {
@@ -527,31 +592,6 @@ pub fn policy_subjects_equivalent(a: &std::path::Path, b: &std::path::Path) -> b
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
     }
-}
-
-fn extract_domain(url: &str) -> Option<String> {
-    let without_scheme = if let Some((_, rest)) = url.split_once("://") {
-        rest
-    } else {
-        url
-    };
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    if authority.is_empty() {
-        return None;
-    }
-    let host = authority
-        .strip_prefix('[')
-        .and_then(|v| v.strip_suffix(']'))
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| authority.split(':').next().unwrap_or_default().to_string());
-    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-    Some(normalized)
 }
 
 /// How the engine decides automatic permissions (anything other than a live
@@ -1627,5 +1667,139 @@ mod tests {
             path: PathBuf::from("./src/.."),
         });
         assert_eq!(list.0, PolicyVerdict::Allow, "{}", list.1);
+    }
+
+    fn shell_engine(allow: &[&str], deny: &[&str]) -> PolicyEngine {
+        PolicyEngine::new(PolicyEngineMode::Configured(PolicyConfig {
+            shell: ShellPolicyConfig {
+                allow_prefixes: allow.iter().map(ToString::to_string).collect(),
+                deny_prefixes: deny.iter().map(ToString::to_string).collect(),
+            },
+            ..PolicyConfig::default()
+        }))
+    }
+
+    fn shell_allowed(engine: &PolicyEngine, command: &str) -> bool {
+        engine
+            .evaluate_automatic(
+                "sess-shell",
+                Permission::ExecuteCommand {
+                    command: command.into(),
+                    cwd: PathBuf::from("."),
+                },
+            )
+            .expect("configured decision")
+            .allowed
+    }
+
+    #[test]
+    fn shell_deny_prefix_ignores_whitespace_variants() {
+        let engine = shell_engine(&["git"], &["git push"]);
+        assert!(shell_allowed(&engine, "git status"));
+        for command in [
+            "git push x",
+            "git  push x",
+            "git\tpush x",
+            " git push",
+            "git\u{2003}push",
+        ] {
+            assert!(!shell_allowed(&engine, command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn shell_allow_prefix_requires_whole_tokens() {
+        let engine = shell_engine(&["git", "cargo "], &[]);
+        assert!(shell_allowed(&engine, "git"));
+        assert!(shell_allowed(&engine, "cargo test"));
+        assert!(!shell_allowed(&engine, "gitfoo"));
+        assert!(!shell_allowed(&engine, "cargo-evil test"));
+    }
+
+    #[test]
+    fn shell_deny_prefix_still_covers_longer_flags() {
+        let engine = shell_engine(&["git", "rm", "rmdir"], &["git push --force", "rm "]);
+        assert!(!shell_allowed(&engine, "git push --force-with-lease"));
+        assert!(!shell_allowed(&engine, "git  push  --force=x"));
+        assert!(!shell_allowed(&engine, "rm x"));
+        assert!(shell_allowed(&engine, "rmdir x"));
+    }
+
+    #[test]
+    fn shell_prefix_matches_compares_tokens() {
+        assert!(shell_prefix_matches("git  push\tx", "git push "));
+        assert!(!shell_prefix_matches("gitfoo", "git"));
+        assert!(!shell_prefix_matches("git", "git push"));
+        assert!(!shell_prefix_matches("git push", "  "));
+        assert!(!shell_prefix_matches("", ""));
+    }
+
+    fn fetch_allowed(engine: &PolicyEngine, url: &str) -> bool {
+        engine
+            .evaluate_automatic("sess-net", Permission::NetworkFetch { url: url.into() })
+            .expect("configured decision")
+            .allowed
+    }
+
+    #[test]
+    fn network_policy_evaluates_the_host_the_client_connects_to() {
+        let engine = PolicyEngine::new(PolicyEngineMode::Configured(
+            crate::policy_profiles::built_in_policy_profile(
+                crate::policy_profiles::PolicyProfileName::Dev,
+            ),
+        ));
+        assert!(fetch_allowed(&engine, "https://docs.rs/serde"));
+        assert!(fetch_allowed(&engine, "https://DOCS.rs.:443/serde"));
+        for url in [
+            "http://evil.example/",
+            "http://docs.rs:x@evil.example/",
+            "http://docs.rs@evil.example/",
+            "http://docs.rs:x@[::ffff:169.254.169.254]/",
+            "http://user:pw@docs.rs/",
+            "http://docs.rs\\@evil.example/",
+            "docs.rs/serde",
+            "not a url",
+        ] {
+            let allowed = fetch_allowed(&engine, url);
+            // A backslash is a path separator for http(s): the client really connects to docs.rs.
+            assert_eq!(allowed, url.contains('\\'), "{url}");
+        }
+    }
+
+    #[test]
+    fn network_deny_rules_cover_equivalent_host_spellings() {
+        let cfg = PolicyConfig {
+            network: NetworkPolicyConfig {
+                allow_domains: vec!["**".into()],
+                deny_domains: vec!["127.0.0.1".into(), "Evil.Example".into(), "::1".into()],
+            },
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(PolicyEngineMode::Configured(cfg));
+        assert!(fetch_allowed(&engine, "http://ok.example/"));
+        for url in [
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://2130706433/",
+            "http://evil.example./",
+            "http://[::1]:8080/",
+        ] {
+            assert!(!fetch_allowed(&engine, url), "{url}");
+        }
+    }
+
+    #[test]
+    fn network_denial_reason_does_not_repeat_credentials() {
+        let engine = PolicyEngine::new(PolicyEngineMode::Configured(PolicyConfig::default()));
+        let decision = engine
+            .evaluate_automatic(
+                "sess-net",
+                Permission::NetworkFetch {
+                    url: "http://user:hunter2@host.example/?key=SECRET".into(),
+                },
+            )
+            .expect("configured decision");
+        assert!(!decision.allowed);
+        assert!(!decision.reason.contains("hunter2"), "{}", decision.reason);
+        assert!(!decision.reason.contains("SECRET"), "{}", decision.reason);
     }
 }
