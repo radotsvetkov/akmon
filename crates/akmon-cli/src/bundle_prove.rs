@@ -30,8 +30,8 @@ use crate::bundle_cmd::{
 };
 use crate::otel_cmd::shell_quote;
 use crate::timestamp_proof::{
-    PlannedTimestamp, TIMESTAMP_COMMAND_NOTE, TimestampProveFields, plan_timestamps,
-    timestamp_file_names,
+    PlannedTimestamp, TIMESTAMP_COMMAND_NOTE, TSA_CERTIFICATE_NOTE, TimestampProveFields,
+    plan_timestamps, timestamp_file_names,
 };
 
 /// File names of the three head-signature artifacts written into `--out-dir`.
@@ -671,6 +671,9 @@ fn print_human(report: &BundleProveReportV1) {
     }
     if !report.timestamps.is_empty() {
         eprintln!("  {TIMESTAMP_COMMAND_NOTE}");
+    }
+    if report.timestamps.iter().any(|t| t.needs_tsa_certificate) {
+        eprintln!("  {TSA_CERTIFICATE_NOTE}");
     }
     for skipped in &report.timestamps_skipped {
         eprintln!("not exported: {}", sanitize_display(skipped));

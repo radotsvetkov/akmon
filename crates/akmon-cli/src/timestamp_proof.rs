@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use akmon_bundle::{
-    Manifest, ManifestTimestamp, TimestampTarget, TsaTrust, check_new_token, token_gen_time,
+    Manifest, ManifestTimestamp, TimestampTarget, TsaTrust, check_new_token, token_carries_signer,
+    token_gen_time,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +19,16 @@ pub(crate) const TIMESTAMP_COMMAND_NOTE: &str = "replace tsa-ca.pem with the TSA
 -attime is the time the token claims, so that the check still works after the TSA certificate \
 expires; openssl does not check revocation here";
 
+/// Added for a token that does not carry its signer certificate; openssl cannot check it otherwise.
+pub(crate) const TSA_CERTIFICATE_NOTE: &str = "replace tsa-cert.pem with the certificate that signed the token, \
+obtained from the TSA: the token does not carry it. Akmon and agef-verify take it as --tsa-cert";
+
 /// One stored timestamp laid out for openssl, not yet written.
 pub(crate) struct PlannedTimestamp {
     /// The stamped bytes and the DER token, in that order.
     pub(crate) files: [ProofFile; 2],
     pub(crate) openssl_command: String,
+    pub(crate) needs_tsa_certificate: bool,
     target: String,
     key_id: Option<String>,
 }
@@ -41,6 +47,10 @@ pub struct TimestampProveFields {
     pub(crate) token_path: String,
     /// The command that checks it, once `tsa-ca.pem` is supplied.
     pub(crate) openssl_command: String,
+    /// `true` when the token does not carry its signer certificate, so that the command also needs
+    /// `tsa-cert.pem` from the TSA. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) needs_tsa_certificate: bool,
 }
 
 impl PlannedTimestamp {
@@ -52,6 +62,7 @@ impl PlannedTimestamp {
             statement_path: bundle_export_output_display(&self.files[0].path),
             token_path: bundle_export_output_display(&self.files[1].path),
             openssl_command: self.openssl_command.clone(),
+            needs_tsa_certificate: self.needs_tsa_certificate,
         }
     }
 }
@@ -105,9 +116,15 @@ fn plan_one(
     let at = token_gen_time(&token)
         .map_err(|err| err.to_string())?
         .unix_timestamp();
+    let needs_tsa_certificate = !token_carries_signer(&token).map_err(|err| err.to_string())?;
+    let untrusted = if needs_tsa_certificate {
+        " -untrusted tsa-cert.pem"
+    } else {
+        ""
+    };
     let [statement_name, token_name] = timestamp_file_names(position);
     let openssl_command = format!(
-        "openssl ts -verify -data {} -in {} -token_in -CAfile tsa-ca.pem -partial_chain -attime {at}",
+        "openssl ts -verify -data {} -in {} -token_in -CAfile tsa-ca.pem{untrusted} -partial_chain -attime {at}",
         shell_quote(&command_path(out_dir, &statement_name)),
         shell_quote(&command_path(out_dir, &token_name)),
     );
@@ -123,6 +140,7 @@ fn plan_one(
             },
         ],
         openssl_command,
+        needs_tsa_certificate,
         target: entry.target,
         key_id: match target {
             TimestampTarget::HeadStatement => None,

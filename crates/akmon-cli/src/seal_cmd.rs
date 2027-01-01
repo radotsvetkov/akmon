@@ -53,6 +53,7 @@ use crate::bundle_keygen::write_public_key_file;
 use crate::bundle_prove::{plan_openssl_artifacts, proof_file_names};
 use crate::bundle_timestamp::{AddedTimestamp, add_timestamp, describe};
 use crate::otel_cmd::{OtelImportFailure, import_trace_into_journal, shell_quote};
+use crate::timestamp_proof::{TIMESTAMP_COMMAND_NOTE, TSA_CERTIFICATE_NOTE};
 use crate::tsa_client::{TSA_FAILURE_EXIT, parse_tsa_url, request_token};
 
 /// Tool name used in the JSON success object and in `ToolErrorV1`.
@@ -905,6 +906,14 @@ fn print_human(outcome: &SealOutcome, verify: &str) {
         eprintln!("or with stock OpenSSL 3 only (artifacts in --proof-dir):");
         for cmd in &outcome.openssl_commands {
             eprintln!("  {cmd}");
+        }
+        for (needs, note) in [
+            ("tsa-ca.pem", TIMESTAMP_COMMAND_NOTE),
+            ("tsa-cert.pem", TSA_CERTIFICATE_NOTE),
+        ] {
+            if outcome.openssl_commands.iter().any(|c| c.contains(needs)) {
+                eprintln!("  {note}");
+            }
         }
     }
     eprintln!(
