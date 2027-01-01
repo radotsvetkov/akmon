@@ -14,7 +14,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use akmon_bundle::sanitize_display;
-use akmon_journal::{HashAlgorithm, RedbObjectStore, RedbSessionGraph};
+use akmon_journal::{
+    HashAlgorithm, JournalDirOwner, RedbSessionGraph, open_or_create_journal_store,
+};
 use akmon_otel::{
     CaptureLevel, DEFAULT_MAX_TRACE_BYTES, ImportOptions, ImportReport, OtelImportError,
     SkippedOperation, plan_otel_import, read_trace_file,
@@ -55,7 +57,9 @@ the structured semconv form (core v1.37 through the standalone GenAI conventions
 attributes or on a `gen_ai.client.inference.operation.details` event) and the legacy (<= v1.36) \
 message events (`gen_ai.system.message` / `gen_ai.user.message` / `gen_ai.assistant.message` / \
 `gen_ai.tool.message` / `gen_ai.choice`, reduced to the same structured content). MCP tools/call \
-spans are tool calls; nested spans of one tool call become one call that lists every span id. \
+spans are tool calls; nested spans of one tool call become one call that lists every span id, \
+unless they differ in call id, arguments, result or outcome. Content that differs between two \
+places of the trace is kept in the session config (`content_variants`). \
 Retrieval, memory and plan spans, and other current gen_ai.* events (e.g. \
 `gen_ai.evaluation.result`), are recorded as structural metadata. Spans are mapped onto AGEF \
 events in a deterministic order and appended to a fresh session in the local journal. The trace \
@@ -78,7 +82,8 @@ Input rules: one trace per import (use --trace-id when the file holds several); 
 duplicate spans are dropped, differing duplicates are refused; GenAI spans must carry valid \
 start/end timestamps; a trace with no model call (chat, text_completion, generate_content, \
 realtime_inference, fetch_response, embeddings) and no tool call is refused; span status ERROR, \
-error.type or an exception event records the call as failed. A tool argument or result given as \
+error.type or an exception event records the call as failed. Tool JSON that an SDK length limit \
+cut off does not count as captured; a tool argument or result given as \
 plain text that an SDK length limit cut off cannot be told apart from a complete one.\n\n\
 Output: in human mode the new session id is printed alone on stdout (details on stderr), so \
 `sid=$(akmon otel import trace.json)` works.\n\n\
@@ -179,6 +184,22 @@ pub struct OtelImportReportV1 {
     /// Content slots for which the trace holds only a URI.
     #[serde(default)]
     referenced_content_slots: u64,
+    /// Content values kept in the session config because they differ from the one
+    /// sealed for their call, or have no place in its objects.
+    #[serde(default)]
+    content_variants_recorded: u64,
+    /// Such content values over the recording limit.
+    #[serde(default)]
+    content_variants_omitted: u64,
+    /// Metadata values over the size limit, recorded as their size only.
+    #[serde(default)]
+    oversized_values_omitted: u64,
+    /// Attributes and events of imported calls that the importer does not record.
+    #[serde(default)]
+    unrecorded_items: u64,
+    /// GenAI log records of a trace whose spans are not in the input.
+    #[serde(default)]
+    other_trace_log_records: u64,
     /// True when the level was lowered from full to partial.
     #[serde(default)]
     capture_lowered: bool,
@@ -275,45 +296,29 @@ pub(crate) fn import_trace_into_journal(
     let plan = plan_otel_import(&bytes, options)?;
     drop(bytes);
 
-    let journal_dir = match journal {
-        Some(path) => path,
-        None => default_journal_dir().map_err(|err| {
-            OtelImportFailure::env(
-                "journal_not_found",
-                format!("cannot resolve default journal directory: {err}"),
-            )
-        })?,
+    let (journal_dir, owner) = match journal {
+        Some(path) => (path, JournalDirOwner::User),
+        None => {
+            let dir = default_journal_dir().map_err(|err| {
+                OtelImportFailure::env(
+                    "journal_not_found",
+                    format!("cannot resolve default journal directory: {err}"),
+                )
+            })?;
+            (dir, JournalDirOwner::Akmon)
+        }
     };
-    std::fs::create_dir_all(journal_dir.as_path()).map_err(|err| {
-        OtelImportFailure::env(
-            "journal_access",
-            format!(
-                "cannot create journal directory {}: {err}",
-                journal_dir.display()
-            ),
-        )
-    })?;
-
-    let journal_db = journal_db_path(journal_dir.as_path());
-    let store = if journal_db.is_file() {
-        RedbObjectStore::open(journal_db.as_path()).map_err(|err| {
-            let msg = format!("cannot open journal store {}: {err}", journal_db.display());
+    // The journal holds the imported messages verbatim: owner-only, whatever the umask.
+    let store = open_or_create_journal_store(&journal_dir, HashAlgorithm::Sha256, owner).map_err(
+        |err| {
+            let db = journal_db_path(&journal_dir);
+            let msg = format!("cannot open journal store {}: {err}", db.display());
             OtelImportFailure::env(
                 crate::journal_errors::journal_access_category(&msg),
                 crate::journal_errors::with_journal_lock_hint(msg),
             )
-        })?
-    } else {
-        RedbObjectStore::create(journal_db.as_path(), HashAlgorithm::Sha256).map_err(|err| {
-            OtelImportFailure::env(
-                "journal_access",
-                format!(
-                    "cannot create journal store {}: {err}",
-                    journal_db.display()
-                ),
-            )
-        })?
-    };
+        },
+    )?;
     let store = Arc::new(store);
 
     let session_id = uuid::Uuid::new_v4();
@@ -426,6 +431,11 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
             duplicate_log_records_dropped: report.duplicate_log_records_dropped,
             unparseable_content_slots: report.unparseable_content_slots,
             referenced_content_slots: report.referenced_content_slots,
+            content_variants_recorded: report.content_variants_recorded,
+            content_variants_omitted: report.content_variants_omitted,
+            oversized_values_omitted: report.oversized_values_omitted,
+            unrecorded_items: report.unrecorded_items,
+            other_trace_log_records: report.other_trace_log_records,
             capture_lowered: report.capture_lowered,
             structural_spans_recorded: report.structural_spans_recorded,
             config_entries_omitted: report.config_entries_omitted,
@@ -481,6 +491,12 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
         eprintln!(
             "  tool spans merged into an enclosing call: {}",
             report.tool_spans_merged
+        );
+    }
+    if report.unrecorded_items > 0 {
+        eprintln!(
+            "  attributes and events outside the GenAI conventions, not recorded: {}",
+            report.unrecorded_items
         );
     }
     if report.log_records_joined > 0 {

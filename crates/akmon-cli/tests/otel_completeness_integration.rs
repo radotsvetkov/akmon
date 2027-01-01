@@ -109,3 +109,57 @@ fn t_skipped_content_is_not_blamed_on_the_source() {
     assert!(err.contains("with content that was not imported"), "{err}");
     assert!(!err.contains('\u{1b}'), "operation names must be escaped");
 }
+
+#[test]
+fn t_conflicting_content_is_reported_and_sealed() {
+    let mut chat = span("00f067aa0ba902b7", "", "chat");
+    let other = json!([{"role": "assistant", "parts": [{"type": "text", "content": "other"}]}]);
+    chat["events"] = json!([{"name": "gen_ai.client.inference.operation.details",
+        "attributes": [attr("gen_ai.output.messages", &other.to_string())]}]);
+    let (dir, trace) = write(&document(&chat));
+    let out = import(&dir, &trace, &["--format", "json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(report["content_variants_recorded"], 1);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("(content_variants)"), "{err}");
+}
+
+/// The journal holds prompts and tool output, so a loose umask must not expose it.
+#[cfg(unix)]
+#[test]
+fn t_import_creates_an_owner_only_journal() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &std::path::Path| {
+        let metadata = std::fs::metadata(path).expect("metadata");
+        metadata.permissions().mode() & 0o777
+    };
+    let (dir, trace) = write(&document(&span("00f067aa0ba902b7", "", "chat")));
+    let run = |args: &str| {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("umask 000; exec \"$0\" otel import \"$1\" {args}"),
+            ])
+            .arg(akmon_bin_path())
+            .arg(&trace)
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("JOURNAL", dir.path().join("named"))
+            .output()
+            .expect("run otel import");
+        assert_eq!(status.status.code(), Some(0), "{status:?}");
+    };
+    run("--journal \"$JOURNAL\"");
+    let named = dir.path().join("named");
+    assert_eq!(mode(&named), 0o700);
+    assert_eq!(mode(&named.join("journal.redb")), 0o600);
+
+    // The default journal of an older release is tightened.
+    let default = dir.path().join("state/akmon/journal");
+    run("");
+    assert_eq!(mode(&default), 0o700);
+    std::fs::set_permissions(&default, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    run("");
+    assert_eq!(mode(&default), 0o700);
+    assert_eq!(mode(&default.join("journal.redb")), 0o600);
+}
