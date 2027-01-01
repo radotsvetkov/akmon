@@ -64,7 +64,8 @@ use serde_json::Value as JsonValue;
 /// MCP governance context for one tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpPolicyContext {
-    /// MCP server name where this tool is hosted.
+    /// MCP server name where this tool is hosted, safe to record. See
+    /// [`Tool::mcp_configured_server`] for matching rules.
     pub server: String,
     /// MCP tool name on that server.
     pub tool: String,
@@ -96,6 +97,15 @@ pub trait Tool: Send + Sync {
     ///
     /// Non-MCP tools return `None`.
     fn mcp_policy_context(&self) -> Option<McpPolicyContext> {
+        None
+    }
+
+    /// MCP server name exactly as configured, when it differs from [`McpPolicyContext::server`]
+    /// because that one had a credential removed.
+    ///
+    /// Policy rules are written against the configured name. Use it for matching only: it must not
+    /// be recorded or shown.
+    fn mcp_configured_server(&self) -> Option<&str> {
         None
     }
 
@@ -149,6 +159,10 @@ impl Tool for Arc<dyn Tool> {
         (**self).mcp_policy_context()
     }
 
+    fn mcp_configured_server(&self) -> Option<&str> {
+        (**self).mcp_configured_server()
+    }
+
     fn side_effects_manifest(
         &self,
         input: &serde_json::Value,
@@ -183,6 +197,10 @@ impl Tool for Box<dyn Tool> {
 
     fn mcp_policy_context(&self) -> Option<McpPolicyContext> {
         (**self).mcp_policy_context()
+    }
+
+    fn mcp_configured_server(&self) -> Option<&str> {
+        (**self).mcp_configured_server()
     }
 
     fn side_effects_manifest(

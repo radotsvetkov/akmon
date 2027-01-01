@@ -252,9 +252,30 @@ pub async fn discover_mcp_tools(server: &McpServerConfig) -> Result<Vec<McpTool>
         .collect())
 }
 
+/// `name` without credentials, for servers registered under their URL.
+///
+/// A URL that carries none is returned byte for byte: policy rules name servers by this string, and
+/// the spelling `redact_url` produces (a trailing slash, no default port) would not match them.
+fn recordable_server_name(name: &str) -> String {
+    let carries_nothing = |url: &Url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    };
+    if !name.contains("://") || Url::parse(name).is_ok_and(|url| carries_nothing(&url)) {
+        name.to_string()
+    } else {
+        redact_url(name)
+    }
+}
+
 /// Proxy for one remote MCP tool (invokes `tools/call` over JSON-RPC HTTP).
 pub struct McpTool {
+    /// As configured; may hold credentials when the server is named by its URL.
     server_name: String,
+    /// [`Self::server_name`] without credentials.
+    recorded_server_name: String,
     remote_tool_name: String,
     tool_name: String,
     tool_description: String,
@@ -281,12 +302,8 @@ impl McpTool {
         let network_permissions = vec![Permission::NetworkFetch {
             url: url_origin(&server_url).unwrap_or_else(|| redact_url(&server_url)),
         }];
-        let server_name = if server_name.contains("://") {
-            redact_url(&server_name)
-        } else {
-            server_name
-        };
         Self {
+            recorded_server_name: recordable_server_name(&server_name),
             server_name,
             remote_tool_name: tool_name.clone(),
             tool_name,
@@ -377,9 +394,13 @@ impl Tool for McpTool {
 
     fn mcp_policy_context(&self) -> Option<McpPolicyContext> {
         Some(McpPolicyContext {
-            server: self.server_name.clone(),
+            server: self.recorded_server_name.clone(),
             tool: self.remote_tool_name.clone(),
         })
+    }
+
+    fn mcp_configured_server(&self) -> Option<&str> {
+        (self.server_name != self.recorded_server_name).then_some(self.server_name.as_str())
     }
 }
 
@@ -593,6 +614,25 @@ mod tests {
         );
         let server = t.mcp_policy_context().expect("context").server;
         assert!(!server.contains("SECRETKEY"), "{server}");
+    }
+
+    #[test]
+    fn a_server_named_by_a_plain_url_keeps_its_exact_name() {
+        for name in [
+            "http://localhost:3000",
+            "https://H.example:443/mcp",
+            "github",
+        ] {
+            let t = tool(name, "http://localhost:3000");
+            assert_eq!(t.mcp_policy_context().expect("context").server, name);
+            assert_eq!(t.mcp_configured_server(), None);
+        }
+        let secret = "https://h.example/mcp?api_key=SECRETKEY";
+        assert_eq!(
+            tool(secret, secret).mcp_configured_server(),
+            Some(secret),
+            "rules are matched against the configured name"
+        );
     }
 
     #[test]

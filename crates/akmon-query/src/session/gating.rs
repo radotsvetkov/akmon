@@ -347,11 +347,13 @@ Complete and verify the current file(s), then continue in the next turn.";
                         tool: ctx.tool,
                     });
             if let Some(ctx) = &mcp_policy_context {
-                let decision = self.policy.evaluate_mcp_automatic(
+                let configured = self.tools[tool_idx].mcp_configured_server();
+                let decision = self.policy.evaluate_mcp_automatic_recorded_as(
                     session_id.as_str(),
                     Some(name.as_str()),
-                    Some(ctx.server.as_str()),
-                    Some(ctx.tool.as_str()),
+                    configured.unwrap_or(ctx.server.as_str()),
+                    ctx.server.as_str(),
+                    ctx.tool.as_str(),
                 );
                 self.audit_log.push(decision.audit.clone());
                 self.warn_emit_permission_gate(

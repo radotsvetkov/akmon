@@ -896,6 +896,51 @@ impl PolicyEngine {
         }
     }
 
+    /// [`Self::evaluate_mcp_automatic`] for a server whose configured name holds a credential.
+    ///
+    /// Rules are matched against `configured_server`, the name their author saw. The decision and its
+    /// audit event name `recorded_server` instead and do not quote the matching rule, which may
+    /// repeat the credential.
+    pub fn evaluate_mcp_automatic_recorded_as(
+        &self,
+        session_id: &str,
+        dispatch_tool_name: Option<&str>,
+        configured_server: &str,
+        recorded_server: &str,
+        mcp_tool: &str,
+    ) -> PolicyDecision {
+        let mut decision = self.evaluate_mcp_automatic(
+            session_id,
+            dispatch_tool_name,
+            Some(configured_server),
+            Some(mcp_tool),
+        );
+        if configured_server == recorded_server {
+            return decision;
+        }
+        let verb = if decision.allowed {
+            "allowed"
+        } else {
+            "denied"
+        };
+        let text = format!(
+            "{verb}: MCP policy for server `{recorded_server}`, tool `{mcp_tool}` (rule not quoted: the configured server name holds credentials)"
+        );
+        if let AuditEvent::PolicyEvaluation {
+            reason,
+            mcp_server,
+            decision_reason,
+            ..
+        } = &mut decision.audit
+        {
+            reason.clone_from(&text);
+            *mcp_server = Some(recorded_server.to_owned());
+            *decision_reason = Some(text.clone());
+        }
+        decision.reason = text;
+        decision
+    }
+
     /// Records a caller-supplied verdict in [`PolicyEngineMode::Interactive`],
     /// [`PolicyEngineMode::AutoApproveReads`], or [`PolicyEngineMode::AutoApproveReadsAndFetch`]
     /// (e.g. write confirmation after `--yes`). Always emits an audit event.

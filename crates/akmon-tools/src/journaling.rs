@@ -126,6 +126,10 @@ where
         self.inner.mcp_policy_context()
     }
 
+    fn mcp_configured_server(&self) -> Option<&str> {
+        self.inner.mcp_configured_server()
+    }
+
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         // Clone once so we can both journal deterministic input bytes and pass owned args
         // to the inner tool execute call.
