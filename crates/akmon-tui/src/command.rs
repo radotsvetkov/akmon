@@ -3,11 +3,8 @@
 /// Session maintenance from slash commands (handled on the agent task where [`AgentSession`] lives).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSideEffect {
-    /// Clear chat context; optionally wipe `.akmon/specs/*.md` (hard clear).
-    ClearAgentContext {
-        /// When `true`, delete `*.md` under `.akmon/specs/`.
-        hard_specs: bool,
-    },
+    /// Clear chat context. Files under `.akmon/specs/` belong to the user and are never touched.
+    ClearAgentContext,
 }
 
 /// User-driven control sent asynchronously to the agent orchestrator.

@@ -191,11 +191,8 @@ async fn build_agent_session(
         confirmation_timeout_secs: 30,
         session_id: config.session_id,
         auto_commit: if plan_mode { false } else { config.auto_commit },
-        max_completion_tokens: None,
-        subagent_style: false,
-        max_budget_usd: None,
-        fallback_model: None,
         model_estimates: config.model_estimates.clone(),
+        ..AgentConfig::default()
     };
 
     let journal =
@@ -356,11 +353,11 @@ pub async fn run_agent_loop(
             eff = session_effect_rx.recv() => {
                 let Some(eff) = eff else { continue };
                 match eff {
-                    crate::command::SessionSideEffect::ClearAgentContext { hard_specs } => {
+                    crate::command::SessionSideEffect::ClearAgentContext => {
                         let cfg = lock_config(&shared_config);
                         let _ = write_handoff_file(&session, &cfg.project_root, &cfg.model_name);
                         if let Err(e) =
-                            session.clear_transcript_soft(&cfg.project_root, hard_specs)
+                            session.clear_transcript_soft(&cfg.project_root, false)
                         {
                             let _ = bridge_tx.send(BridgeMsg::Agent(AgentEvent::Error {
                                 error: akmon_core::AgentError::SessionFailed {
@@ -369,11 +366,8 @@ pub async fn run_agent_loop(
                                 recoverable: true,
                             }));
                         } else {
-                            let msg = if hard_specs {
-                                "Agent transcript cleared; `.akmon/specs/*.md` removed."
-                            } else {
-                                "Agent transcript cleared; AKMON.md and specs on disk preserved."
-                            };
+                            let msg =
+                                "Agent transcript cleared; AKMON.md and specs on disk preserved.";
                             let _ = bridge_tx.send(BridgeMsg::StatusInfo(msg.into()));
                         }
                     }

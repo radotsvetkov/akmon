@@ -15,6 +15,7 @@ use crate::command::{SessionSideEffect, UiCommand};
 use crate::config::TuiLaunchConfig;
 use crate::layout::LayoutRects;
 use crate::message::TuiMessage;
+use crate::slash_exec::spec_note_names;
 use crate::state::{
     AgentDisplayState, ComposerState, OverlayState, ProviderRuntimeState, SessionTelemetryState,
 };
@@ -88,7 +89,7 @@ pub struct TuiApp {
     pub has_akmon_md: bool,
     /// Whether `AKMON.md` is loaded for the current session context.
     pub akmon_md_loaded: bool,
-    /// Whether project specs are present and may be injected.
+    /// Whether `.akmon/specs/*.md` notes are present; every prompt includes them.
     pub specs_loaded: bool,
     /// Other tools' context files detected at startup ([`scan_context_files`]).
     pub context_scan: ContextScan,
@@ -135,12 +136,7 @@ impl TuiApp {
             .and_then(|s| s.to_str())
             .unwrap_or(".")
             .to_string();
-        let specs_loaded = std::fs::read_dir(config.project_root.join(".akmon/specs"))
-            .ok()
-            .is_some_and(|rd| {
-                rd.flatten()
-                    .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-            });
+        let specs_loaded = !spec_note_names(&config.project_root).is_empty();
         let context_scan = scan_context_files(&config.project_root);
         const AKMON_MD_LARGE_CHARS: usize = 2000;
         let mut messages: Vec<TuiMessage> = config.resume_messages.unwrap_or_default();
@@ -327,9 +323,7 @@ impl TuiApp {
                 self.runtime.agent_activity_line = match name.as_str() {
                     "write_file" => "Preparing file write — review approval below",
                     "edit" | "patch" => "Preparing edit — review diff when prompted",
-                    "read_file" | "list_directory" | "search" | "semantic_search" => {
-                        "Reading project files…"
-                    }
+                    "read_file" | "list_directory" | "search" => "Reading project files…",
                     "shell" => "Shell command — approval required before run",
                     "web_fetch" => "Web request — approval may be required",
                     "git" => "Git operation — approval may be required",
@@ -790,6 +784,69 @@ mod tests {
             &app.messages[0],
             TuiMessage::SystemInfo { content } if content.contains("on-screen history")
         ));
+    }
+
+    /// Runs slash `line` against a project directory and returns the last system message.
+    fn slash_in_project(root: &Path, line: &str) -> String {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{Notify, mpsc};
+
+        let mut c = sample_config();
+        c.project_root = root.to_path_buf();
+        let mut app = TuiApp::new(c.clone());
+        let (project_job_tx, _project_rx) = mpsc::unbounded_channel();
+        let (agent_task_tx, _agent_rx) = mpsc::unbounded_channel();
+        let env = crate::slash_exec::SlashEnv {
+            shared_config: Arc::new(Mutex::new(c)),
+            reload_notify: Arc::new(Notify::new()),
+            project_job_tx,
+            agent_task_tx,
+        };
+        crate::slash_exec::handle_slash_line(&mut app, line, &env).expect("slash command");
+        match app.messages.last() {
+            Some(TuiMessage::SystemInfo { content }) => content.clone(),
+            other => panic!("expected a system message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slash_spec_lists_the_notes_that_prompts_include() {
+        let dir = tempfile::tempdir().expect("tmp");
+        assert!(slash_in_project(dir.path(), "/spec").contains("No .akmon/specs"));
+        let specs = dir.path().join(".akmon/specs");
+        std::fs::create_dir_all(specs.join("old-feature")).expect("mkdir");
+        assert!(slash_in_project(dir.path(), "/spec").contains("No notes"));
+        for name in ["b.md", "a.md", "ignored.txt"] {
+            std::fs::write(specs.join(name), "x").expect("write");
+        }
+        let listed = slash_in_project(dir.path(), "/spec");
+        assert!(listed.contains("a.md, b.md"), "{listed}");
+        assert!(!listed.contains("ignored.txt"), "{listed}");
+        assert!(!listed.contains("old-feature"), "{listed}");
+    }
+
+    #[test]
+    fn slash_clear_hard_says_that_notes_are_kept() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let msg = slash_in_project(dir.path(), "/clear --hard");
+        assert!(msg.contains("`--hard` was removed"), "{msg}");
+        assert!(!slash_in_project(dir.path(), "/clear").contains("--hard"));
+    }
+
+    #[test]
+    fn archived_semantic_search_has_no_dedicated_activity_line() {
+        let mut app = TuiApp::new(sample_config());
+        for (tool, line) in [
+            ("search", "Reading project files…"),
+            ("semantic_search", "Running tool…"),
+        ] {
+            app.apply_agent_event(AgentEvent::ToolCallDispatched {
+                id: tool.into(),
+                name: tool.into(),
+                arguments: json!({}),
+            });
+            assert_eq!(app.runtime.agent_activity_line, line);
+        }
     }
 
     #[test]

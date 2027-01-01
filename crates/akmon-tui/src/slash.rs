@@ -24,7 +24,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "clear",
         aliases: &[],
-        description: "Clear UI + agent chat context; add `--hard` to delete `.akmon/specs/*.md`",
+        description: "Clear UI + agent chat context (files on disk are kept)",
         takes_arg: true,
     },
     SlashCommand {
@@ -126,7 +126,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "spec",
         aliases: &[],
-        description: "List feature specs under .akmon/specs",
+        description: "List the .akmon/specs/*.md notes sent with every prompt",
         takes_arg: false,
     },
     SlashCommand {

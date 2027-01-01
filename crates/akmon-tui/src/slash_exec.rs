@@ -80,6 +80,24 @@ fn nonempty_cfg(s: &Option<String>) -> bool {
     s.as_ref().is_some_and(|x| !x.trim().is_empty())
 }
 
+/// Project-relative directory for the user's long-form notes.
+const SPECS_DIR: &str = ".akmon/specs";
+
+/// Sorted names of the top-level `*.md` files in `.akmon/specs`, the ones every prompt includes.
+pub(crate) fn spec_note_names(project_root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(project_root.join(SPECS_DIR)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "md"))
+        .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    names
+}
+
 /// Human-readable cost hint for `AKMON.md` size (`/doctor`).
 fn akmon_md_efficiency_line(project_root: &Path) -> String {
     let path = project_root.join("AKMON.md");
@@ -155,19 +173,20 @@ fn dispatch(
             SlashHandled::Continue
         }
         "clear" => {
-            let hard_specs = matches!(arg, Some(a) if a.trim() == "--hard");
             app.messages.clear();
             app.scroll_offset = 0;
             if let Some(tx) = app.session_effect_tx.as_ref() {
-                let _ = tx.send(SessionSideEffect::ClearAgentContext { hard_specs });
+                let _ = tx.send(SessionSideEffect::ClearAgentContext);
             }
-            app.push_system_info(if hard_specs {
-                "Cleared on-screen history. Requested agent context clear and `.akmon/specs/*.md` deletion (AKMON.md kept)."
-                    .into()
-            } else {
-                "Cleared on-screen history. Requested agent context clear; AKMON.md and specs on disk preserved."
-                    .into()
-            });
+            let mut info = String::from(
+                "Cleared on-screen history. Requested agent context clear; AKMON.md and specs on disk preserved.",
+            );
+            if arg.is_some_and(|a| a.trim() == "--hard") {
+                info.push_str(
+                    " `--hard` was removed: Akmon no longer deletes your `.akmon/specs/*.md` notes.",
+                );
+            }
+            app.push_system_info(info);
             app.overlays.overlay = Overlay::None;
             SlashHandled::Continue
         }
@@ -220,12 +239,7 @@ fn dispatch(
             app.pending_plan = None;
             app.latest_plan_path = None;
             app.scroll_offset = 0;
-            app.specs_loaded = std::fs::read_dir(app.project_root.join(".akmon/specs"))
-                .ok()
-                .is_some_and(|rd| {
-                    rd.flatten()
-                        .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-                });
+            app.specs_loaded = !spec_note_names(&app.project_root).is_empty();
             app.overlays.overlay = Overlay::None;
             env.reload_notify.notify_one();
             app.push_system_info("New session started.".into());
@@ -650,26 +664,16 @@ Tune in the TUI: /config (Estimates tab) or edit [[model_estimates]] in ~/.akmon
             SlashHandled::Continue
         }
         "spec" => {
-            let root = app.project_root.join(".akmon").join("specs");
-            let Ok(rd) = std::fs::read_dir(&root) else {
-                app.push_system_info("No .akmon/specs yet.".into());
-                app.overlays.overlay = Overlay::None;
-                return SlashHandled::Continue;
-            };
-            let mut names: Vec<String> = rd
-                .flatten()
-                .filter_map(|e| {
-                    e.path()
-                        .is_dir()
-                        .then(|| e.file_name().to_string_lossy().into_owned())
-                })
-                .collect();
-            names.sort();
-            if names.is_empty() {
-                app.push_system_info("No specs in .akmon/specs.".into());
+            let names = spec_note_names(&app.project_root);
+            app.push_system_info(if names.is_empty() {
+                if app.project_root.join(SPECS_DIR).is_dir() {
+                    "No notes (*.md) in .akmon/specs.".into()
+                } else {
+                    "No .akmon/specs yet.".into()
+                }
             } else {
-                app.push_system_info(format!("Specs: {}", names.join(", ")));
-            }
+                format!("Notes in .akmon/specs: {}", names.join(", "))
+            });
             app.overlays.overlay = Overlay::None;
             SlashHandled::Continue
         }
@@ -841,12 +845,7 @@ fn apply_loaded_session(
     app.audit_log_path = audit;
     app.has_akmon_md = has_akmon_md;
     app.akmon_md_loaded = has_akmon_md;
-    app.specs_loaded = std::fs::read_dir(app.project_root.join(".akmon/specs"))
-        .ok()
-        .is_some_and(|rd| {
-            rd.flatten()
-                .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-        });
+    app.specs_loaded = !spec_note_names(&app.project_root).is_empty();
     app.messages = messages;
     app.telemetry.total_input_tokens = total_input_tokens;
     app.telemetry.total_cache_read_tokens = total_cache_read_tokens;
