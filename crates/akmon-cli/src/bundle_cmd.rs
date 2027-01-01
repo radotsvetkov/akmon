@@ -18,8 +18,9 @@ use akmon_bundle::{
     verify_bundle, write_bundle,
 };
 use akmon_journal::{
-    AGEF_SPEC_VERSION, Event, EventKind, Hash, HashAlgorithm, ObjectStore, RedbObjectStore,
-    RedbSessionGraph, SessionGraph, referenced_object_hashes_for_kind,
+    AGEF_SPEC_VERSION, Event, EventKind, Hash, HashAlgorithm, JournalDirOwner, ObjectStore,
+    RedbSessionGraph, SessionGraph, open_or_create_journal_store,
+    referenced_object_hashes_for_kind,
 };
 use akmon_query::{default_journal_dir, journal_contains_session, open_journal_read_only};
 use clap::{Args, Subcommand, ValueEnum};
@@ -1000,6 +1001,11 @@ fn run_bundle_import(
         );
     }
 
+    let journal_owner = if journal.is_some() {
+        JournalDirOwner::User
+    } else {
+        JournalDirOwner::Akmon
+    };
     let journal_dir = match journal {
         Some(path) => path,
         None => match default_journal_dir() {
@@ -1146,77 +1152,41 @@ fn run_bundle_import(
         }
     };
 
-    if let Err(err) = std::fs::create_dir_all(journal_dir.as_path()) {
-        let msg = format!(
-            "cannot create journal directory {}: {err}",
-            journal_dir.display()
-        );
-        if matches!(format, BundleImportFormat::Json) {
-            let _ = print_bundle_import_infra_json_error(
-                crate::journal_errors::journal_access_category(&msg),
-                crate::journal_errors::with_journal_lock_hint(msg.clone()),
-                None,
+    let store = match open_or_create_journal_store(&journal_dir, algorithm, journal_owner) {
+        // Refuse BEFORE writing anything: a store keyed by a different algorithm would file
+        // every object under the wrong digest and then fail re-verification (TC-11).
+        Ok(s) if s.algorithm() != algorithm => {
+            let msg = format!(
+                "target journal uses hash algorithm {} but the bundle uses {algorithm}; import into a journal with a matching algorithm",
+                s.algorithm()
             );
-        } else {
-            eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
-        }
-        return ExitCode::from(3);
-    }
-    let journal_db = journal_dir.join("journal.redb");
-    let store = if journal_db.is_file() {
-        match RedbObjectStore::open(journal_db.as_path()) {
-            // Refuse BEFORE writing anything: a store keyed by a different algorithm would file
-            // every object under the wrong digest and then fail re-verification (TC-11).
-            Ok(s) if s.algorithm() != algorithm => {
-                let msg = format!(
-                    "target journal uses hash algorithm {} but the bundle uses {algorithm}; import into a journal with a matching algorithm",
-                    s.algorithm()
+            if matches!(format, BundleImportFormat::Json) {
+                let _ = print_bundle_import_infra_json_error(
+                    "hash_algorithm_mismatch",
+                    msg.clone(),
+                    None,
                 );
-                if matches!(format, BundleImportFormat::Json) {
-                    let _ = print_bundle_import_infra_json_error(
-                        "hash_algorithm_mismatch",
-                        msg.clone(),
-                        None,
-                    );
-                } else {
-                    eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
-                }
-                return ExitCode::from(2);
+            } else {
+                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
             }
-            Ok(s) => Arc::new(s),
-            Err(err) => {
-                let msg = format!("cannot open journal store {}: {err}", journal_db.display());
-                if matches!(format, BundleImportFormat::Json) {
-                    let _ = print_bundle_import_infra_json_error(
-                        crate::journal_errors::journal_access_category(&msg),
-                        crate::journal_errors::with_journal_lock_hint(msg.clone()),
-                        None,
-                    );
-                } else {
-                    eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
-                }
-                return ExitCode::from(3);
-            }
+            return ExitCode::from(2);
         }
-    } else {
-        match RedbObjectStore::create(journal_db.as_path(), algorithm) {
-            Ok(s) => Arc::new(s),
-            Err(err) => {
-                let msg = format!(
-                    "cannot create journal store {}: {err}",
-                    journal_db.display()
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            let msg = format!(
+                "cannot open or create journal store in {}: {err}",
+                journal_dir.display()
+            );
+            if matches!(format, BundleImportFormat::Json) {
+                let _ = print_bundle_import_infra_json_error(
+                    crate::journal_errors::journal_access_category(&msg),
+                    crate::journal_errors::with_journal_lock_hint(msg.clone()),
+                    None,
                 );
-                if matches!(format, BundleImportFormat::Json) {
-                    let _ = print_bundle_import_infra_json_error(
-                        crate::journal_errors::journal_access_category(&msg),
-                        crate::journal_errors::with_journal_lock_hint(msg.clone()),
-                        None,
-                    );
-                } else {
-                    eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
-                }
-                return ExitCode::from(3);
+            } else {
+                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
             }
+            return ExitCode::from(3);
         }
     };
 

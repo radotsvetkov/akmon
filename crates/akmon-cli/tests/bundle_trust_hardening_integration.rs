@@ -696,4 +696,23 @@ fn t_failed_write_never_replaces_or_leaves_a_bundle() {
     ]);
     assert_eq!(attested.status.code(), Some(3), "{attested:?}");
     assert_eq!(std::fs::read(&bundle).expect("read"), before);
+    assert!(!bundle.with_extension("akmon-attest-tmp").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn t_import_creates_a_journal_only_the_owner_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().expect("tempdir");
+    let bundle = dir.path().join("b.akmon");
+    write_file(&bundle, &valid_bundle(HashAlgorithm::Sha256, "0.1.3"));
+    let journal = dir.path().join("new/journal");
+    let out = akmon()
+        .args(["bundle", "import", &s(&bundle), "--journal", &s(&journal)])
+        .output()
+        .expect("import");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let mode = |path: &Path| std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode(&journal), 0o700);
+    assert_eq!(mode(&journal.join("journal.redb")), 0o600);
 }
