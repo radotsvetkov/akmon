@@ -1,8 +1,7 @@
 //! Replace stale [`MessageRole::Tool`] bodies with a short placeholder to trim prompt size.
 
 use akmon_models::{Message, MessageRole, estimate_tokens_for_content};
-use akmon_tools::ToolOutput;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Default: tool results older than the last N non-system messages may be cleared.
 pub const MICROCOMPACT_KEEP_RECENT_DEFAULT: usize = 20;
@@ -81,13 +80,16 @@ pub fn apply_microcompact_context(messages: &mut [Message], keep_recent_non_syst
         }
 
         let old_est = estimate_tokens_for_content(&msg.content);
-        let placeholder = serde_json::to_value(&ToolOutput::Success {
-            content: CLEARED.into(),
-        })
-        .unwrap_or(json!({ "status": "success", "content": CLEARED }));
-        if let Some(out) = v.get_mut("output") {
-            *out = placeholder;
-        }
+        // Only the text goes: a denied or failed call must not read as a successful one later.
+        let text = match v.pointer("/output/status").and_then(Value::as_str) {
+            Some("success") => v.pointer_mut("/output/content"),
+            Some("error") => v.pointer_mut("/output/message"),
+            _ => None,
+        };
+        let Some(text) = text else {
+            continue;
+        };
+        *text = Value::from(CLEARED);
         let Some(new_s) = serde_json::to_string(&v).ok() else {
             continue;
         };
@@ -102,6 +104,28 @@ pub fn apply_microcompact_context(messages: &mut [Message], keep_recent_non_syst
 #[cfg(test)]
 mod tests {
     use super::*;
+    use akmon_tools::{ToolErrorCode, ToolOutput};
+    use serde_json::json;
+
+    #[test]
+    fn a_cleared_denial_still_reads_as_a_denial() {
+        for tool in ["read_file", "shell"] {
+            let output = ToolOutput::Error {
+                code: ToolErrorCode::PermissionDenied,
+                message: "policy denied ".repeat(100),
+            };
+            let mut messages = [Message {
+                role: MessageRole::Tool,
+                content: json!({"tool_name": tool, "output": output}).to_string(),
+            }];
+            let _ = apply_microcompact_context(&mut messages, 0);
+            let sent: Value = serde_json::from_str(&messages[0].content).unwrap();
+            assert_eq!(
+                sent["output"],
+                json!({"status": "error", "code": "permission_denied", "message": CLEARED})
+            );
+        }
+    }
 
     fn cleared(tool: &str) -> bool {
         let output = ToolOutput::Success {
