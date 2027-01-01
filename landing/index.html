@@ -4,27 +4,27 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Akmon: prove what your AI agent did, to someone who doesn't trust you</title>
-  <meta name="description" content="Akmon seals any AI agent session into one signed, tamper-evident AGEF bundle that an auditor verifies offline with agef-verify or stock OpenSSL 3. Works with any OpenTelemetry GenAI agent. Apache-2.0.">
+  <meta name="description" content="Seal an AI agent trace or session you already have into one signed file. A stranger checks offline who signed it, by when it existed and what was not captured. Reads OpenTelemetry GenAI traces. Apache-2.0.">
   <link rel="canonical" href="https://radotsvetkov.github.io/akmon/">
   <meta name="theme-color" content="#0c0c0e">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Akmon">
   <meta property="og:url" content="https://radotsvetkov.github.io/akmon/">
   <meta property="og:title" content="Akmon: prove what your AI agent did, to someone who doesn't trust you">
-  <meta property="og:description" content="Seal any AI agent session into one signed, tamper-evident file. The auditor verifies it offline with agef-verify or plain OpenSSL. No Akmon install, no cloud.">
+  <meta property="og:description" content="Seal a trace or session you already have into one signed file. A stranger checks it offline: who signed it, by when it existed, and what was not captured.">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="Akmon: signed, offline-verifiable evidence for AI agent sessions">
-  <meta name="twitter:description" content="akmon seal → hand over one file → agef-verify or openssl. Tamper-evident, Ed25519-signed, works with any OpenTelemetry GenAI agent.">
+  <meta name="twitter:description" content="Seal a trace, hand over one file, and let them check it offline. Reads OpenTelemetry GenAI traces. Trusted timestamps optional.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%230c0c0e'/%3E%3Cpath d='M10 18h44v6c0 6-8 10-14 10v6h-16v-6C18 34 10 30 10 24z' fill='%23f59e0b'/%3E%3Cpath d='M18 44h28l4 8H14z' fill='%237dd3fc'/%3E%3C/svg%3E">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "Akmon",
-    "softwareVersion": "3.0.0",
+    "softwareVersion": "3.1.0",
     "applicationCategory": "SecurityApplication",
     "operatingSystem": "macOS, Linux",
-    "description": "Tamper-evident, signed, offline-verifiable evidence for AI agent sessions: AGEF bundles, Ed25519 signatures, operator attestations, a standalone verifier and an OpenSSL proof path.",
+    "description": "Tamper-evident, signed, offline-verifiable evidence for AI agent sessions: AGEF bundles, Ed25519 signatures, operator attestations, RFC 3161 timestamps, a standalone verifier and an OpenSSL check.",
     "url": "https://radotsvetkov.github.io/akmon/",
     "downloadUrl": "https://github.com/radotsvetkov/akmon/releases/latest",
     "codeRepository": "https://github.com/radotsvetkov/akmon",
@@ -792,7 +792,7 @@
     .contrib-card a:hover { color: var(--text); }
 
     /* ─── RESPONSIVE ─── */
-    @media (max-width: 640px) {
+    @media (max-width: 860px) {
       nav { padding: 0 16px; }
       .nav-menu-btn { display: inline-flex; align-items: center; justify-content: center; }
       .nav-links {
@@ -816,6 +816,8 @@
         display: inline-flex;
         width: auto;
       }
+    }
+    @media (max-width: 640px) {
       .hero { padding: 80px 16px 40px; }
       .hero-tagline { margin-bottom: 12px; }
       .hero-actions { margin-bottom: 28px; }
@@ -902,7 +904,7 @@
 <nav aria-label="Primary">
   <a class="nav-logo" href="#" aria-label="Akmon home">
     <span class="nav-name">Akmon</span>
-    <span class="nav-version">v3.0.0</span>
+    <span class="nav-version">v3.1.0</span>
   </a>
   <ul class="nav-links" id="nav-links">
     <li><a href="#how">How it works</a></li>
@@ -942,49 +944,49 @@
 
   <p class="hero-promise">Prove what your AI agent did, to someone who doesn't trust you.</p>
   <p class="section-body" style="max-width:760px;text-align:center;margin-bottom:20px">
-    Months or years from now, an auditor, a customer or a regulator will ask what the agent actually did. Your logs won't settle it,
-    because you wrote them and you can still change them. Akmon seals the session into <strong style="color:var(--text);font-weight:400">one signed, tamper-evident file</strong>.
-    They verify it on their own machine, offline, with a small standalone verifier or with plain OpenSSL. They don't need Akmon, a cloud service or your word.
+    Seal a trace or session you already have into <strong style="color:var(--text);font-weight:400">one signed file</strong> and hand it over.
+    A stranger checks it offline, on their own machine: who signed it, by when it existed, and what was not captured.
+    They don't need an account, a cloud service or your word.
   </p>
 
   <div class="hero-pills" aria-label="Key properties">
-    <span class="pill pill-amber">any OpenTelemetry agent</span>
-    <span class="pill pill-amber">one sealed file</span>
-    <span class="pill">Ed25519 signed</span>
-    <span class="pill">offline verify</span>
-    <span class="pill">honest capture level</span>
+    <span class="pill pill-amber">OpenTelemetry GenAI traces</span>
+    <span class="pill pill-amber">one signed file</span>
+    <span class="pill">offline check</span>
+    <span class="pill">trusted timestamps</span>
+    <span class="pill">gaps are listed</span>
     <span class="pill">Apache-2.0</span>
   </div>
 
   <div class="hero-actions">
     <a href="#install" class="btn btn-primary">↓ Install</a>
     <a href="./docs/" class="btn btn-secondary">Read the docs →</a>
-    <a href="./docs/releases/v3.0.0.html" class="btn btn-secondary">v3.0.0 release notes →</a>
+    <a href="./docs/releases/v3.1.0.html" class="btn btn-secondary">v3.1.0: security fixes →</a>
   </div>
 
   <div class="terminal-wrap">
-    <div class="terminal" role="img" aria-label="Terminal: generate a key, seal an agent trace into audit.akmon, then verify it with agef-verify">
+    <div class="terminal" role="img" aria-label="Terminal: seal an agent trace into audit.akmon, add a trusted timestamp, then verify both with agef-verify">
       <div class="terminal-bar" aria-hidden="true">
         <div class="dot dot-red"></div>
         <div class="dot dot-yellow"></div>
         <div class="dot dot-green"></div>
-        <span class="terminal-title">keygen → seal → agef-verify</span>
+        <span class="terminal-title">seal → timestamp → agef-verify</span>
       </div>
       <div class="terminal-body" aria-hidden="true">
-        <div class="t-line"><span class="t-prompt">you</span> <span class="t-dim">$</span> <span class="t-cmd">akmon bundle keygen --out signer.pk8 --public-out signer.pub</span></div>
-        <div class="t-line t-output">  wrote ed25519 private key: signer.pk8  ·  public key: signer.pub</div>
-        <br>
         <div class="t-line"><span class="t-prompt">you</span> <span class="t-dim">$</span> <span class="t-cmd">akmon seal trace.json --key signer.pk8 --output audit.akmon</span></div>
         <div class="t-line t-green">sealed: audit.akmon</div>
         <div class="t-line t-output">  capture level: full</div>
         <div class="t-line t-output">  integrity: OK | signature: verified | self-verify: passed</div>
-        <div class="t-line t-output">  signer public key: audit.akmon.pub</div>
-        <div class="t-line t-amber">send the public key file(s) over a separate trusted channel</div>
         <br>
-        <div class="t-line"><span class="t-prompt">auditor</span> <span class="t-dim">$</span> <span class="t-cmd">agef-verify audit.akmon --verify-key signer.pub --require-signature</span></div>
-        <div class="t-line t-green">  verified bundle: integrity OK; signature verified by key_id=c452d258…</div>
+        <div class="t-line"><span class="t-prompt">you</span> <span class="t-dim">$</span> <span class="t-cmd">akmon bundle timestamp audit.akmon --tsa-url https://tsa.example/tsr --tsa-ca tsa-ca.pem</span> <span class="t-dim"># optional</span></div>
+        <div class="t-line t-output">  existed no later than 2027-01-01T15:06:43Z, according to the TSA …</div>
+        <br>
+        <div class="t-line"><span class="t-prompt">auditor</span> <span class="t-dim">$</span> <span class="t-cmd">agef-verify audit.akmon --verify-key signer.pub --require-signature --tsa-ca tsa-ca.pem --require-timestamp</span></div>
+        <div class="t-line t-green">verified bundle: integrity OK; signature verified by key_id=c452d258…</div>
         <div class="t-line t-output">  capture: FULL (OTEL import; message content captured)</div>
-        <div class="t-line t-output">  unsigned metadata (not covered by any signature): producer=akmon 3.0.0 …</div>
+        <div class="t-line t-output">  completeness: No tool can prove that everything the agent did was recorded. …</div>
+        <div class="t-line t-output">  trusted timestamps:</div>
+        <div class="t-line t-output">    - signature by key_id=c452d258…: existed no later than 2027-01-01T15:06:43Z …</div>
         <div class="t-line"><span class="t-prompt">auditor</span> <span class="t-dim">$</span> <span class="t-cmd">echo $?</span></div>
         <div class="t-line"><span class="t-green">  0</span> <span class="t-bar"></span></div>
       </div>
@@ -997,12 +999,12 @@
   <div class="container">
     <div class="section-label">// how it works</div>
     <h2 class="section-title" id="how-heading">Seal. Hand over.<br>They verify.</h2>
-    <p class="section-body">Three steps. Only the first one needs Akmon.</p>
+    <p class="section-body">Three steps. The person who checks needs one small program and no network.</p>
     <div class="steps-grid">
       <div class="step">
         <span class="step-num" aria-hidden="true">01</span>
-        <h3>Seal the session</h3>
-        <p>Give <code>akmon seal</code> an OpenTelemetry GenAI trace from any agent, or a session from Akmon's reference agent. It imports the session, bundles it, checks integrity, signs it with your Ed25519 key and verifies its own output.</p>
+        <h3>Seal what you have</h3>
+        <p>Give <code>akmon seal</code> an OpenTelemetry GenAI trace file, or a session from Akmon's own agent. It checks the record, signs it with your key and verifies the result.</p>
         <pre>akmon bundle keygen --out signer.pk8 \
   --public-out signer.pub
 akmon seal trace.json --key signer.pk8 \
@@ -1011,18 +1013,20 @@ akmon seal trace.json --key signer.pk8 \
       <div class="step">
         <span class="step-num" aria-hidden="true">02</span>
         <h3>Hand over one file</h3>
-        <p>Send <code>audit.akmon</code> however you like. Send the public key over a <em>separate, trusted</em> channel: the <code>.pub</code> file is a convenience copy to send that way, and the auditor verifies with the key they received out-of-band, never one that travelled with the bundle. Add <code>--operator-key</code> to record a signed sign-off by an accountable person, and <code>--proof-dir</code> for OpenSSL artifacts.</p>
-        <pre>audit.akmon       # the evidence
-audit.akmon.pub   # signer public key (hex), send separately</pre>
+        <p>Send <code>audit.akmon</code> any way you like. Send the public key over a <em>separate, trusted</em> channel. If the date matters, first add a timestamp from a time-stamping authority (TSA) that you choose.</p>
+        <pre># optional, before you send it
+akmon bundle timestamp audit.akmon \
+  --tsa-url https://tsa.example/tsr \
+  --tsa-ca tsa-ca.pem</pre>
       </div>
       <div class="step">
         <span class="step-num" aria-hidden="true">03</span>
-        <h3>They verify, offline</h3>
-        <p>The auditor runs the small <code>agef-verify</code> binary and gets a verdict, or a Markdown report for the file. With no Akmon at all, stock OpenSSL 3 checks the signature.</p>
-        <pre>agef-verify audit.akmon --verify-key signer.pub \
-  --require-signature --format markdown > report.md
-openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem \
-  -rawin -in proof/statement.bin -sigfile proof/signature.bin</pre>
+        <h3>They check it offline</h3>
+        <p>They run <code>agef-verify</code> and get a verdict or a readable report. Stock OpenSSL 3 can check the signature and the timestamp without any Akmon software, from <a href="./docs/reference/bundle-prove-openssl.html">files you export</a>.</p>
+        <pre>agef-verify audit.akmon \
+  --verify-key signer.pub \
+  --require-signature \
+  --format markdown &gt; report.md</pre>
       </div>
     </div>
   </div>
@@ -1033,24 +1037,25 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem \
   <div class="container">
     <div class="section-label">// no overclaiming</div>
     <h2 class="section-title" id="proves-heading">What a pass proves,<br>and what it doesn't</h2>
-    <p class="section-body">Evidence is only useful if its limits are stated. The verifier's Markdown report prints both lists.</p>
+    <p class="section-body">The report that the verifier prints has both lists.</p>
     <div class="proves-grid">
       <div class="proves yes">
         <h3>Proves</h3>
         <ul>
-          <li><strong>Integrity.</strong> Every event and content object hashes into the session head. Nothing was changed, added, removed or reordered since then.</li>
-          <li><strong>Who signed.</strong> The holder of the trusted Ed25519 key signed that exact head, under the domain-separated <code>AGEF-SIG-v1</code> statement.</li>
-          <li><strong>Operator sign-off</strong> (optional). A second key signed an <code>AGEF-OPERATOR-v1</code> attestation naming an accountable person and role.</li>
-          <li><strong>Capture honesty.</strong> Whether the record is <code>full</code>, <code>partial</code> or <code>structural</code> is part of the signed record. An imported trace is labelled <code>full</code> only when every content slot is real; otherwise it is <code>partial</code> or <code>structural</code>, and it is never replayable.</li>
+          <li><strong>Nothing changed.</strong> Every event and object hashes into the signed session head. Nothing was changed, added, removed or reordered after that.</li>
+          <li><strong>Who signed.</strong> The holder of the key you trust signed that exact head.</li>
+          <li><strong>By when it existed</strong> (optional). A TSA you trust says the signature existed no later than a given time.</li>
+          <li><strong>Who signed off</strong> (optional). A second key signed a statement naming a person and a role.</li>
+          <li><strong>Which gaps are known.</strong> The capture level, missing spans and redacted objects are listed. Nobody can change that list without breaking the signature.</li>
         </ul>
       </div>
       <div class="proves no">
         <h3>Does not prove</h3>
         <ul>
-          <li><strong>When.</strong> Event times come from the producer's clock, and AGEF signatures don't cover a trusted time yet. Until native support lands, there's an interim <a href="https://github.com/radotsvetkov/akmon#trusted-time-an-honest-gap-and-an-interim-recipe">RFC 3161 recipe</a> using stock OpenSSL.</li>
-          <li><strong>Whose key it is.</strong> Binding a key to a person or organization is your out-of-band step.</li>
-          <li><strong>That the operator's name is true.</strong> Names and roles are self-asserted, and only the key is verified.</li>
-          <li><strong>That the agent was right</strong>, or that any obligation was met. This is evidence, not a verdict on behaviour.</li>
+          <li><strong>That the record is complete.</strong> No tool can prove that everything the agent did was recorded.</li>
+          <li><strong>When the agent ran.</strong> Event times come from the producer. A timestamp sets a latest time for the signature and nothing else.</li>
+          <li><strong>Whose key it is,</strong> or that a name in the sign-off is true. You tie keys to people.</li>
+          <li><strong>That the agent was right,</strong> or that a legal duty was met.</li>
         </ul>
       </div>
     </div>
@@ -1060,21 +1065,23 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem \
 <!-- EU AI ACT -->
 <section class="eu" id="eu-ai-act" aria-labelledby="eu-heading">
   <div class="container">
-    <div class="section-label">// eu ai act · as of 1 nov 2026</div>
-    <h2 class="section-title" id="eu-heading">Deferred,<br>not cancelled</h2>
-    <p class="section-body">Regulation (EU) 2024/1689, as amended by the Digital Omnibus on AI, Regulation (EU) 2026/1744 (in force 27 July 2026). Akmon helps you produce evidence. It does not make a system compliant.</p>
+    <div class="section-label">// eu rules · as of 1 jan 2027</div>
+    <h2 class="section-title" id="eu-heading">Logging duties<br>start in Dec 2027</h2>
+    <p class="section-body">Akmon helps produce evidence. It does not make a system compliant. Dates follow the <a href="https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27/eng/html">EU AI Act</a> as amended by <a href="https://eur-lex.europa.eu/eli/reg/2026/1744/oj">Regulation (EU) 2026/1744</a>.</p>
     <div class="eu-layout">
-      <ol class="tl" aria-label="EU AI Act application timeline">
+      <ol class="tl" aria-label="EU timeline">
         <li class="now"><span class="when">FEB 2025</span><span class="what"><strong>Prohibitions and AI literacy</strong> apply.</span></li>
         <li class="now"><span class="when">AUG 2025</span><span class="what"><strong>General-purpose AI model obligations</strong> and the penalties regime apply. Commission enforcement powers from 2 Aug 2026.</span></li>
-        <li class="now"><span class="when">2 AUG 2026</span><span class="what"><strong>Art. 50 transparency</strong> applies. Machine-readable marking has a grace period to 2 Dec 2026 for systems already on the market.</span></li>
-        <li class="next"><span class="when">2 DEC 2027</span><span class="what"><strong>High-risk, Annex III:</strong> Art. 12 automatic logging; Art. 19 and 26(6), providers and deployers keep logs for at least 6 months.</span></li>
+        <li class="now"><span class="when">2 AUG 2026</span><span class="what"><strong>Art. 50 transparency</strong> applies.</span></li>
+        <li class="now"><span class="when">2 DEC 2026</span><span class="what"><strong>Two new prohibitions</strong> apply. The extra time for older generative systems to add machine-readable marking ended.</span></li>
+        <li class="now"><span class="when">9 DEC 2026</span><span class="what"><strong>Product liability:</strong> <a href="http://data.europa.eu/eli/dir/2024/2853/oj">Directive (EU) 2024/2853</a> covers software placed on the market after this date. National laws differ.</span></li>
+        <li class="next"><span class="when">2 DEC 2027</span><span class="what"><strong>High-risk AI, Annex III:</strong> automatic logs (Art. 12), kept for at least six months (Arts. 19 and 26(6)).</span></li>
         <li class="next"><span class="when">2 AUG 2028</span><span class="what"><strong>High-risk, Annex I</strong> (AI embedded in regulated products): the same Chapter III duties.</span></li>
       </ol>
       <div class="eu-note">
-        <p><strong>Where a sealed bundle fits:</strong> tamper-evident session logs for Art. 12-style record-keeping, kept under your own retention policy. It also fits Annex IV point 2(g), <em>"test logs and all test reports dated and signed by the responsible persons"</em>: a signed test session plus an operator attestation, with a trusted timestamp added for the "dated" part. And it fits Art. 73 incident reporting, where a bundle sealed at the time, plus an RFC 3161 timestamp taken at the time, helps show the records were preserved. A signature alone does not prove when a bundle was sealed.</p>
-        <p><strong>What it doesn't do:</strong> an operator attestation helps you <em>evidence</em> human oversight. It does not by itself satisfy Art. 14. The Art. 12(3) minimum fields apply only to remote biometric identification. No harmonised logging standard (ISO/IEC 24970, prEN 18229-1) gives a presumption of conformity yet.</p>
-        <p><strong>Already in force elsewhere:</strong> DORA's tamper-protected ICT logs, NIS2 logging requirements (Implementing Regulation 2024/2690 for the digital-infrastructure and ICT-service entity types it covers), and Cyber Resilience Act incident reporting (since 11 Sep 2026).</p>
+        <p><strong>Where a sealed bundle can help:</strong> records in the style of Art. 12; test logs "dated and signed by the responsible persons" (Annex IV, point 2(g)); and keeping records intact after a serious incident (Art. 73). Add a trusted timestamp if the date matters.</p>
+        <p><strong>In a liability case,</strong> courts can order a defendant to disclose evidence. Failing to do so leads to a rebuttable presumption that the product was defective (Directive 2024/2853, Arts. 9 and 10). Intact records help you respond. They can also help the claimant.</p>
+        <p><strong>What it doesn't do:</strong> Akmon does not satisfy human oversight (Art. 14) or transparency (Art. 50). We did not find a harmonised standard for Art. 12 logging. The ISO and European drafts are reported as not yet published.</p>
         <p class="eu-fine">Not legal advice. Check the mapping with your own counsel. Details and sources are on the <a href="./docs/concepts/compliance.html">compliance page</a>.</p>
       </div>
     </div>
@@ -1104,7 +1111,7 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem \
         <span class="comment"># macOS or Linux</span><br>
         brew <span class="keyword">tap</span> radotsvetkov/akmon<br>
         brew <span class="keyword">install</span> akmon agef-verify<br>
-        akmon <span class="keyword">--version</span> <span class="comment">  # akmon 3.0.0</span><br>
+        akmon <span class="keyword">--version</span> <span class="comment">  # akmon 3.1.0</span><br>
         <span class="comment"># the tap is updated by hand, so it may lag a new release briefly</span><br>
         <span class="comment"># openssl proofs need OpenSSL 3.x (macOS ships LibreSSL): brew install openssl@3</span>
       </div>
@@ -1166,8 +1173,8 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem \
   <div class="container">
     <div class="section-label">// also in the box</div>
     <h2 class="section-title" id="agent-heading">A reference agent<br>and an open format</h2>
-    <p>Akmon ships a terminal agent (<code style="color:var(--accent)">akmon chat</code>, <code style="color:var(--accent)">akmon --task "…"</code>) with permission gates, a sandbox and a policy engine. It has one job: to be the <strong style="color:var(--text);font-weight:400">full-capture reference producer</strong>, recording sessions completely enough for <code style="color:var(--accent)">akmon replay</code> and <code style="color:var(--accent)">akmon diff</code>. You don't need it to seal another agent's sessions.</p>
-    <p>Bundles follow the open <a href="https://github.com/radotsvetkov/agef">AGEF specification</a> (v0.1.3): content-addressed objects, a hash-linked event chain, optional Ed25519 signatures and operator attestations. The format is documented, so you can write your own verifier, and nothing ties you to Akmon.</p>
+    <p>Akmon ships a terminal agent (<code style="color:var(--accent)">akmon chat</code>, <code style="color:var(--accent)">akmon --task "…"</code>). It records its sessions completely enough to <code style="color:var(--accent)">replay</code> and <code style="color:var(--accent)">diff</code> them. You don't need it to seal another agent's trace.</p>
+    <p>Bundles follow the open <a href="https://github.com/radotsvetkov/agef">AGEF specification</a>, so you can write your own verifier. Other projects sign agent records too. The <a href="./docs/comparison.html">comparison page</a> says how they differ.</p>
   </div>
 </section>
 
@@ -1175,8 +1182,8 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem \
 <section class="cta-section" id="cta" aria-labelledby="cta-heading">
   <div class="container">
     <div class="section-label">// next</div>
-    <h2 class="section-title" id="cta-heading">Build the evidence habit now.</h2>
-    <p class="section-body">Start sealing agent sessions today, so the record exists when someone asks for it.</p>
+    <h2 class="section-title" id="cta-heading">Seal your first trace.</h2>
+    <p class="section-body">It takes a key, a trace file and one command.</p>
     <div class="cta-actions">
       <a href="#install" class="btn btn-primary">↓ Install Akmon</a>
       <a href="./docs/tutorials/otel-to-openssl-walkthrough.html" class="btn btn-secondary">Walkthrough →</a>
@@ -1196,7 +1203,7 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem \
     </div>
     <div class="footer-right">
       <a href="./docs/">Documentation</a>
-      <a href="./docs/releases/v3.0.0.html">v3.0.0 notes</a>
+      <a href="./docs/releases/v3.1.0.html">v3.1.0 notes</a>
       <a href="https://github.com/radotsvetkov/akmon/blob/main/CHANGELOG.md">Changelog</a>
       <a href="./docs/comparison.html">Comparison</a>
       <a href="https://github.com/radotsvetkov/akmon/releases">Releases</a>
