@@ -1,5 +1,5 @@
 //! Headless `--task` runs against a local OpenAI-compatible mock: `--output json` must keep stdout
-//! a single JSON document whatever the tools ask for.
+//! a single JSON document whatever the tools ask for, and `--architect` must report both sessions.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -255,4 +255,61 @@ fn plan_report_carries_the_plan_and_saves_it() {
     assert_eq!(report["usage"]["total_input_tokens"], 7);
     let plans = std::fs::read_dir(env.project.path().join(".akmon/plans")).expect("plans dir");
     assert_eq!(plans.count(), 1);
+}
+
+#[test]
+fn architect_planner_failure_prints_a_json_error_report() {
+    let env = Env::new();
+    let url = mock_provider(Vec::new());
+    let out = env.run(&url, &["--architect", "--output", "json", "--task", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report = stdout_report(&out);
+    assert_eq!(report["status"], "error", "{report}");
+    assert_eq!(report["exit_reason"], "error");
+    assert!(report["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(report["session_id"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+fn architect_report_combines_planner_and_implementation() {
+    let env = Env::new();
+    std::fs::write(env.project.path().join("a.txt"), "a\n").expect("seed");
+    let read = |p| Reply::Tool("read_file", json!({ "path": "a.txt" }), p, 1);
+    let url = mock_provider(vec![
+        read(100),
+        Reply::Text("1. read a.txt", 200, 10),
+        read(1000),
+        Reply::Text("implemented", 2000, 20),
+    ]);
+    let out = env.run(
+        &url,
+        &["--yes", "--architect", "--output", "json", "--task", "x"],
+    );
+    let report = stdout_report(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(report["result"], "implemented");
+    assert_eq!(report["usage"]["total_input_tokens"], 3300, "{report}");
+    assert_eq!(report["usage"]["total_output_tokens"], 32);
+    assert_eq!(report["tool_calls"].as_array().map(Vec::len), Some(2));
+    assert_eq!(report["reliability_metrics"]["tool_calls_total"], 2);
+    // Planner and implementation are separate journal sessions, and both must verify.
+    assert_ne!(report["session_id"], report["planner_session_id"]);
+    for key in ["session_id", "planner_session_id"] {
+        let sid = report[key].as_str().expect("session id");
+        let verify = env.run(&url, &["verify", sid]);
+        assert_eq!(
+            verify.status.code(),
+            Some(0),
+            "{key} must verify: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
+    let evidence = std::fs::read_dir(env.project.path().join(".akmon/evidence"))
+        .expect("evidence dir")
+        .flatten()
+        .next()
+        .expect("evidence artifact");
+    let evidence: Value =
+        serde_json::from_slice(&std::fs::read(evidence.path()).expect("read")).expect("json");
+    assert_eq!(evidence["audit"]["audit_chain_valid"], true, "{evidence}");
 }

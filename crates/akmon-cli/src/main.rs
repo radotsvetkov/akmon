@@ -1226,6 +1226,10 @@ enum ExitReason {
 struct RunReport {
     /// Session identifier ([`AgentConfig::session_id`] as hyphenated `Uuid`).
     session_id: String,
+    /// Journal session of the planning run (`--architect` only; equals `session_id` when the
+    /// planner failed and no implementation session was started).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planner_session_id: Option<String>,
     /// `"success"` or `"error"`.
     status: &'static str,
     /// Machine-readable stop reason (headless integrations).
@@ -1256,6 +1260,140 @@ struct RunReport {
     /// Provider routing trace for the effective CLI model/config (explainability only).
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_resolution: Option<ProviderResolutionTrace>,
+}
+
+/// Report figures of one or more sessions that make up a single headless run.
+#[derive(Debug, Default)]
+struct RunTotals {
+    tool_calls: Vec<ToolCallSummary>,
+    input_tokens: u32,
+    cache_read_tokens: u32,
+    output_tokens: u32,
+    cost_usd: f64,
+    files_written: Vec<String>,
+    metrics: RunReliabilityMetrics,
+}
+
+impl RunTotals {
+    /// Reads the figures of one finished session.
+    fn of<S, G>(session: &AgentSession<S, G>) -> Self
+    where
+        S: ObjectStore + Send + Sync + 'static,
+        G: SessionGraph + Send + 'static,
+    {
+        Self {
+            tool_calls: session.tool_call_summaries().to_vec(),
+            input_tokens: session.total_input_tokens(),
+            cache_read_tokens: session.total_cache_read_tokens(),
+            output_tokens: session.total_output_tokens(),
+            cost_usd: session.total_cost_usd(),
+            files_written: session
+                .modified_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            metrics: session.reliability_metrics(),
+        }
+    }
+
+    /// Adds the figures of a session that ran after this one.
+    fn then(mut self, later: Self) -> Self {
+        self.tool_calls.extend(later.tool_calls);
+        self.input_tokens = self.input_tokens.saturating_add(later.input_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(later.cache_read_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(later.output_tokens);
+        self.cost_usd += later.cost_usd;
+        for path in later.files_written {
+            if !self.files_written.contains(&path) {
+                self.files_written.push(path);
+            }
+        }
+        self.metrics = combine_metrics(&self.metrics, &later.metrics);
+        self
+    }
+}
+
+/// Sums two sessions' reliability counters.
+///
+/// A combined p95 cannot be derived from two p95 values, so it is kept only when one of the
+/// sessions contributes no latency samples and is absent otherwise.
+fn combine_metrics(a: &RunReliabilityMetrics, b: &RunReliabilityMetrics) -> RunReliabilityMetrics {
+    let tool_calls_total = a.tool_calls_total.saturating_add(b.tool_calls_total);
+    let tool_latency_ms_total = a
+        .tool_latency_ms_total
+        .saturating_add(b.tool_latency_ms_total);
+    RunReliabilityMetrics {
+        tool_calls_total,
+        tool_calls_success: a.tool_calls_success.saturating_add(b.tool_calls_success),
+        tool_calls_failure: a.tool_calls_failure.saturating_add(b.tool_calls_failure),
+        tool_latency_ms_total,
+        tool_latency_ms_avg: tool_latency_ms_total
+            .checked_div(tool_calls_total)
+            .unwrap_or(0),
+        tool_latency_ms_p95: match (a.tool_latency_ms_p95, b.tool_latency_ms_p95) {
+            (Some(_), Some(_)) => None,
+            (one, other) => one.or(other),
+        },
+        policy_denials_total: a
+            .policy_denials_total
+            .saturating_add(b.policy_denials_total),
+        retries_total: a.retries_total.saturating_add(b.retries_total),
+        timeouts_total: a.timeouts_total.saturating_add(b.timeouts_total),
+    }
+}
+
+/// Builds the `--output json` report for a run that ended in `session`.
+fn build_run_report<S, G>(
+    cli: &Cli,
+    session: &AgentSession<S, G>,
+    outcome: &Result<(), AgentError>,
+    result: String,
+    totals: RunTotals,
+    audit_log_path: &Path,
+    unattended_denials: Vec<UnattendedDenial>,
+) -> RunReport
+where
+    S: ObjectStore + Send + Sync + 'static,
+    G: SessionGraph + Send + 'static,
+{
+    let (status, exit_reason, error) = match outcome {
+        Ok(()) => ("success", exit_reason_ok(session), None),
+        Err(e) => ("error", exit_reason_err(e), Some(e.to_string())),
+    };
+    RunReport {
+        session_id: session.session_id().to_string(),
+        planner_session_id: None,
+        status,
+        exit_reason,
+        result,
+        tool_calls: totals.tool_calls,
+        error,
+        audit_log_path: audit_log_path.to_string_lossy().into_owned(),
+        usage: RunUsageSummary {
+            total_input_tokens: totals.input_tokens,
+            total_cache_read_tokens: totals.cache_read_tokens,
+            total_output_tokens: totals.output_tokens,
+        },
+        cost_usd: totals.cost_usd,
+        cache_read_tokens: u64::from(totals.cache_read_tokens),
+        files_written: totals.files_written,
+        replay_metadata: replay_metadata_for_report(session),
+        reliability_metrics: totals.metrics,
+        unattended_denials,
+        provider_resolution: Some(provider_resolution_for_cli(cli)),
+    }
+}
+
+/// Prints the run report as the single JSON document on stdout.
+fn print_run_report(report: &RunReport) {
+    match serde_json::to_string(report) {
+        Ok(line) => println!("{line}"),
+        Err(e) => {
+            print_json_early_error_and_exit(format!("failed to serialize run report: {e}"));
+        }
+    }
 }
 
 fn replay_metadata_for_report<S, G>(session: &AgentSession<S, G>) -> ReplayMetadata
@@ -4154,6 +4292,7 @@ async fn main() -> ExitCode {
             };
             let report = RunReport {
                 session_id: session.session_id().to_string(),
+                planner_session_id: None,
                 status,
                 exit_reason,
                 result: plan_body,
@@ -4206,14 +4345,15 @@ async fn main() -> ExitCode {
         };
         let tools_planner =
             build_tool_registry(&cli.shell_allow, cli.web_fetch, has_git_root, true);
+        // The planner records its own journal session: closing it ends that session, and a second
+        // SessionEnd on the implementation session would make it fail verification.
+        let planner_session_id = uuid::Uuid::new_v4();
         let planner_agent_config = AgentConfig {
+            session_id: planner_session_id,
             auto_commit: false,
             ..agent_config.clone()
         };
-        let journal = match open_or_resume_default_journal_handle(
-            planner_agent_config.session_id,
-            journal_resume,
-        ) {
+        let journal = match open_or_resume_default_journal_handle(planner_session_id, false) {
             Ok(j) => j,
             Err(e) => exit_early_config_error(&cli, format!("journal: {e}"), 2),
         };
@@ -4254,13 +4394,31 @@ async fn main() -> ExitCode {
             if cli.output == OutputFormat::Text {
                 eprintln!("akmon: {e}");
             }
-            return exit_code_for_agent_error(&e);
+            let code = exit_code_for_agent_error(&e);
+            if cli.output == OutputFormat::Json {
+                let mut report = build_run_report(
+                    &cli,
+                    &planner_session,
+                    &Err(e),
+                    planner_session.result_text().to_string(),
+                    RunTotals::of(&planner_session),
+                    &audit_log_path,
+                    unattended_denials,
+                );
+                report.planner_session_id = Some(planner_session_id.to_string());
+                print_run_report(&report);
+            }
+            return code;
         }
         let plan_text = planner_session.result_text().to_string();
         eprintln!("akmon: architect — plan complete (planner: {planner_model})");
         if let Err(e) = akmon_core::save_plan_markdown(&project_root, &task, &plan_text) {
             eprintln!("akmon: warning: failed to save plan file: {e}");
         }
+        let planner_totals = RunTotals::of(&planner_session);
+        let mut combined_audit: Vec<AuditEvent> = planner_session.audit_events().to_vec();
+        // The journal is single-writer: release the planner's handle before reopening it.
+        drop(planner_session);
         let provider_main = match resolve_llm(&cli, &global, run_model.clone()) {
             Ok(p) => p,
             Err(e) => {
@@ -4269,10 +4427,11 @@ async fn main() -> ExitCode {
         };
         let mut tools = build_tool_registry(&cli.shell_allow, cli.web_fetch, has_git_root, false);
         register_mcp_tools(&mut tools, &mcp_servers).await;
-        let journal = match open_or_resume_default_journal_handle(agent_config.session_id, true) {
-            Ok(j) => j,
-            Err(e) => exit_early_config_error(&cli, format!("journal: {e}"), 2),
-        };
+        let journal =
+            match open_or_resume_default_journal_handle(agent_config.session_id, journal_resume) {
+                Ok(j) => j,
+                Err(e) => exit_early_config_error(&cli, format!("journal: {e}"), 2),
+            };
         let mut session = match AgentSession::new(
             agent_config,
             Arc::clone(&policy),
@@ -4298,8 +4457,6 @@ async fn main() -> ExitCode {
             .await;
         drop(policy_opt);
         unattended_denials.extend(printer.await.unwrap_or_default());
-        let mut combined_audit: Vec<AuditEvent> = Vec::new();
-        combined_audit.extend(planner_session.audit_events().iter().cloned());
         combined_audit.extend(session.audit_events().iter().cloned());
         if let Err(e) = write_audit_jsonl(&audit_log_path, &combined_audit) {
             eprintln!(
@@ -4318,46 +4475,17 @@ async fn main() -> ExitCode {
         let _ = write_handoff_file(&session, &project_root, &cli.model);
         headless_persist(&project_root, &session, &cli.model, headless_started_at);
         if cli.output == OutputFormat::Json {
-            let (status, error_opt): (&'static str, Option<String>) = match &run_outcome {
-                Ok(()) => ("success", None),
-                Err(e) => ("error", Some(e.to_string())),
-            };
-            let exit_reason = match &run_outcome {
-                Ok(()) => exit_reason_ok(&session),
-                Err(e) => exit_reason_err(e),
-            };
-            let report = RunReport {
-                session_id: session.session_id().to_string(),
-                status,
-                exit_reason,
-                result: session.result_text().to_string(),
-                tool_calls: session.tool_call_summaries().to_vec(),
-                error: error_opt,
-                audit_log_path: audit_log_path.to_string_lossy().into_owned(),
-                usage: RunUsageSummary {
-                    total_input_tokens: session.total_input_tokens(),
-                    total_cache_read_tokens: session.total_cache_read_tokens(),
-                    total_output_tokens: session.total_output_tokens(),
-                },
-                cost_usd: session.total_cost_usd(),
-                cache_read_tokens: u64::from(session.total_cache_read_tokens()),
-                files_written: session
-                    .modified_paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect(),
-                replay_metadata: replay_metadata_for_report(&session),
-                reliability_metrics: session.reliability_metrics(),
+            let mut report = build_run_report(
+                &cli,
+                &session,
+                &run_outcome,
+                session.result_text().to_string(),
+                planner_totals.then(RunTotals::of(&session)),
+                &audit_log_path,
                 unattended_denials,
-                provider_resolution: Some(provider_resolution_for_cli(&cli)),
-            };
-            let json_line = match serde_json::to_string(&report) {
-                Ok(s) => s,
-                Err(e) => {
-                    print_json_early_error_and_exit(format!("failed to serialize run report: {e}"));
-                }
-            };
-            println!("{json_line}");
+            );
+            report.planner_session_id = Some(planner_session_id.to_string());
+            print_run_report(&report);
         }
         return match run_outcome {
             Ok(()) => ExitCode::SUCCESS,
@@ -4448,6 +4576,7 @@ async fn main() -> ExitCode {
         };
         let report = RunReport {
             session_id: session.session_id().to_string(),
+            planner_session_id: None,
             status,
             exit_reason,
             result: session.result_text().to_string(),
@@ -4582,6 +4711,7 @@ mod tests {
     fn run_report_json_has_expected_shape() {
         let report = RunReport {
             session_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            planner_session_id: None,
             status: "success",
             exit_reason: ExitReason::Completed,
             result: "hello".into(),
@@ -4662,6 +4792,7 @@ mod tests {
     fn run_report_reliability_metrics_is_additive_to_existing_schema() {
         let report = RunReport {
             session_id: "s".into(),
+            planner_session_id: None,
             status: "success",
             exit_reason: ExitReason::Completed,
             result: "ok".into(),
@@ -5823,6 +5954,44 @@ mod tests {
         assert_eq!(cli.mcp_server, vec!["http://127.0.0.1:9/mcp".to_owned()]);
         assert_eq!(cli.audit_log, Some(PathBuf::from("a.jsonl")));
         assert_eq!(cli.evidence_path, Some(PathBuf::from("e.json")));
+    }
+
+    #[test]
+    fn run_totals_add_up_across_sessions() {
+        let totals = |input, latency, p95, file: &str| RunTotals {
+            tool_calls: vec![ToolCallSummary {
+                name: "read_file".into(),
+                success: true,
+                message: "ok".into(),
+            }],
+            input_tokens: input,
+            cache_read_tokens: 1,
+            output_tokens: 2,
+            cost_usd: 0.25,
+            files_written: vec![file.to_owned()],
+            metrics: RunReliabilityMetrics {
+                tool_calls_total: 1,
+                tool_calls_success: 1,
+                tool_latency_ms_total: latency,
+                tool_latency_ms_avg: latency,
+                tool_latency_ms_p95: p95,
+                policy_denials_total: 1,
+                ..RunReliabilityMetrics::default()
+            },
+        };
+        let both = totals(10, 4, Some(4), "a").then(totals(5, 8, Some(8), "a"));
+        assert_eq!(both.input_tokens, 15);
+        assert_eq!(both.cache_read_tokens, 2);
+        assert_eq!(both.output_tokens, 4);
+        assert!((both.cost_usd - 0.5).abs() < 1e-9);
+        assert_eq!(both.tool_calls.len(), 2);
+        assert_eq!(both.files_written, vec!["a".to_owned()]);
+        assert_eq!(both.metrics.tool_calls_total, 2);
+        assert_eq!(both.metrics.tool_latency_ms_avg, 6);
+        assert_eq!(both.metrics.tool_latency_ms_p95, None);
+        assert_eq!(both.metrics.policy_denials_total, 2);
+        let idle = RunTotals::default().then(totals(5, 8, Some(8), "b"));
+        assert_eq!(idle.metrics.tool_latency_ms_p95, Some(8));
     }
 
     #[test]
