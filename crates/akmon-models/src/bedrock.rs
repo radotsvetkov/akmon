@@ -9,7 +9,6 @@ use akmon_core::Secret;
 use async_trait::async_trait;
 use base64::Engine;
 use bytes::Bytes;
-use chrono::Utc;
 use futures::{Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use reqwest::StatusCode;
@@ -63,6 +62,23 @@ fn signing_key(
     let k_region = hmac_sha256_bytes(&k_date, region.as_bytes())?;
     let k_service = hmac_sha256_bytes(&k_region, service.as_bytes())?;
     hmac_sha256_bytes(&k_service, b"aws4_request")
+}
+
+/// SigV4 request time (`YYYYMMDDTHHMMSSZ`) and credential scope date (`YYYYMMDD`) for a UTC time.
+fn sigv4_dates(now: time::OffsetDateTime) -> (String, String) {
+    let date = format!(
+        "{:04}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    );
+    let amz_date = format!(
+        "{date}T{:02}{:02}{:02}Z",
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    (amz_date, date)
 }
 
 /// Builds the SigV4 `Authorization` header and required `x-amz-*` fields.
@@ -416,9 +432,7 @@ async fn run_bedrock_response_stream(
         format!("https://{host}{canonical_uri}")
     };
 
-    let now = Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
+    let (amz_date, date_stamp) = sigv4_dates(time::OffsetDateTime::now_utc());
 
     let started_at = time::OffsetDateTime::now_utc();
     let request_hash = if let Some(obs) = observer.as_ref() {
@@ -1182,5 +1196,20 @@ mod tests {
         });
         let usage = usage.expect("usage recorded with its value");
         assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+    }
+
+    #[test]
+    fn sigv4_dates_match_chrono() {
+        // Written by chrono 0.4.44 with `%Y%m%dT%H%M%SZ` and `%Y%m%d`.
+        for (secs, amz_date, date) in [
+            (0, "19700101T000000Z", "19700101"),
+            (951_782_400, "20000229T000000Z", "20000229"),
+            (1_700_000_000, "20231114T221320Z", "20231114"),
+            (253_402_300_799, "99991231T235959Z", "99991231"),
+        ] {
+            let now = time::OffsetDateTime::from_unix_timestamp(secs).expect("in range")
+                + time::Duration::nanoseconds(999_999_999);
+            assert_eq!(sigv4_dates(now), (amz_date.to_owned(), date.to_owned()));
+        }
     }
 }

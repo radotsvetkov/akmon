@@ -14,7 +14,6 @@ akmon-core = { path = "../akmon-core" }
 akmon-models = { path = "../akmon-models" }
 akmon-query = { path = "../akmon-query" }
 akmon-tools = { path = "../akmon-tools" }
-chrono = { version = "0.4", features = ["serde"] }
 crossterm = { workspace = true }
 dirs = "6"
 dunce = "1"

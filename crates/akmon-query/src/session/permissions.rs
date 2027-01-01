@@ -2,12 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
+use akmon_core::UtcTimestamp;
 use akmon_core::{
     AuditEvent, Permission, PolicyDecision, PolicyEngine, PolicyEngineMode, PolicyVerdict,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_tools::Tool;
-use chrono::Utc;
 use serde_json::Value;
 
 use super::AgentSession;
@@ -159,7 +159,7 @@ pub(super) fn evaluate_tool_name_gate(
         });
     let audit = AuditEvent::PolicyEvaluation {
         session_id: session_id.to_string(),
-        timestamp: Utc::now(),
+        timestamp: UtcTimestamp::now(),
         permission,
         verdict: if allowed {
             PolicyVerdict::Allow

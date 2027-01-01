@@ -17,6 +17,7 @@
 //! - [`fsm`] — agent state machine types and transition validation
 //! - [`mcp`] — MCP server configuration
 //! - [`net`] — URL host extraction for policy and URL redaction for records
+//! - [`timestamp`] — UTC timestamps with a fixed text form
 
 #![warn(missing_docs)]
 
@@ -38,6 +39,7 @@ pub mod replay;
 pub mod sandbox;
 pub mod secret;
 pub mod text;
+pub mod timestamp;
 
 pub use audit::{
     AUDIT_CHAIN_SCHEMA_VERSION, AuditChainError, AuditChainRecord, AuditChainSummary, AuditEvent,
@@ -84,6 +86,7 @@ pub use policy_profiles::{
 pub use sandbox::{Sandbox, SandboxError};
 pub use secret::Secret;
 pub use text::{truncate_at_char_boundary, truncate_string_at_char_boundary};
+pub use timestamp::{TimestampError, UtcTimestamp};
 
 pub use project::{ensure_dot_akmon_layout, save_plan_markdown, task_slug_for_plan_filename};
 pub use reliability::RunReliabilityMetrics;

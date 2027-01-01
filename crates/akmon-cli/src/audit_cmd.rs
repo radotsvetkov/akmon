@@ -91,19 +91,19 @@ mod tests {
         assert!(DEPRECATION_NOTICE.contains("akmon bundle verify"));
         assert!(!DEPRECATION_NOTICE.contains('\n'));
     }
+    use akmon_core::UtcTimestamp;
     use akmon_core::{AuditEvent, build_audit_chain, write_audit_jsonl};
-    use chrono::Utc;
 
     fn sample_events() -> Vec<AuditEvent> {
         vec![
             AuditEvent::AgentStep {
                 session_id: "sess-cli".into(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "first".into(),
             },
             AuditEvent::AgentStep {
                 session_id: "sess-cli".into(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "second".into(),
             },
         ]
@@ -133,7 +133,7 @@ mod tests {
         let mut chain = build_audit_chain(&sample_events()).expect("build");
         chain[0].event = AuditEvent::AgentStep {
             session_id: "sess-cli".into(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: "tampered".into(),
         };
         let mut raw = String::new();

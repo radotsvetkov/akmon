@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use akmon_config::{AkmonGlobalConfig, McpScope};
+use akmon_core::UtcTimestamp;
 use akmon_core::{match_model_cost_row, redact_url};
 use akmon_models::{OllamaProbe, probe_ollama};
-use chrono::{DateTime, Utc};
 use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
@@ -234,7 +234,7 @@ fn dispatch(
             app.telemetry.context_warn_80_shown = false;
             app.telemetry.context_warn_90_shown = false;
             app.runtime.current_iteration = 0;
-            app.session_started_at = Utc::now();
+            app.session_started_at = UtcTimestamp::now();
             app.session_instant = std::time::Instant::now();
             app.has_sent_first_message = false;
             app.telemetry.message_count = 0;
@@ -788,7 +788,10 @@ fn export_transcript_to_file(app: &TuiApp) -> std::io::Result<PathBuf> {
     let mut w = String::new();
     w.push_str("# Akmon transcript export\n\n");
     w.push_str(&format!("Session: `{}`\n", app.session_id));
-    w.push_str(&format!("Exported: {}\n\n", Utc::now().to_rfc3339()));
+    w.push_str(&format!(
+        "Exported: {}\n\n",
+        UtcTimestamp::now().to_rfc3339()
+    ));
     for m in &app.messages {
         if let Some(block) = tui_message_export_md(m) {
             w.push_str(&block);
@@ -910,7 +913,7 @@ fn audit_event_parts(ev: &akmon_core::AuditEvent) -> (String, &'static str, Stri
             reason,
             ..
         } => (
-            timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            timestamp.to_readable_seconds(),
             "policy_evaluation",
             format!("{permission:?} -> {verdict:?}: {reason}"),
         ),
@@ -920,7 +923,7 @@ fn audit_event_parts(ev: &akmon_core::AuditEvent) -> (String, &'static str, Stri
             input_summary,
             ..
         } => (
-            timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            timestamp.to_readable_seconds(),
             "tool_dispatch",
             format!("{tool_name}: {input_summary}"),
         ),
@@ -931,7 +934,7 @@ fn audit_event_parts(ev: &akmon_core::AuditEvent) -> (String, &'static str, Stri
             summary,
             ..
         } => (
-            timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            timestamp.to_readable_seconds(),
             "tool_outcome",
             format!("{tool_name} {outcome:?}: {summary}"),
         ),
@@ -940,7 +943,7 @@ fn audit_event_parts(ev: &akmon_core::AuditEvent) -> (String, &'static str, Stri
             description,
             ..
         } => (
-            timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            timestamp.to_readable_seconds(),
             "agent_step",
             description.clone(),
         ),
@@ -1097,8 +1100,17 @@ pub fn session_list_enter(app: &mut TuiApp, env: &SlashEnv) {
 
 /// Formats one line for the session picker: `{date} {id8} {preview}`.
 pub fn format_session_list_row(s: &SessionSummary) -> String {
-    let date = DateTime::parse_from_rfc3339(&s.started_at)
-        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+    let date = akmon_core::timestamp::parse_rfc3339(&s.started_at)
+        .map(|d| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                d.year(),
+                u8::from(d.month()),
+                d.day(),
+                d.hour(),
+                d.minute()
+            )
+        })
         .unwrap_or_else(|_| s.started_at.chars().take(16).collect());
     let id8: String = s.session_id.chars().take(8).collect();
     format!("{} {} {}", date, id8, s.first_message)
@@ -1107,6 +1119,31 @@ pub fn format_session_list_row(s: &SessionSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_row_shows_the_stored_local_time() {
+        let row = |started_at: &str| {
+            format_session_list_row(&SessionSummary {
+                session_id: "11111111-1111-1111-1111-111111111111".into(),
+                started_at: started_at.into(),
+                first_message: "hi".into(),
+                message_count: 1,
+            })
+        };
+        // Same rows as v3.0.0: the written offset is kept, and bad text is cut to 16 characters.
+        assert_eq!(
+            row("2026-03-01T08:05:09.123450+00:00"),
+            "2026-03-01 08:05 11111111 hi"
+        );
+        assert_eq!(
+            row("2024-03-01T01:30:00+05:45"),
+            "2024-03-01 01:30 11111111 hi"
+        );
+        assert_eq!(
+            row("not a timestamp at all"),
+            "not a timestamp  11111111 hi"
+        );
+    }
 
     #[test]
     fn mcp_overlay_hides_url_credentials() {

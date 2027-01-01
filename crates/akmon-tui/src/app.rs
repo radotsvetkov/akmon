@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use ratatui::layout::Rect;
 
+use akmon_core::UtcTimestamp;
 use akmon_core::{AgentEvent, ContextScan, scan_context_files};
-use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
@@ -72,7 +72,7 @@ pub struct TuiApp {
     /// Slash `/clear` and similar session maintenance handled on the agent task.
     pub session_effect_tx: Option<UnboundedSender<SessionSideEffect>>,
     /// Wall-clock start for session snapshot metadata.
-    pub session_started_at: DateTime<Utc>,
+    pub session_started_at: UtcTimestamp,
     /// Session telemetry sub-state.
     pub telemetry: SessionTelemetryState,
     /// Resolved audit JSONL path for this session (updated on `/reset` and `/resume`).
@@ -129,7 +129,7 @@ impl TuiApp {
         let light_body_text = config.light_body_text();
         let session_id = config.session_id;
         let session_display_name = config.session_display_name.clone();
-        let started = Utc::now();
+        let started = UtcTimestamp::now();
         let project_name = config
             .project_root
             .file_name()

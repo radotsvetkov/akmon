@@ -1,0 +1,57 @@
+{
+  "evidence_schema_version": "evidence.v1",
+  "session_id": "golden",
+  "generated_at": "2027-01-01T00:00:00.120Z",
+  "replay_metadata": {
+    "hash_algorithm": "sha256",
+    "provider_name": "ollama",
+    "model_id": "llama3.2",
+    "session_id": "golden",
+    "policy_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "config_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "tool_registry_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "prompt_assembly_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "audit": {
+    "audit_log_path": "audit_v3.0.0.jsonl",
+    "audit_chain_valid": true,
+    "session_final_hash": "910d52d5069d89b9b1fccdca8ebef7039e45697e376141db33361efb5295f60d"
+  },
+  "policy": {
+    "allow": 1,
+    "deny": 0,
+    "prompted": 0,
+    "decision_samples": []
+  },
+  "tools": {
+    "timeline": [
+      {
+        "name": "read_file",
+        "success": true,
+        "message": "ok"
+      }
+    ],
+    "total": 1,
+    "success": 1,
+    "failure": 0
+  },
+  "files_touched": [
+    "src/lib.rs"
+  ],
+  "verification": {
+    "outcomes": [],
+    "unavailable_reason": "none"
+  },
+  "reliability_metrics": {
+    "tool_calls_total": 0,
+    "tool_calls_success": 0,
+    "tool_calls_failure": 0,
+    "tool_latency_ms_total": 0,
+    "tool_latency_ms_avg": 0,
+    "tool_latency_ms_p95": null,
+    "policy_denials_total": 0,
+    "retries_total": 0,
+    "timeouts_total": 0
+  },
+  "notes": []
+}

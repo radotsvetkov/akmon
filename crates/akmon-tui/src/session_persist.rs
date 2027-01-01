@@ -4,7 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use akmon_core::UtcTimestamp;
+use akmon_core::timestamp::parse_rfc3339;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -110,8 +111,8 @@ pub fn load_session_summaries(dir: &Path) -> Vec<SessionSummary> {
         });
     }
     out.sort_by(|a, b| {
-        let ta = DateTime::parse_from_rfc3339(&a.started_at).ok();
-        let tb = DateTime::parse_from_rfc3339(&b.started_at).ok();
+        let ta = parse_rfc3339(&a.started_at).ok();
+        let tb = parse_rfc3339(&b.started_at).ok();
         match (ta, tb) {
             (Some(aa), Some(bb)) => bb.cmp(&aa),
             _ => b.started_at.cmp(&a.started_at),
@@ -149,7 +150,7 @@ pub struct LoadedSession {
     /// Model identifier from the snapshot.
     pub model_name: String,
     /// Parsed `started_at` timestamp from the snapshot (falls back to “now” if invalid).
-    pub started_at: DateTime<Utc>,
+    pub started_at: UtcTimestamp,
     /// Transcript rows deserialized into UI messages.
     pub messages: Vec<TuiMessage>,
     /// Cumulative billed input tokens from the saved snapshot.
@@ -176,9 +177,7 @@ pub fn load_session_file(path: &Path) -> Result<LoadedSession, String> {
             _ => {}
         }
     }
-    let started_at = DateTime::parse_from_rfc3339(&doc.started_at)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
+    let started_at = UtcTimestamp::parse(&doc.started_at).unwrap_or_else(|_| UtcTimestamp::now());
     Ok(LoadedSession {
         session_id,
         project_root: PathBuf::from(doc.project_root),
@@ -210,7 +209,7 @@ pub fn sessions_directory_under_home(home: &std::path::Path) -> PathBuf {
 pub fn save_session_snapshot(
     app: &TuiApp,
     config: &TuiLaunchConfig,
-    started_at: DateTime<Utc>,
+    started_at: UtcTimestamp,
     dir_override: Option<&std::path::Path>,
 ) -> io::Result<PathBuf> {
     let dir = match dir_override {
@@ -248,7 +247,7 @@ pub fn save_session_snapshot(
 pub(crate) fn save_finished_turn(
     app: &TuiApp,
     config: &TuiLaunchConfig,
-    started_at: DateTime<Utc>,
+    started_at: UtcTimestamp,
 ) -> io::Result<()> {
     save_session_snapshot(app, config, started_at, None)?;
     let user_turns = app
@@ -428,7 +427,8 @@ mod tests {
             journal_resume: false,
             model_estimates: Vec::new(),
         };
-        let path = save_session_snapshot(&app, &cfg, Utc::now(), Some(&sessions)).expect("save");
+        let path =
+            save_session_snapshot(&app, &cfg, UtcTimestamp::now(), Some(&sessions)).expect("save");
         assert_eq!(
             path,
             sessions.join("00000000-0000-0000-0000-000000000000.json")
@@ -456,5 +456,28 @@ mod tests {
         fs::write(plans.join("new.md"), "b").expect("w");
         let p = latest_dot_akmon_plan(root.path()).expect("plan");
         assert!(p.ends_with("new.md"));
+    }
+
+    #[test]
+    fn v3_0_0_snapshot_keeps_its_start_time_when_saved_again() {
+        let dir = tempdir().expect("tempdir");
+        // `started_at` texts as v3.0.0 stored them.
+        for started_at in [
+            "2026-03-01T08:05:09+00:00",
+            "2026-03-01T08:05:09.120+00:00",
+            "2026-03-01T08:05:09.123450+00:00",
+            "2026-03-01T08:05:09.123456700+00:00",
+        ] {
+            let path = dir.path().join("snap.json");
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"session_id":"11111111-1111-1111-1111-111111111111","project_root":"/p","model":"m","started_at":"{started_at}","messages":[{{"role":"user","content":"hi"}}],"total_input_tokens":0,"total_cache_read_tokens":0,"total_output_tokens":0}}"#
+                ),
+            )
+            .expect("write");
+            let loaded = load_session_file(&path).expect("load");
+            assert_eq!(loaded.started_at.to_rfc3339(), started_at);
+        }
     }
 }

@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use akmon_core::UtcTimestamp;
 use akmon_core::{
     AgentError, EvidenceArtifact, EvidenceAudit, EvidencePolicy, EvidenceToolCall, EvidenceTools,
     EvidenceVerification, REPLAY_HASH_ALGORITHM, ReplayMetadata, RunReliabilityMetrics,
@@ -12,7 +13,6 @@ use akmon_core::{
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::ProviderResolutionTrace;
 use akmon_query::{AgentSession, SessionRunExit, ToolCallSummary};
-use chrono::Utc;
 use serde::Serialize;
 use serde_json::json;
 
@@ -328,7 +328,7 @@ where
     let failure = total.saturating_sub(success);
     let mut artifact = EvidenceArtifact::new(
         snapshot.session_id,
-        Utc::now(),
+        UtcTimestamp::now(),
         replay,
         EvidenceAudit {
             audit_log_path: audit_log_path.to_string_lossy().into_owned(),
@@ -577,7 +577,7 @@ mod tests {
             &audit_path,
             &[AuditEvent::AgentStep {
                 session_id: session_id.to_string(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "step".into(),
             }],
         )
@@ -614,7 +614,7 @@ mod tests {
             &audit_path,
             &[AuditEvent::AgentStep {
                 session_id: session_id.to_string(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "step".into(),
             }],
         )
@@ -651,7 +651,7 @@ mod tests {
             &audit_path,
             &[AuditEvent::AgentStep {
                 session_id: session_id.to_string(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "step".into(),
             }],
         )

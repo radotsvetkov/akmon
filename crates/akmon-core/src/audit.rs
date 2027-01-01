@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use crate::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -95,7 +95,7 @@ pub enum AuditEvent {
         /// Session identifier (stable for the lifetime of a run).
         session_id: String,
         /// UTC time when evaluation completed.
-        timestamp: DateTime<Utc>,
+        timestamp: UtcTimestamp,
         /// Request that was evaluated.
         permission: Permission,
         /// Outcome of the check.
@@ -117,7 +117,7 @@ pub enum AuditEvent {
         /// Session identifier.
         session_id: String,
         /// UTC time when dispatch was recorded.
-        timestamp: DateTime<Utc>,
+        timestamp: UtcTimestamp,
         /// Tool name (stable identifier).
         tool_name: String,
         /// Redacted or summarized arguments — never raw API keys.
@@ -137,7 +137,7 @@ pub enum AuditEvent {
         /// Session identifier.
         session_id: String,
         /// UTC time when the outcome was recorded.
-        timestamp: DateTime<Utc>,
+        timestamp: UtcTimestamp,
         /// Tool name (stable identifier).
         tool_name: String,
         /// Whether the tool reported success.
@@ -159,7 +159,7 @@ pub enum AuditEvent {
         /// Session identifier.
         session_id: String,
         /// UTC time when the step was recorded.
-        timestamp: DateTime<Utc>,
+        timestamp: UtcTimestamp,
         /// Log-safe description (typically the display form of an FSM event).
         description: String,
     },
@@ -425,7 +425,7 @@ mod write_tests {
         let path = dir.path().join("audit.jsonl");
         let ev = AuditEvent::AgentStep {
             session_id: "sess-a".into(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: "step".into(),
         };
         write_audit_jsonl(&path, std::slice::from_ref(&ev)).expect("write");
@@ -441,7 +441,7 @@ mod write_tests {
 
     #[test]
     fn chain_verification_fails_after_tamper() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let events = vec![
             AuditEvent::AgentStep {
                 session_id: "sess-a".into(),
@@ -469,7 +469,7 @@ mod write_tests {
 
     #[test]
     fn chain_verification_rejects_non_terminal_summary_hash() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let events = vec![
             AuditEvent::AgentStep {
                 session_id: "sess-a".into(),
@@ -495,7 +495,7 @@ mod write_tests {
     fn chain_verification_rejects_unknown_schema_version() {
         let mut chain = build_audit_chain(&[AuditEvent::AgentStep {
             session_id: "sess-a".into(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: "first".into(),
         }])
         .expect("build chain");
@@ -514,12 +514,12 @@ mod write_tests {
         let events = vec![
             AuditEvent::AgentStep {
                 session_id: "sess-a".into(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "one".into(),
             },
             AuditEvent::AgentStep {
                 session_id: "sess-a".into(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "two".into(),
             },
         ];
@@ -527,5 +527,35 @@ mod write_tests {
         let summary = verify_audit_jsonl(&path).expect("verify");
         assert_eq!(summary.event_count, 2);
         assert!(summary.session_final_hash.is_some());
+    }
+
+    /// Written by the v3.0.0 `write_audit_jsonl`, with 0, 3, 6 and 9 fractional digits.
+    const V3_0_0_LOG: &str = include_str!("testdata/audit_v3.0.0.jsonl");
+
+    #[test]
+    fn v3_0_0_audit_log_verifies_and_is_rewritten_byte_for_byte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        std::fs::write(&path, V3_0_0_LOG).expect("write fixture");
+        let summary = verify_audit_jsonl(&path).expect("verify");
+        assert_eq!(summary.event_count, 5);
+        assert_eq!(
+            summary.session_final_hash.as_deref(),
+            Some("910d52d5069d89b9b1fccdca8ebef7039e45697e376141db33361efb5295f60d")
+        );
+
+        let events: Vec<AuditEvent> = V3_0_0_LOG
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<AuditChainRecord>(l)
+                    .expect("record")
+                    .event
+            })
+            .collect();
+        write_audit_jsonl(&path, &events).expect("rewrite");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            V3_0_0_LOG
+        );
     }
 }

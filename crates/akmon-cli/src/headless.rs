@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use akmon_config::AkmonGlobalConfig;
+use akmon_core::UtcTimestamp;
 use akmon_core::{
     AgentConfig, AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyEngine,
     PolicyEngineMode, PolicyVerdict, Sandbox, write_audit_jsonl,
@@ -16,7 +17,6 @@ use akmon_query::{
     AgentSession, DefaultAgentSession, SessionRunExit, open_default_journal_handle,
     write_handoff_file,
 };
-use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 
 use crate::agent_setup::{
@@ -46,7 +46,7 @@ struct HeadlessContext<'a> {
     no_approver: Option<&'static str>,
     audit_log_path: PathBuf,
     evidence_path: PathBuf,
-    started_at: DateTime<Utc>,
+    started_at: UtcTimestamp,
     /// Earlier session whose conversation this run continues.
     resumed_session_id: Option<uuid::Uuid>,
 }
@@ -382,7 +382,7 @@ pub(crate) async fn run_headless(
     // A closed journal session cannot be extended without failing verification, so a resumed
     // conversation is recorded as a session of its own.
     let session_id = uuid::Uuid::new_v4();
-    let started_at = Utc::now();
+    let started_at = UtcTimestamp::now();
     let (resumed_session_id, context) = match resumed {
         Some((resumed, messages)) => {
             eprintln!("akmon: continuing session {resumed} as new session {session_id}");
@@ -624,7 +624,7 @@ fn headless_persist<S, G>(
     project_root: &Path,
     session: &AgentSession<S, G>,
     model: &str,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: UtcTimestamp,
 ) where
     S: ObjectStore + Send + Sync + 'static,
     G: SessionGraph + Send + 'static,

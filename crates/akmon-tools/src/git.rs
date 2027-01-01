@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use akmon_core::UtcTimestamp;
 use akmon_core::{AuditEvent, Sandbox};
 use async_trait::async_trait;
-use chrono::Utc;
 use regex::Regex;
 use serde_json::{Value as JsonValue, json};
 use tokio::process::Command as TokioCommand;
@@ -587,7 +587,7 @@ pub async fn try_auto_commit_after_file_tool(
         Err(e) => {
             return Some(AuditEvent::AgentStep {
                 session_id: session_id.to_string(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: format!("akmon auto-commit: git add failed: {e}"),
             });
         }
@@ -596,7 +596,7 @@ pub async fn try_auto_commit_after_file_tool(
         let e = String::from_utf8_lossy(&add_out.stderr);
         return Some(AuditEvent::AgentStep {
             session_id: session_id.to_string(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: format!("akmon auto-commit: git add failed: {}", e.trim()),
         });
     }
@@ -606,7 +606,7 @@ pub async fn try_auto_commit_after_file_tool(
         Err(e) => {
             return Some(AuditEvent::AgentStep {
                 session_id: session_id.to_string(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: format!("akmon auto-commit: git commit failed: {e}"),
             });
         }
@@ -615,7 +615,7 @@ pub async fn try_auto_commit_after_file_tool(
         let e = String::from_utf8_lossy(&commit_out.stderr);
         return Some(AuditEvent::AgentStep {
             session_id: session_id.to_string(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: format!("akmon auto-commit: {}", e.trim()),
         });
     }
@@ -626,7 +626,7 @@ pub async fn try_auto_commit_after_file_tool(
     let hash = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
     Some(AuditEvent::AgentStep {
         session_id: session_id.to_string(),
-        timestamp: Utc::now(),
+        timestamp: UtcTimestamp::now(),
         description: format!("akmon auto-commit: committed {hash}"),
     })
 }

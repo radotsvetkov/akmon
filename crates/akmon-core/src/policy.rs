@@ -1,6 +1,6 @@
 //! Policy engine: deny-all default, interactive resolution, and configured rules.
 
-use chrono::Utc;
+use crate::UtcTimestamp;
 use glob::{MatchOptions, Pattern};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -688,7 +688,7 @@ impl PolicyEngine {
         permission: Permission,
         tool_name: Option<&str>,
     ) -> Result<PolicyDecision, PolicyEngineError> {
-        let timestamp = Utc::now();
+        let timestamp = UtcTimestamp::now();
         let (allowed, reason, verdict) = match &self.mode {
             PolicyEngineMode::DenyAll => (
                 false,
@@ -800,7 +800,7 @@ impl PolicyEngine {
         mcp_server: Option<&str>,
         mcp_tool: Option<&str>,
     ) -> PolicyDecision {
-        let timestamp = Utc::now();
+        let timestamp = UtcTimestamp::now();
         let (allowed, reason, verdict) = match &self.mode {
             PolicyEngineMode::Configured(cfg) => {
                 let server = mcp_server.map(str::trim).unwrap_or_default();
@@ -961,7 +961,7 @@ impl PolicyEngine {
         }
         let reason = reason.into();
         let allowed = matches!(verdict, PolicyVerdict::Allow);
-        let timestamp = Utc::now();
+        let timestamp = UtcTimestamp::now();
         Ok(Self::decision_from_parts(
             session_id, timestamp, permission, verdict, allowed, reason,
         ))
@@ -969,7 +969,7 @@ impl PolicyEngine {
 
     fn decision_from_parts(
         session_id: &str,
-        timestamp: chrono::DateTime<Utc>,
+        timestamp: UtcTimestamp,
         permission: Permission,
         verdict: PolicyVerdict,
         allowed: bool,

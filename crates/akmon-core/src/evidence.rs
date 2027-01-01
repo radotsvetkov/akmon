@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use crate::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -26,7 +26,7 @@ pub struct EvidenceArtifact {
     /// Session identifier for this run.
     pub session_id: String,
     /// UTC generation timestamp.
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: UtcTimestamp,
     /// Deterministic replay metadata for this run.
     pub replay_metadata: ReplayMetadata,
     /// Audit-chain linkage and validation summary.
@@ -157,7 +157,7 @@ impl EvidenceArtifact {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: String,
-        generated_at: DateTime<Utc>,
+        generated_at: UtcTimestamp,
         replay_metadata: ReplayMetadata,
         audit: EvidenceAudit,
         policy: EvidencePolicy,
@@ -257,8 +257,8 @@ pub fn validate_evidence_artifact(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UtcTimestamp;
     use crate::{AuditEvent, build_audit_chain, write_audit_jsonl};
-    use chrono::Utc;
 
     fn sample_replay() -> ReplayMetadata {
         ReplayMetadata {
@@ -277,7 +277,7 @@ mod tests {
     fn evidence_serialization_shape_contains_required_sections() {
         let artifact = EvidenceArtifact::new(
             "sess-1".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             sample_replay(),
             EvidenceAudit {
                 audit_log_path: "/tmp/audit.jsonl".into(),
@@ -319,7 +319,7 @@ mod tests {
     fn evidence_normalization_sorts_and_dedups_files() {
         let artifact = EvidenceArtifact::new(
             "sess-1".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             sample_replay(),
             EvidenceAudit {
                 audit_log_path: "/tmp/audit.jsonl".into(),
@@ -359,7 +359,7 @@ mod tests {
         let secret = "sk-evidence-secret";
         let artifact = EvidenceArtifact::new(
             "sess-1".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             sample_replay(),
             EvidenceAudit {
                 audit_log_path: "/tmp/audit.jsonl".into(),
@@ -398,7 +398,7 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let events = vec![AuditEvent::AgentStep {
             session_id: "sess-1".into(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: "step".into(),
         }];
         write_audit_jsonl(&audit_path, &events).expect("write audit");
@@ -407,7 +407,7 @@ mod tests {
         let evidence_path = dir.path().join("evidence.json");
         let artifact = EvidenceArtifact::new(
             "sess-1".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             sample_replay(),
             EvidenceAudit {
                 audit_log_path: audit_path.to_string_lossy().into_owned(),
@@ -445,7 +445,7 @@ mod tests {
             &audit_path,
             &[AuditEvent::AgentStep {
                 session_id: "sess-1".into(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "step".into(),
             }],
         )
@@ -453,7 +453,7 @@ mod tests {
         let summary = crate::verify_audit_jsonl(&audit_path).expect("verify");
         let artifact = EvidenceArtifact::new(
             "sess-1".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             sample_replay(),
             EvidenceAudit {
                 audit_log_path: audit_path.to_string_lossy().into_owned(),
@@ -493,7 +493,7 @@ mod tests {
             &audit_path,
             &[AuditEvent::AgentStep {
                 session_id: "sess-1".into(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "step".into(),
             }],
         )
@@ -502,7 +502,7 @@ mod tests {
         replay.policy_hash = "not-a-hash".into();
         let artifact = EvidenceArtifact::new(
             "sess-1".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             replay,
             EvidenceAudit {
                 audit_log_path: audit_path.to_string_lossy().into_owned(),
@@ -539,13 +539,13 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let mut chain = build_audit_chain(&[AuditEvent::AgentStep {
             session_id: "sess-1".into(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: "step".into(),
         }])
         .expect("build");
         chain[0].event = AuditEvent::AgentStep {
             session_id: "sess-1".into(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: "tampered".into(),
         };
         let mut raw = String::new();
@@ -557,7 +557,7 @@ mod tests {
         std::fs::write(&audit_path, raw).expect("write");
         let artifact = EvidenceArtifact::new(
             "sess-1".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             sample_replay(),
             EvidenceAudit {
                 audit_log_path: audit_path.to_string_lossy().into_owned(),
@@ -584,5 +584,25 @@ mod tests {
         );
         let err = validate_evidence_artifact(&artifact).expect_err("invalid audit");
         assert!(matches!(err, EvidenceValidationError::Audit(_)));
+    }
+
+    #[test]
+    fn v3_0_0_evidence_validates_and_is_rewritten_byte_for_byte() {
+        // Both files were written by the v3.0.0 code.
+        let original = include_str!("testdata/evidence_v3.0.0.json");
+        let dir = tempfile::tempdir().expect("tmp");
+        let audit_path = dir.path().join("audit.jsonl");
+        std::fs::write(&audit_path, include_str!("testdata/audit_v3.0.0.jsonl")).expect("audit");
+
+        let mut artifact: EvidenceArtifact = serde_json::from_str(original).expect("parse");
+        let evidence_path = dir.path().join("evidence.json");
+        write_evidence_json(&evidence_path, &artifact).expect("rewrite");
+        assert_eq!(
+            std::fs::read_to_string(&evidence_path).expect("read back"),
+            original
+        );
+
+        artifact.audit.audit_log_path = audit_path.to_string_lossy().into_owned();
+        validate_evidence_artifact(&artifact).expect("validate against the audit log");
     }
 }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use akmon_core::UtcTimestamp;
 use akmon_core::{
     AgentConfig, AgentError, AgentEvent, AgentState, AuditEvent, InteractivePolicyReply,
     Permission, ReplayMetadata, RunReliabilityMetrics, Sandbox, ToolOutcomeKind,
@@ -18,7 +19,6 @@ use akmon_models::{
     ollama_first_token_deadline_ms,
 };
 use akmon_tools::{JournalingTool, Tool};
-use chrono::Utc;
 use futures::stream::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1478,7 +1478,7 @@ Resume from the mid-sentence or mid-block point where the response was cut."
         self.state = self.next_state_after(&event, task)?;
         self.audit_log.push(AuditEvent::AgentStep {
             session_id: self.config.session_id.to_string(),
-            timestamp: Utc::now(),
+            timestamp: UtcTimestamp::now(),
             description: event.to_string(),
         });
         match &event {
@@ -1490,7 +1490,7 @@ Resume from the mid-sentence or mid-block point where the response was cut."
                 if let Some(mcp) = self.mcp_call_context_by_id.get(id) {
                     self.audit_log.push(AuditEvent::ToolDispatch {
                         session_id: self.config.session_id.to_string(),
-                        timestamp: Utc::now(),
+                        timestamp: UtcTimestamp::now(),
                         tool_name: "mcp_tool".to_string(),
                         input_summary: "MCP call arguments redacted".to_string(),
                         mcp_server: Some(mcp.server.clone()),
@@ -1510,7 +1510,7 @@ Resume from the mid-sentence or mid-block point where the response was cut."
                 if let Some(mcp) = self.mcp_call_context_by_id.remove(id) {
                     self.audit_log.push(AuditEvent::ToolOutcome {
                         session_id: self.config.session_id.to_string(),
-                        timestamp: Utc::now(),
+                        timestamp: UtcTimestamp::now(),
                         tool_name: "mcp_tool".to_string(),
                         outcome: if *success {
                             ToolOutcomeKind::Success

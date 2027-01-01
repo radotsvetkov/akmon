@@ -88,12 +88,12 @@ mod tests {
         assert!(DEPRECATION_NOTICE.contains("akmon bundle verify"));
         assert!(!DEPRECATION_NOTICE.contains('\n'));
     }
+    use akmon_core::UtcTimestamp;
     use akmon_core::{
         AuditEvent, EvidenceArtifact, EvidenceAudit, EvidencePolicy, EvidenceToolCall,
         EvidenceTools, EvidenceVerification, ReplayMetadata, write_audit_jsonl,
         write_evidence_json,
     };
-    use chrono::Utc;
 
     fn sample_replay() -> ReplayMetadata {
         ReplayMetadata {
@@ -113,7 +113,7 @@ mod tests {
             audit_path,
             &[AuditEvent::AgentStep {
                 session_id: "sess-e".into(),
-                timestamp: Utc::now(),
+                timestamp: UtcTimestamp::now(),
                 description: "step".into(),
             }],
         )
@@ -121,7 +121,7 @@ mod tests {
         let summary = akmon_core::verify_audit_jsonl(audit_path).expect("verify audit");
         let artifact = EvidenceArtifact::new(
             "sess-e".into(),
-            Utc::now(),
+            UtcTimestamp::now(),
             sample_replay(),
             EvidenceAudit {
                 audit_log_path: audit_path.to_string_lossy().into_owned(),
