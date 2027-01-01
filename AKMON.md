@@ -3,7 +3,8 @@
 Akmon seals AI agent sessions into signed,
 tamper-evident AGEF bundles that anyone can
 verify offline (`akmon seal`, `agef-verify`,
-`openssl`). The bundled agent is the
+`openssl`), with optional RFC 3161 trusted
+timestamps. The bundled agent is the
 full-capture reference producer.
 
 ## Layout (crates/)
@@ -11,7 +12,8 @@ full-capture reference producer.
 Trust path:
 - akmon-journal: object store, merkle session graph
 - akmon-bundle: AGEF archive, verify, report, render,
-  Ed25519 signing (AGEF-SIG-v1, AGEF-OPERATOR-v1)
+  Ed25519 signing (AGEF-SIG-v1, AGEF-OPERATOR-v1),
+  RFC 3161 checks (AGEF-TIMESTAMP-v1)
 - agef-verify: standalone verifier binary
 - akmon-otel: OTel GenAI trace import
 - akmon-replay, akmon-diff: replay and compare
@@ -34,6 +36,8 @@ archive/ holds retired code; it is not built.
 - Every public item has a doc comment
 - File paths go through sandbox validation
 - Sanitize untrusted text before printing it
+- Report only what was verified; a label in a
+  bundle is a claim, not a fact
 - Secrets never appear in logs or argv
 - Gates: fmt, clippy --all-targets -D warnings,
   cargo test --workspace --no-default-features

@@ -37,7 +37,7 @@ cargo build --workspace
 # binaries: target/debug/akmon and target/debug/agef-verify
 ```
 
-Optional tools for the full gate set: [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) (`cargo install --locked cargo-deny`), [`mdbook`](https://github.com/rust-lang/mdBook) 0.4.x for the handbook, and OpenSSL 3.x so the end-to-end `openssl` leg runs instead of skipping (macOS ships LibreSSL: `brew install openssl@3`).
+Optional tools for the full gate set: [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) (`cargo install --locked cargo-deny`), [`mdbook`](https://github.com/rust-lang/mdBook) 0.4.x for the handbook, and OpenSSL 3.x so the tests that compare Akmon with `openssl` run instead of skipping (macOS ships LibreSSL: `brew install openssl@3`).
 
 ## Required gates
 
@@ -68,11 +68,11 @@ bash scripts/docs/test_fixtures.sh  # self-tests for the checkers
 ## Coding standards
 
 - Respect crate boundaries. The trust path (`akmon-journal`, `akmon-bundle`, `agef-verify`, `akmon-otel`) must not depend on the agent crates.
-- **Never change AGEF substrate bytes**: event encoding, hashing, signed statements (`AGEF-SIG-v1`, `AGEF-OPERATOR-v1`) or the manifest format. Format changes go through the [AGEF specification](https://github.com/radotsvetkov/agef) first.
-- **Fail closed.** A verifier that is unsure must fail. Output must never claim more than was verified (integrity only vs. signature verified, `full` vs. `partial` vs. `structural` capture).
+- **Never change AGEF substrate bytes**: event encoding, hashing, signed statements (`AGEF-SIG-v1`, `AGEF-OPERATOR-v1`, `AGEF-TIMESTAMP-v1`) or the manifest format. Format changes go through the [AGEF specification](https://github.com/radotsvetkov/agef) first.
+- **Fail closed.** A verifier that is unsure must fail. Output must never claim more than was verified (integrity only vs. signature verified, `full` vs. `partial` vs. `structural` vs. `unknown` capture). Text from the bundle, such as a `key_id` label, is a claim: show what the key check established instead.
 - **Sanitize untrusted text** (anything from a bundle, trace or session) before it reaches a terminal (`akmon_bundle::sanitize_display`, `akmon_diff::sanitize_for_terminal`).
 - No `unwrap()`/`expect()` outside tests unless failure is impossible and documented. Slice strings only on character boundaries (`akmon_core::truncate_at_char_boundary`).
-- Every public item has a rustdoc comment. User-facing errors say what to do next and use the shared JSON error shape and exit codes (`0` ok, `1` verification failed, `2` usage, `3` I/O).
+- Every public item has a rustdoc comment. User-facing errors say what to do next and use the shared JSON error shape and exit codes (`0` ok, `1` verification failed, `2` usage, `3` I/O, `4` no usable timestamp from the TSA).
 - Agent file paths always go through sandbox validation. Secrets never appear in logs, errors, journals or argv.
 
 ## The `archive/` directory

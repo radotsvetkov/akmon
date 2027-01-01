@@ -6,11 +6,14 @@ Akmon is a trust tool: people rely on `agef-verify` and `akmon bundle verify` to
 
 | Version | Status | Security fixes |
 | --- | --- | --- |
-| 3.0.x | Current | Yes |
-| 2.2.x | Previous | Security fixes only, until **2027-05-01** |
+| 3.1.x | Current | Yes |
+| 3.0.x | Replaced by 3.1.0 | Upgrade to 3.1.0 |
+| 2.2.x | Old | Security fixes only, until **2027-05-01**. The 3.1.0 fixes are **not** in any 2.2.x release. |
 | < 2.2 | Unsupported | No. Please upgrade. |
 
-Bundles are forward-compatible: AGEF v0.1.x bundles produced by 2.x verify with 3.0.x, so upgrading the verifier is always safe.
+**If you use 3.0.0 or earlier, upgrade now.** 3.1.0 fixes security bugs in the verifier and in the bundled agent. The [changelog](CHANGELOG.md#310---2027-01-01) says what was affected and what to do afterwards.
+
+Bundles written by Akmon 2.0.0 and 3.0.0 verify with 3.1.0. Strict mode now refuses some archives that were packed again with other tools.
 
 ## Reporting a vulnerability
 
@@ -42,9 +45,10 @@ We keep you updated at each step, credit you in the advisory and the CHANGELOG u
 
 **In scope: the trust layer** (`akmon-bundle`, `akmon-journal`, `akmon-otel`, `agef-verify`, `akmon seal` and the `akmon bundle` commands):
 
-- **Verification bypass:** a tampered, truncated, reordered or re-signed bundle that `agef-verify` or `akmon bundle verify` reports as passing, or that `--require-signature`, `--require-operator-key` or `--require-capture full` fails to reject.
+- **Verification bypass:** a tampered, truncated, reordered or re-signed bundle that `agef-verify` or `akmon bundle verify` reports as passing, or that `--require-signature`, `--require-operator-key`, `--require-timestamp` or `--require-capture full` fails to reject.
 - **Signature forgery or confusion:** producing an `AGEF-SIG-v1` or `AGEF-OPERATOR-v1` signature that verifies without the private key, or cross-protocol or domain-separation confusion between statements.
-- **Misleading verdicts:** output claiming more than was verified, for example "signature verified" for a bundle whose integrity failed, or a capture level shown higher than the one recorded.
+- **Timestamp forgery:** a timestamp reported as verified that does not chain to a supplied `--tsa-ca`, or that does not cover this bundle.
+- **Misleading verdicts:** output claiming more than was verified, for example "signature verified" for a bundle whose integrity failed, a signer named by anything other than the key that verified, redacted content that is not reported, or a capture level shown higher than the one recorded.
 - **Archive parsing:** memory exhaustion (decompression bombs past `--max-decoded-bytes`), path traversal, symlink or hardlink tricks, duplicate-entry confusion, or panics on crafted `.akmon` files, traces or key files.
 - **Terminal injection:** escape sequences or bidi controls from a bundle, trace or session reaching the terminal unsanitized through any `akmon` or `agef-verify` output.
 - **`prove-openssl` artifacts** that let stock OpenSSL "verify" a bundle that Akmon itself would reject.
@@ -61,7 +65,7 @@ We keep you updated at each step, credit you in the advisory and the CHANGELOG u
 
 - Attacks that require the signer's private key, or control of the channel you use to distribute the public key. Akmon documents that key trust is established out of band.
 - The *truth* of self-asserted operator identity strings. Only the operator key is verified, by design.
-- Missing trusted timestamps. This is a documented, known gap (see the README's trusted-time section).
+- Revocation of a TSA certificate, and whether a TSA's clock is right. Akmon does not check either, and its reports say that revocation was not checked.
 - Prompt-injection outcomes that stay within the permissions the operator granted.
 - Physical access, social engineering, and denial of service against your own local machine by your own configuration.
 - Vulnerabilities only in third-party dependencies with no Akmon-specific impact. Please report those upstream (we still welcome a heads-up).

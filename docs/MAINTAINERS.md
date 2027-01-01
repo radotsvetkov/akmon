@@ -8,7 +8,7 @@ This guide defines how to keep Akmon documentation accurate for regulated engine
 
 For CLI/config/reference pages:
 
-1. Validate command and flag behavior from the built binary (`akmon <command> --help`, `agef-verify --help`) and from `crates/akmon-cli/src/main.rs` and the command modules in `crates/akmon-cli/src/`.
+1. Validate command and flag behavior from the built binary (`akmon <command> --help`, `agef-verify --help`) and from `crates/akmon-cli/src/cli_args.rs` and the command modules in `crates/akmon-cli/src/`.
 2. Validate config keys from `crates/akmon-config/src/lib.rs`.
 3. Validate provider resolution behavior from `crates/akmon-models/src/llm_connect.rs`.
 4. Only use `docs/src/releases/*.md` for release narrative; never as authoritative CLI/config truth.
