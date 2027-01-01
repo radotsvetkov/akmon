@@ -1,6 +1,6 @@
 # akmon bundle sign
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 Add an Ed25519 signature over a bundle's session head. [`akmon seal`](./seal.md) does this for you; use `bundle sign` when you export and sign in separate steps, or to co-sign a bundle someone else sealed.
 

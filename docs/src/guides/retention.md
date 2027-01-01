@@ -1,6 +1,6 @@
 # Retention and archiving
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 A sealed bundle stays verifiable for as long as you keep it. Akmon does not store, retain, or delete anything for you; this page is about keeping the evidence safely.
 

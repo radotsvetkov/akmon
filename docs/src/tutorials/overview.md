@@ -1,6 +1,6 @@
 # Tutorials overview
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 Akmon is a producer-agnostic, tamper-evident evidence and verification layer for AI agents. It sits on top of whatever agent you run, an OpenTelemetry-instrumented agent of your own or Akmon's bundled reference agent, and turns each session into one signed file. A third party can check offline that the file has not changed since it was signed, and which key signed it, with `agef-verify`. Stock OpenSSL 3 can check the signature on its own. Neither shows that everything was recorded.
 

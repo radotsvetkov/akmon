@@ -62,6 +62,18 @@ When the model requests writes or command execution:
 2. approve once or for session where appropriate,
 3. deny if scope drifts.
 
+| Key | What it does |
+| --- | --- |
+| `y` | allows this action once |
+| `n`, Esc | denies |
+| `s`, then Enter | allows the same request for the rest of the session |
+| `p`, then Enter | allows all file writes for the rest of the session (file changes only) |
+| `r`, then Enter | allows commands that start with the shown word for the rest of the session (shell only) |
+| Enter alone | denies, unless you selected another choice |
+| PgUp, PgDn, ↑, ↓ | scroll the request and its diff |
+
+A prompt takes an approval only after half a second without typing, so that keys meant for something else do not answer it. If a key does nothing, pause briefly and press it again.
+
 Use session-wide allowances carefully; they trade control for speed.
 
 ## Policy profiles in interactive sessions

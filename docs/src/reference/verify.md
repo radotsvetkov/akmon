@@ -1,6 +1,6 @@
 # akmon verify
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 ## Who this is for
 

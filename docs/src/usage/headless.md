@@ -1,6 +1,6 @@
 # Headless mode
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 Headless mode is for CI and scripted runs.
 
@@ -22,6 +22,12 @@ Default artifacts:
 - journal session: the source of the signed record; seal it with `akmon seal <session-id>`
 - audit (legacy): `.akmon/audit/<session-id>.jsonl`
 - evidence summary (legacy): `.akmon/evidence/<session-id>.json`
+
+## Answering a prompt in text mode
+
+On a terminal, Akmon prints the request, then a preview whose rows start with `|`, then the request again. It asks once the keyboard has been quiet for half a second. What you typed before that is discarded.
+
+`y` allows once and `Y` allows the same request for the session. Anything else denies.
 
 ## Nobody is there to approve
 

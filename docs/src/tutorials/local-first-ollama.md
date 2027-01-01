@@ -1,6 +1,6 @@
 # Tutorial: Local-first developer flow (Ollama)
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 Time estimate: 15-25 minutes  
 Complexity: Beginner
@@ -17,7 +17,7 @@ Developers who want a fully local Akmon workflow, with no provider API calls lea
 
 ## Prerequisites
 
-1. `akmon --version` prints your current build (`3.1.0` for this release).
+1. `akmon --version` prints your current build (`3.1.1` for this release).
 2. `ollama` is installed and running, with the model you intend to use already pulled, so no network is needed at run time.
 3. You are inside a git repository.
 4. A signing key, created once with `akmon bundle keygen --out signer.pk8 --public-out signer.pub`. Keep `signer.pk8` private; publish only `signer.pub`.

@@ -1,6 +1,6 @@
 # Akmon and other tools
 
-Documented for Akmon `3.1.0`. Market checked on 1 January 2027.
+Documented for Akmon `3.1.1`. Market checked on 1 January 2027.
 
 Signed, offline-verifiable records of AI agent activity are no longer rare. This page compares Akmon with the projects closest to it, including the points where they do more.
 
@@ -23,7 +23,7 @@ None of the projects below proves that every action was captured. Neither does A
 
 | Project | What is recorded | Who signs | Check by a third party |
 | --- | --- | --- | --- |
-| **Akmon** 3.1.0 | A whole session: model requests and responses, tool inputs and outputs, as far as the trace holds them. The capture level is in the signed record. | The holder of an Ed25519 key you create. Optional separate signature by an operator. | Offline, with `agef-verify` and a public key the verifier supplies. The signature and timestamps can be checked with OpenSSL. |
+| **Akmon** 3.1.1 | A whole session: model requests and responses, tool inputs and outputs, as far as the trace holds them. The capture level is in the signed record. | The holder of an Ed25519 key you create. Optional separate signature by an operator. | Offline, with `agef-verify` and a public key the verifier supplies. The signature and timestamps can be checked with OpenSSL. |
 | [Microsoft Agent Governance Toolkit](https://microsoft.github.io/agent-governance-toolkit/tutorials/33-offline-verifiable-receipts/) | One hash-chained receipt per MCP tool call: the policy decision and a hash of the arguments. | The toolkit's receipt signer (Ed25519). An external authorizer is optional. | Offline, with a [Python script](https://raw.githubusercontent.com/microsoft/agent-governance-toolkit/main/agent-governance-python/agentmesh-integrations/mcp-receipt-governed/scripts/verify_receipts.py). The script checks each receipt against the key inside it and has no option to pin the receipt signer. The library accepts trusted keys. |
 | [TRACE](https://raw.githubusercontent.com/agentrust-io/trace-spec/main/README.md) | A signed summary per run: model, platform, policy, data class, transcript hash and call count. Not the events. | The producer of the record. | Offline, with the public key. |
 | [NovaFabric](https://raw.githubusercontent.com/MSKazemi/novafabric/HEAD/README.md) | A whole run with prompts and replies, with replay, diff and redaction. | The exporter of the signed evidence ZIP. | Offline, with `sha256sum` and an Ed25519 verifier, without NovaFabric. |

@@ -33,9 +33,9 @@ Akmon takes a trace or session you already have and seals it into **one signed f
 
 It reads OpenTelemetry GenAI traces, so it works with agents that emit them, and with sessions from Akmon's own bundled agent. The stranger needs the small `agef-verify` binary. To check only the signature and the timestamp, stock OpenSSL 3 is enough.
 
-Website: [radotsvetkov.github.io/akmon](https://radotsvetkov.github.io/akmon/) · Handbook: [radotsvetkov.github.io/akmon/docs](https://radotsvetkov.github.io/akmon/docs/) · Current release: **v3.1.0** ([release notes](docs/src/releases/v3.1.0.md))
+Website: [radotsvetkov.github.io/akmon](https://radotsvetkov.github.io/akmon/) · Handbook: [radotsvetkov.github.io/akmon/docs](https://radotsvetkov.github.io/akmon/docs/) · Current release: **v3.1.1** ([release notes](docs/src/releases/v3.1.1.md))
 
-> **Using 3.0.0 or earlier? Upgrade, and ask the people who verify your bundles to upgrade too.** 3.1.0 fixes security bugs in the verifier and in the bundled agent. See [what was affected](CHANGELOG.md#310---2027-01-01).
+> **Using 3.0.0 or earlier? Upgrade, and ask the people who verify your bundles to upgrade too.** 3.1.0 fixes security bugs in the verifier and in the bundled agent. See [what was affected](CHANGELOG.md#310---2027-01-01). 3.1.1 also fixes the agent's approval prompts.
 
 [![CI](https://github.com/radotsvetkov/akmon/actions/workflows/ci.yml/badge.svg)](https://github.com/radotsvetkov/akmon/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -214,7 +214,7 @@ A `.akmon` file follows the open [AGEF specification](https://github.com/radotsv
 - [Quickstart](docs/src/getting-started/quickstart.md) and [introduction](docs/src/introduction.md)
 - For auditors: [what verification proves](docs/src/concepts/verifying-evidence.md), [trust model](docs/src/concepts/trust-model.md), [`agef-verify`](docs/src/reference/agef-verify.md)
 - For producers: [seal a trace](docs/src/guides/seal-otel-trace.md), [hand it over](docs/src/guides/hand-to-auditor.md), [timestamps](docs/src/guides/trusted-timestamps.md), [retention](docs/src/guides/retention.md)
-- Changes: [v3.1.0 release notes](docs/src/releases/v3.1.0.md) and the [changelog](CHANGELOG.md)
+- Changes: [v3.1.1](docs/src/releases/v3.1.1.md) and [v3.1.0](docs/src/releases/v3.1.0.md) release notes, and the [changelog](CHANGELOG.md)
 - Code retired in 3.0 is under [`archive/`](archive/README.md)
 
 ## Contributing, security, license

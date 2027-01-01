@@ -6,6 +6,25 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.1] - 2027-01-01
+
+Fixes the approval prompts of the bundled agent. Sealing, verifying and the bundle format do not change.
+
+### Security
+
+- **Keys typed before a prompt appeared could answer it.** In the terminal UI, a letter of a word could approve an action or allow all file writes for the session. A prompt now takes an approval only after half a second on screen without typing. Keys that waited while a frame was drawn, pasted text, and a key still held down from the last prompt do not count. In text mode, early input is discarded, and the question comes once the keyboard rests.
+- **A long preview could hide the real request in text mode** and end with a fake one. Every preview row now starts with a marker, and the request is printed again after the preview.
+- **Ctrl and Alt combinations counted as answers.** They no longer do.
+- **Previews kept some invisible characters.** They are now shown as `\u{..}` and counted, and so are unusual spaces. Single joiners in emoji and single wide or no-break spaces next to text stay as they are.
+- **Replacing content could look like creating it.** The prompt now says when a write replaces a file that is not UTF-8 text or cannot be read, or an existing memory.
+- **The "commands starting with" choice could be cut off** in a narrow window. It now wraps.
+
+### Changed
+
+- In the terminal UI, Deny is preselected, so Enter alone denies. `s`, `p` and `r` select a choice for the session, and Enter confirms it. `y` still allows once.
+- Without a terminal, a denied request is logged once. Preview lines start with `|`.
+- `rustix` is now a direct dependency of `akmon` on Unix, updated to 1.1.7 for RUSTSEC-2026-0486. It was already in the lockfile.
+
 ## [3.1.0] - 2027-01-01
 
 **This is a security release. Upgrade from 3.0.0, and ask anyone who verifies your bundles to upgrade `agef-verify` too.** It also adds RFC 3161 trusted timestamps, and fixes losses when importing traces. Existing bundles still verify: we checked bundles written by 2.0.0 and 3.0.0.

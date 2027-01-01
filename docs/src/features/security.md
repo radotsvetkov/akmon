@@ -1,6 +1,6 @@
 # Security model
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 Akmon is an evidence and verification layer for AI agents. Its security model has two halves, and they are deliberately separate.
 

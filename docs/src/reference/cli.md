@@ -1,6 +1,6 @@
 # CLI reference
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 An overview of every command in `akmon`, with links to the per-command pages. When this page and your binary disagree, `akmon <command> --help` is the source of truth.
 

@@ -1,6 +1,6 @@
 # akmon seal
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 Seal a session into one signed, self-verified `.akmon` bundle in a single command. `akmon seal` runs the whole evidence chain that otherwise takes four or five commands, and refuses to report success unless the result verifies.
 
@@ -93,7 +93,7 @@ On success, `--format json` prints one object on stdout:
 ```json
 {
   "tool": "akmon seal",
-  "akmon_version": "3.1.0",
+  "akmon_version": "3.1.1",
   "passed": true,
   "session_id": "04686e85-7edd-43ae-ab4d-03f64105ae9b",
   "bundle": "/home/alice/evidence/audit.akmon",

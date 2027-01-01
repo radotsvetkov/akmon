@@ -1,6 +1,6 @@
 # akmon otel import
 
-Documented for Akmon `3.1.0`.
+Documented for Akmon `3.1.1`.
 
 Import one OpenTelemetry GenAI trace (OTLP/JSON or JSON Lines) into a new AGEF session in the local journal. [`akmon seal`](./seal.md) runs this step for you; use `otel import` directly when you want to inspect the session before sealing it.
 
