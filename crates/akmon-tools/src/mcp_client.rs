@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
-use akmon_core::{McpServerConfig, Permission};
+use akmon_core::{McpServerConfig, Permission, redact_url, url_origin};
 use async_trait::async_trait;
 use serde_json::{Value as JsonValue, json};
+use url::Url;
 
 use crate::context::ToolContext;
+use crate::http_error;
 use crate::output::{ToolErrorCode, ToolOutput};
 use crate::{McpPolicyContext, Tool};
 
@@ -93,37 +95,149 @@ pub fn parse_tool_call_envelope(value: &JsonValue) -> Result<String, String> {
     Ok(parts.join("\n"))
 }
 
-/// POSTs `tools/list` to `server.url` and returns one [`McpTool`] per advertised tool.
-pub async fn discover_mcp_tools(server: &McpServerConfig) -> Result<Vec<McpTool>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+/// Redirects followed for one MCP request.
+const MAX_REDIRECTS: usize = 5;
+/// Query values shorter than this are left alone when error text is redacted; they are settings
+/// such as `v=1` rather than credentials.
+const MIN_SECRET_LEN: usize = 8;
+/// Path segments at least this long are treated as tokens in error text (`/s/<token>/mcp`).
+const MIN_PATH_SECRET_LEN: usize = 16;
+
+/// HTTP client for MCP requests.
+///
+/// Redirects are followed only on the configured host: the request body and any credential in the
+/// URL belong to that server, and policy allowed no other. A redirect that drops TLS is refused.
+fn http_client() -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let Some(first) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        let same_host = first.host() == attempt.url().host();
+        let same_port = first.port_or_known_default() == attempt.url().port_or_known_default();
+        let upgrade = first.scheme() == "http" && attempt.url().scheme() == "https";
+        let same_scheme = first.scheme() == attempt.url().scheme();
+        if !(same_host && (upgrade || same_scheme && same_port)) {
+            attempt.error("redirect to a different server refused")
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .referer(false)
         .build()
-        .map_err(|e| format!("MCP client build failed: {e}"))?;
+        .map_err(|e| format!("MCP client build failed: {}", http_error::describe(e)))
+}
+
+/// Checks a configured server URL before it is used. The message never repeats the URL.
+fn check_server_url(url: &str) -> Result<(), String> {
+    let parsed = Url::parse(url).map_err(|e| format!("invalid MCP server URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "MCP server URL must not embed a username or password; remove it from the configured URL"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Removes the credentials of `server_url` from text produced by the server, which may quote the
+/// request it received.
+///
+/// Error text also loses each longer query value and token-like path segment. Successful results lose
+/// only the complete query string, so ordinary content that happens to contain a parameter value
+/// stays intact.
+fn scrub(server_url: &str, text: &str, is_error: bool) -> String {
+    let Ok(url) = Url::parse(server_url) else {
+        return text.to_string();
+    };
+    let query = url.query().unwrap_or_default();
+    let mut secrets = vec![query.to_string()];
+    if is_error {
+        secrets.extend(query.split('&').filter_map(|pair| {
+            pair.split_once('=')
+                .map(|(_, raw)| raw.to_string())
+                .filter(|raw| raw.len() >= MIN_SECRET_LEN)
+        }));
+        secrets.extend(
+            url.query_pairs()
+                .map(|(_, value)| value.into_owned())
+                .filter(|value| value.len() >= MIN_SECRET_LEN),
+        );
+        secrets.extend(
+            url.path()
+                .split('/')
+                .filter(|segment| segment.len() >= MIN_PATH_SECRET_LEN)
+                .map(str::to_string),
+        );
+    }
+    // Longest first, so a value never leaves the rest of a longer one behind.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets
+        .iter()
+        .filter(|s| s.len() >= MIN_SECRET_LEN)
+        .fold(text.to_string(), |text, secret| {
+            text.replace(secret.as_str(), "[redacted]")
+        })
+}
+
+/// Sends one JSON-RPC request and returns the response body. Errors carry no credentials.
+async fn post_rpc(
+    client: &reqwest::Client,
+    url: &str,
+    method: &str,
+    timeout: Duration,
+    body: &JsonValue,
+) -> Result<String, String> {
+    check_server_url(url)?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .timeout(timeout)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("MCP {method} request failed: {}", http_error::describe(e)))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("MCP {method} body read failed: {}", http_error::describe(e)))?;
+    if !status.is_success() {
+        return Err(format!(
+            "MCP {method} HTTP {status}: {}",
+            scrub(url, &text, true)
+        ));
+    }
+    Ok(text)
+}
+
+/// POSTs `tools/list` to `server.url` and returns one [`McpTool`] per advertised tool.
+///
+/// The error text is safe to print and store: it contains neither the server URL nor credentials
+/// from it.
+pub async fn discover_mcp_tools(server: &McpServerConfig) -> Result<Vec<McpTool>, String> {
+    let client = http_client()?;
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/list",
         "params": {}
     });
-    let resp = client
-        .post(&server.url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("MCP tools/list request failed: {e}"))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("MCP tools/list body read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("MCP tools/list HTTP {status}: {text}"));
-    }
+    let text = post_rpc(
+        &client,
+        &server.url,
+        "tools/list",
+        Duration::from_secs(10),
+        &body,
+    )
+    .await?;
     let value: JsonValue =
         serde_json::from_str(&text).map_err(|e| format!("MCP tools/list invalid JSON: {e}"))?;
-    let specs = parse_tools_list_envelope(&value)?;
+    let specs = parse_tools_list_envelope(&value).map_err(|e| scrub(&server.url, &e, true))?;
     Ok(specs
         .into_iter()
         .map(|s| {
@@ -146,12 +260,17 @@ pub struct McpTool {
     tool_description: String,
     input_schema: JsonValue,
     server_url: String,
-    http_client: reqwest::Client,
+    /// Built once; a failure is reported when the tool runs.
+    http_client: Result<reqwest::Client, String>,
     network_permissions: Vec<Permission>,
 }
 
 impl McpTool {
-    /// Builds a proxy; uses a default [`reqwest::Client`] (per-request timeout is set in [`Tool::execute`]).
+    /// Builds a proxy (the per-request timeout is set in [`Tool::execute`]).
+    ///
+    /// `server_url` is used only to send requests. The declared permission, which is journaled and
+    /// audited, names just its scheme, host and port: enough for domain rules, without a token in
+    /// the path or query. A server registered under its URL is likewise reported without secrets.
     pub fn new(
         server_name: String,
         tool_name: String,
@@ -160,8 +279,13 @@ impl McpTool {
         server_url: String,
     ) -> Self {
         let network_permissions = vec![Permission::NetworkFetch {
-            url: server_url.clone(),
+            url: url_origin(&server_url).unwrap_or_else(|| redact_url(&server_url)),
         }];
+        let server_name = if server_name.contains("://") {
+            redact_url(&server_name)
+        } else {
+            server_name
+        };
         Self {
             server_name,
             remote_tool_name: tool_name.clone(),
@@ -169,7 +293,7 @@ impl McpTool {
             tool_description,
             input_schema,
             server_url,
-            http_client: reqwest::Client::new(),
+            http_client: http_client(),
             network_permissions,
         }
     }
@@ -209,40 +333,28 @@ impl Tool for McpTool {
                 "arguments": args,
             }
         });
-        let resp = match self
-            .http_client
-            .post(&self.server_url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(30))
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return ToolOutput::Error {
-                    code: ToolErrorCode::InvalidArgs,
-                    message: format!("MCP tools/call request failed: {e}"),
-                };
+        let sent = match &self.http_client {
+            Ok(client) => {
+                post_rpc(
+                    client,
+                    &self.server_url,
+                    "tools/call",
+                    Duration::from_secs(30),
+                    &payload,
+                )
+                .await
             }
+            Err(e) => Err(e.clone()),
         };
-        let status = resp.status();
-        let text = match resp.text().await {
+        let text = match sent {
             Ok(t) => t,
-            Err(e) => {
+            Err(message) => {
                 return ToolOutput::Error {
                     code: ToolErrorCode::InvalidArgs,
-                    message: format!("MCP tools/call read body failed: {e}"),
+                    message,
                 };
             }
         };
-        if !status.is_success() {
-            return ToolOutput::Error {
-                code: ToolErrorCode::InvalidArgs,
-                message: format!("MCP tools/call HTTP {status}: {text}"),
-            };
-        }
         let value: JsonValue = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => {
@@ -253,10 +365,12 @@ impl Tool for McpTool {
             }
         };
         match parse_tool_call_envelope(&value) {
-            Ok(s) => ToolOutput::Success { content: s },
+            Ok(s) => ToolOutput::Success {
+                content: scrub(&self.server_url, &s, false),
+            },
             Err(msg) => ToolOutput::Error {
                 code: ToolErrorCode::InvalidArgs,
-                message: msg,
+                message: scrub(&self.server_url, &msg, true),
             },
         }
     }
@@ -388,5 +502,154 @@ mod tests {
             Err(m) => assert_eq!(m, "unauthorized"),
             Ok(_) => panic!("expected Err"),
         }
+    }
+
+    fn tool(server_name: &str, url: &str) -> McpTool {
+        McpTool::new(
+            server_name.into(),
+            "echo".into(),
+            "d".into(),
+            json!({}),
+            url.into(),
+        )
+    }
+
+    async fn call(tool: &McpTool) -> Result<String, String> {
+        let ctx = ToolContext::new(
+            akmon_core::Sandbox::new(std::env::temp_dir()),
+            std::sync::Arc::new(akmon_core::PolicyEngine::new(
+                akmon_core::PolicyEngineMode::DenyAll,
+            )),
+        );
+        match tool.execute(json!({}), &ctx).await {
+            ToolOutput::Success { content } => Ok(content),
+            ToolOutput::Error { message, .. } => Err(message),
+            other => panic!("unexpected output {other:?}"),
+        }
+    }
+
+    /// Answers each connection with `response(request target)`.
+    async fn serve(response: impl Fn(&str) -> String + Send + 'static) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Read until the JSON body has arrived, so closing does not reset the connection.
+                while let Ok(n) = socket.read(&mut buf).await {
+                    seen.extend_from_slice(&buf[..n]);
+                    if n == 0 || seen.ends_with(b"}") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&seen).into_owned();
+                let target = request.split(' ').nth(1).unwrap_or_default().to_string();
+                let _ = socket.write_all(response(&target).as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        port
+    }
+
+    fn http(status: &str, extra: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn failed_requests_do_not_disclose_the_server_url() {
+        let url = "http://127.0.0.1:1/s/PATHTOKEN/mcp?api_key=SECRETKEY";
+        let called = call(&tool("srv", url)).await.expect_err("refused");
+        let server = McpServerConfig {
+            name: "srv".into(),
+            url: url.into(),
+            description: String::new(),
+        };
+        let Err(listed) = discover_mcp_tools(&server).await else {
+            panic!("expected an error");
+        };
+        for text in [called, listed] {
+            assert!(text.contains("request failed"), "{text}");
+            assert!(!text.contains("SECRETKEY"), "{text}");
+            assert!(!text.contains("PATHTOKEN"), "{text}");
+        }
+    }
+
+    #[test]
+    fn recorded_identity_of_a_server_holds_no_secret() {
+        let url = "https://h.example:8443/s/PATHTOKEN/mcp?api_key=SECRETKEY";
+        let t = tool(url, url);
+        assert_eq!(
+            t.required_permissions(),
+            [Permission::NetworkFetch {
+                url: "https://h.example:8443/".into()
+            }]
+        );
+        let server = t.mcp_policy_context().expect("context").server;
+        assert!(!server.contains("SECRETKEY"), "{server}");
+    }
+
+    #[test]
+    fn redacted_permission_still_matches_domain_rules() {
+        let mut policy = akmon_core::PolicyConfig::default();
+        policy.network.allow_domains = vec!["h.example".into()];
+        let t = tool("srv", "https://h.example:8443/mcp?api_key=SECRETKEY");
+        let (verdict, _) = policy.evaluate_permission(&t.required_permissions()[0]);
+        assert_eq!(verdict, akmon_core::PolicyVerdict::Allow);
+    }
+
+    #[tokio::test]
+    async fn credentials_echoed_by_the_server_are_redacted() {
+        let port = serve(|target| http("404 Not Found", "", &format!("no route {target}"))).await;
+        let url =
+            format!("http://127.0.0.1:{port}/SECRET-path-token-123/mcp?api_key=SECRET%2BKEY&v=1");
+        let err = call(&tool("srv", &url)).await.expect_err("404");
+        assert!(err.contains("no route /[redacted]/mcp"), "{err}");
+        assert!(!err.contains("SECRET"), "{err}");
+
+        let port = serve(|target| {
+            let result = json!({"result": {"content": [{"type": "text", "text": target}]}});
+            http("200 OK", "", &result.to_string())
+        })
+        .await;
+        let url = format!("http://127.0.0.1:{port}/mcp?api_key=SECRETKEY");
+        let out = call(&tool("srv", &url)).await.expect("ok");
+        assert_eq!(out, "/mcp?[redacted]");
+    }
+
+    #[tokio::test]
+    async fn redirects_stay_on_the_configured_host() {
+        let ok = json!({"result": {"content": [{"type": "text", "text": "hi"}]}}).to_string();
+        let port = serve(move |target| {
+            if target == "/mcp/" {
+                http("200 OK", "", &ok)
+            } else {
+                http("307 Temporary Redirect", "Location: /mcp/\r\n", "")
+            }
+        })
+        .await;
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        assert_eq!(call(&tool("srv", &url)).await.as_deref(), Ok("hi"));
+
+        let to = format!("Location: http://localhost:{port}/mcp/\r\n");
+        let other = serve(move |_| http("307 Temporary Redirect", &to, "")).await;
+        let url = format!("http://127.0.0.1:{other}/mcp");
+        let err = call(&tool("srv", &url)).await.expect_err("refused");
+        assert!(err.contains("different server"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn userinfo_in_the_server_url_is_a_clear_error() {
+        let err = call(&tool("srv", "http://user:hunter2@127.0.0.1:1/mcp"))
+            .await
+            .expect_err("rejected");
+        assert!(err.contains("username or password"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
     }
 }
