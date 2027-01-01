@@ -22,7 +22,11 @@ const CHILD: &str = "AKMON_TUI_TEST_CHILD";
 /// the environment. `name` is the full path of the calling test.
 fn in_fresh_home(name: &str, scenario: impl AsyncFnOnce(&Path)) {
     if let Some(dir) = std::env::var_os(CHILD) {
-        return tokio::runtime::Runtime::new()
+        // One thread, so that the agent task never starts before the scenario first waits. That is
+        // the order in which a slash command reaches a loop that has not run yet.
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
             .expect("runtime")
             .block_on(scenario(Path::new(&dir)));
     }

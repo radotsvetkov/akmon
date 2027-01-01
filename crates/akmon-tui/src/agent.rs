@@ -185,8 +185,41 @@ fn policy_reply(cmd: UiCommand) -> Option<InteractivePolicyReply> {
 ///
 /// `shared_config` is updated by the TUI (`/reset`, `/model`, `/resume`); `reload_notify` replaces
 /// the agent session between turns (see [`crate::session_host`]).
-pub async fn run_agent_loop(
+///
+/// The launch configuration is read when this is called, not when the returned future first runs.
+/// A `/reset` typed in between would otherwise make the loop forget the `--audit-log` file.
+pub fn run_agent_loop(
     shared_config: Arc<Mutex<TuiLaunchConfig>>,
+    reload_notify: Arc<Notify>,
+    task_rx: mpsc::UnboundedReceiver<AgentTurn>,
+    ui_cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    session_effect_rx: mpsc::UnboundedReceiver<crate::command::SessionSideEffect>,
+    bridge_tx: std::sync::mpsc::SyncSender<BridgeMsg>,
+    interrupt: Arc<AtomicBool>,
+) -> impl Future<Output = ()> + Send {
+    let policy_tx_slot: PolicySenderSlot = Arc::new(tokio::sync::Mutex::new(None));
+    let host = SessionHost::new(
+        shared_config,
+        Arc::clone(&policy_tx_slot),
+        bridge_tx.clone(),
+    );
+    agent_loop(
+        host,
+        policy_tx_slot,
+        reload_notify,
+        task_rx,
+        ui_cmd_rx,
+        session_effect_rx,
+        bridge_tx,
+        interrupt,
+    )
+}
+
+/// The body of [`run_agent_loop`], for a `host` that already knows the launch configuration.
+#[allow(clippy::too_many_arguments)]
+async fn agent_loop(
+    mut host: SessionHost,
+    policy_tx_slot: PolicySenderSlot,
     reload_notify: Arc<Notify>,
     mut task_rx: mpsc::UnboundedReceiver<AgentTurn>,
     mut ui_cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
@@ -194,7 +227,6 @@ pub async fn run_agent_loop(
     bridge_tx: std::sync::mpsc::SyncSender<BridgeMsg>,
     interrupt: Arc<AtomicBool>,
 ) {
-    let policy_tx_slot: PolicySenderSlot = Arc::new(tokio::sync::Mutex::new(None));
     let question_tx_slot: QuestionAnswerSenderSlot = Arc::new(tokio::sync::Mutex::new(None));
     let interrupt_ui = Arc::clone(&interrupt);
     let slot_for_ui = Arc::clone(&policy_tx_slot);
@@ -219,7 +251,6 @@ pub async fn run_agent_loop(
         }
     });
 
-    let mut host = SessionHost::new(shared_config, policy_tx_slot, bridge_tx.clone());
     let runner = TurnRunner {
         bridge_tx: bridge_tx.clone(),
         question_tx_slot,
