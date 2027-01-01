@@ -5,8 +5,11 @@ use crate::events::{EventsReader, EventsWriter};
 use crate::manifest::Manifest;
 use crate::objects::object_filename;
 use akmon_journal::{AGEF_SPEC_VERSION, Event, Hash, HashAlgorithm};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Cursor, Read, Write};
+use std::ops::Range;
+use std::rc::Rc;
 
 /// Default cap on the total number of bytes a single bundle is allowed to decompress to.
 ///
@@ -26,6 +29,9 @@ pub const DEFAULT_MAX_BUNDLE_EVENTS: u64 = 1_000_000;
 /// Cap on the size of `manifest.json`. Real manifests are a few kilobytes; the limit only bounds
 /// the memory a crafted manifest (for example one with millions of signature entries) can use.
 const MAX_MANIFEST_BYTES: usize = 16 << 20;
+
+/// Tar entries are padded with zeros to a multiple of this size.
+const TAR_BLOCK_BYTES: u64 = 512;
 
 /// Fully-materialized bundle contents.
 #[derive(Debug, Clone)]
@@ -138,9 +144,11 @@ pub fn write_bundle<W: Write>(
 /// The archive must be unambiguous: a second `manifest.json`, `events.bin`, or `objects/<hex>`
 /// entry is rejected (different tar tools would otherwise show an auditor different content), and
 /// object file names must be exactly 64 lowercase hex characters. In strict mode
-/// (`allow_extra_files == false`) every entry must be a regular file, except a single directory
-/// entry named exactly `objects/`; symlinks, hard links, devices, and other entry types are
-/// rejected.
+/// (`allow_extra_files == false`) every entry must be a regular file, except a single empty
+/// directory entry named exactly `objects/`; symlinks, hard links, devices, and other entry types
+/// are rejected. So are PAX extension headers and GNU long-name entries (no AGEF name needs them)
+/// and non-zero padding after an entry: each could carry any amount of text that no check looks at
+/// and no signature covers.
 ///
 /// Strict mode also requires the file to end where the archive ends: exactly one zstd frame, whose
 /// decoded bytes after the tar end-of-archive marker are all zero. A concatenated second archive,
@@ -191,7 +199,9 @@ pub fn read_bundle_with_limits<R: Read>(
         // Stop at the end of the first frame so that whatever follows it can be detected below.
         decoder = decoder.single_frame();
     }
-    let mut archive = tar::Archive::new(LimitedReader::new(decoder, max_decoded_bytes));
+    let reader = LimitedReader::new(decoder, max_decoded_bytes);
+    let padding = Rc::clone(&reader.must_be_zero);
+    let mut archive = tar::Archive::new(reader);
 
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut events_bytes: Option<Vec<u8>> = None;
@@ -200,7 +210,11 @@ pub fn read_bundle_with_limits<R: Read>(
 
     let entries = archive
         .entries()
-        .map_err(|err| archive_read_error(err, max_decoded_bytes, "tar entries failed"))?;
+        .map_err(|err| archive_read_error(err, max_decoded_bytes, "tar entries failed"))?
+        // Raw iteration yields PAX and GNU extension headers as entries of their own instead of
+        // consuming them silently, so strict mode refuses them like any other non-regular entry.
+        .raw(strict);
+    let mut seen_objects_dir = false;
     for entry in entries {
         let mut entry = entry
             .map_err(|err| archive_read_error(err, max_decoded_bytes, "tar entry read failed"))?;
@@ -210,8 +224,26 @@ pub fn read_bundle_with_limits<R: Read>(
             Err(_) if !strict => continue,
             Err(err) => return Err(err),
         };
+        if strict {
+            let end = entry.raw_file_position().saturating_add(entry.size());
+            padding.set(end..end.next_multiple_of(TAR_BLOCK_BYTES));
+        }
         if !entry_type.is_file() {
-            if options.allow_extra_files || (entry_type.is_dir() && path_str == "objects/") {
+            if options.allow_extra_files {
+                continue;
+            }
+            if entry_type.is_dir() && path_str == "objects/" {
+                if entry.size() != 0 {
+                    return Err(BundleError::InvalidArchive(
+                        "the objects/ directory entry carries data (not covered by the session head)"
+                            .to_owned(),
+                    ));
+                }
+                if std::mem::replace(&mut seen_objects_dir, true) {
+                    return Err(BundleError::InvalidArchive(
+                        "duplicate objects/ directory entry".to_owned(),
+                    ));
+                }
                 continue;
             }
             return Err(BundleError::UnknownBundleFile(format!(
@@ -435,12 +467,29 @@ impl std::fmt::Display for DecodedSizeLimitExceeded {
 
 impl std::error::Error for DecodedSizeLimitExceeded {}
 
+/// Carried inside an [`std::io::Error`] when padding after a tar entry holds data.
+#[derive(Debug)]
+struct NonZeroPadding;
+
+impl std::fmt::Display for NonZeroPadding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the padding after a tar entry is not zero (not covered by the session head)")
+    }
+}
+
+impl std::error::Error for NonZeroPadding {}
+
 /// `Read` adapter that errors once more than `limit` total bytes have been pulled from the
 /// inner stream. Wrapping the zstd decoder with this caps a bundle's total decompressed size,
 /// so a small archive cannot expand without bound (the decompression-bomb guard).
+///
+/// It also refuses non-zero bytes at stream positions inside `must_be_zero`. The tar reader skips
+/// padding without showing it to its caller, so this is the one place that sees those bytes.
 struct LimitedReader<R> {
     inner: R,
     remaining: u64,
+    position: u64,
+    must_be_zero: Rc<Cell<Range<u64>>>,
 }
 
 impl<R> LimitedReader<R> {
@@ -448,6 +497,26 @@ impl<R> LimitedReader<R> {
         Self {
             inner,
             remaining: limit,
+            position: 0,
+            must_be_zero: Rc::default(),
+        }
+    }
+
+    /// Checks the part of a chunk starting at the current position that overlaps `must_be_zero`.
+    fn check_padding(&self, chunk: &[u8]) -> std::io::Result<()> {
+        let range = self.must_be_zero.take();
+        let offset = |at: u64| at.saturating_sub(self.position).min(chunk.len() as u64) as usize;
+        let clean = chunk[offset(range.start)..offset(range.end)]
+            .iter()
+            .all(|b| *b == 0);
+        self.must_be_zero.set(range);
+        if clean {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                NonZeroPadding,
+            ))
         }
     }
 }
@@ -471,7 +540,9 @@ impl<R: Read> Read for LimitedReader<R> {
         }
         let cap = std::cmp::min(buf.len() as u64, self.remaining) as usize;
         let read = self.inner.read(&mut buf[..cap])?;
+        self.check_padding(&buf[..read])?;
         self.remaining -= read as u64;
+        self.position += read as u64;
         Ok(read)
     }
 }
@@ -826,6 +897,69 @@ mod tests {
             builder.finish().expect("finish");
         }
         assert!(read_bundle(Cursor::new(archive_bytes), &ReadBundleOptions::default()).is_ok());
+    }
+
+    /// A strict-mode bundle with `extra` raw tar blocks inserted before the other entries.
+    fn with_leading_blocks(extra: &[u8]) -> Vec<u8> {
+        let tar = zstd::decode_all(sample_bundle().as_slice()).expect("decode");
+        zstd::encode_all([extra, &tar].concat().as_slice(), 1).expect("encode")
+    }
+
+    /// One raw tar entry: header, payload, and padding filled with `pad`.
+    fn raw_entry(name: &str, kind: tar::EntryType, payload: &[u8], pad: u8) -> Vec<u8> {
+        let mut header = tar::Header::new_ustar();
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(kind);
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let mut out = [header.as_bytes().as_slice(), payload].concat();
+        out.resize(out.len().next_multiple_of(512), pad);
+        out
+    }
+
+    #[test]
+    fn t_read_bundle_rejects_data_on_the_objects_directory_entry() {
+        let dir = |payload: &[u8]| raw_entry("objects/", tar::EntryType::Directory, payload, 0);
+        assert_rejected(
+            &with_leading_blocks(&dir(&b"hidden ".repeat(300_000))),
+            "directory entry carries data",
+        );
+        read_strict(&with_leading_blocks(&dir(b""))).expect("one empty directory entry is fine");
+        assert_rejected(
+            &with_leading_blocks(&dir(b"").repeat(2)),
+            "duplicate objects/ directory entry",
+        );
+    }
+
+    #[test]
+    fn t_read_bundle_rejects_extension_headers_in_strict_mode() {
+        let text = "hidden ".repeat(300_000);
+        let mut record = format!("0000000 comment={text}\n");
+        record.replace_range(..7, &format!("{:07}", record.len()));
+        for kind in [
+            tar::EntryType::XHeader,
+            tar::EntryType::XGlobalHeader,
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+        ] {
+            let bytes = with_leading_blocks(&raw_entry("x", kind, record.as_bytes(), 0));
+            let err = read_strict(&bytes).expect_err("extension header must fail");
+            assert!(
+                matches!(&err, BundleError::UnknownBundleFile(msg) if msg.contains("non-regular")),
+                "{kind:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_read_bundle_rejects_nonzero_entry_padding() {
+        let object = |pad| {
+            let name = format!("objects/{}", "ab".repeat(32));
+            raw_entry(&name, tar::EntryType::Regular, b"x", pad)
+        };
+        read_strict(&with_leading_blocks(&object(0))).expect("zero padding is fine");
+        assert_rejected(&with_leading_blocks(&object(b'h')), "padding");
     }
 
     /// The sample bundle, its tar stream (decoded), and the same stream as one zstd frame.
