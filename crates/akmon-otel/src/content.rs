@@ -1,21 +1,29 @@
 //! Content extraction: structured attributes, the inference-details event, and
-//! the legacy (<= v1.36) message-event reduction.
+//! the legacy (<= v1.36) message events.
 //!
 //! Per span, each content slot (system instructions, input messages, output
 //! messages) is resolved exactly once (OTEL-9) with this precedence:
 //!
 //! 1. the structured span attribute (`gen_ai.system_instructions`,
 //!    `gen_ai.input.messages`, `gen_ai.output.messages`);
-//! 2. the same attribute on a `gen_ai.client.inference.operation.details` event;
-//! 3. the value synthesized from the legacy message events.
+//! 2. the same attribute on a `gen_ai.client.inference.operation.details` event
+//!    (a span event, or a log record joined to the span);
+//! 3. the value synthesized from the legacy message events (see [`crate::legacy`]),
+//!    span events before log records.
 //!
-//! All three routes produce the same canonical role+parts JSON for the same
-//! logical content, so their content-object hashes match.
+//! The first source with *usable* content wins. A source that is present but
+//! damaged (truncated JSON, an unreducible body) never counts as captured: it is
+//! kept as evidence only when no other source supplies the slot.
+//!
+//! All routes produce the same canonical role+parts JSON for the same logical
+//! content, so their content-object hashes match.
 
-use crate::otlp::{AnyValue, NormalizedEvent, NormalizedSpan};
+use crate::json_text::{looks_cut_off, parse_exact, parse_lenient};
+use crate::legacy;
+use crate::otlp::NormalizedSpan;
 use crate::semconv;
+use crate::value::AnyValue;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 
 /// Where a span's content came from (recorded in the config object).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -26,69 +34,170 @@ pub(crate) struct ContentSources {
     pub(crate) details_event: bool,
     /// Legacy message events supplied at least one slot.
     pub(crate) legacy_events: bool,
+    /// At least one slot came from an OTLP log record instead of the span.
+    pub(crate) log_records: bool,
+}
+
+/// How much of a content slot the source telemetry supplied, worst first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SlotState {
+    /// Nothing was recorded.
+    #[default]
+    Absent,
+    /// Messages were recorded, but none of them holds any content.
+    Hollow,
+    /// Something was recorded that is not readable message content, for example
+    /// JSON cut off by an attribute length limit.
+    Unparseable,
+    /// Real content was captured.
+    Captured,
+}
+
+/// One content slot: its state and the value to seal, if any.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Slot {
+    pub(crate) state: SlotState,
+    pub(crate) value: Option<Value>,
+}
+
+impl Slot {
+    /// True when the slot counts as captured content.
+    pub(crate) fn is_captured(&self) -> bool {
+        self.state == SlotState::Captured
+    }
+
+    /// True when the slot holds only damaged content.
+    pub(crate) fn is_unparseable(&self) -> bool {
+        self.state == SlotState::Unparseable
+    }
 }
 
 /// The resolved content slots of one provider span.
 #[derive(Debug, Default)]
 pub(crate) struct SpanContent {
-    pub(crate) system_instructions: Option<Value>,
-    pub(crate) input_messages: Option<Value>,
-    pub(crate) output_messages: Option<Value>,
+    pub(crate) system_instructions: Slot,
+    pub(crate) input_messages: Slot,
+    pub(crate) output_messages: Slot,
     pub(crate) sources: ContentSources,
 }
 
 impl SpanContent {
     /// The request content object (system instructions + input messages), or
-    /// `None` when neither slot carries real content.
+    /// `None` when neither slot carries a value.
     pub(crate) fn request(&self) -> Option<Value> {
-        if self.system_instructions.is_none() && self.input_messages.is_none() {
-            return None;
-        }
         let mut obj = Map::new();
-        if let Some(system) = &self.system_instructions {
+        if let Some(system) = &self.system_instructions.value {
             obj.insert("system_instructions".to_owned(), system.clone());
         }
-        if let Some(input) = &self.input_messages {
+        if let Some(input) = &self.input_messages.value {
             obj.insert("input_messages".to_owned(), input.clone());
         }
-        Some(Value::Object(obj))
+        (!obj.is_empty()).then_some(Value::Object(obj))
     }
 
     /// The input messages as a slice (empty when absent or not an array).
     pub(crate) fn input_slice(&self) -> &[Value] {
         self.input_messages
+            .value
             .as_ref()
             .and_then(Value::as_array)
             .map_or(&[], Vec::as_slice)
     }
 }
 
-/// Converts a content attribute value into JSON, treating "no content" as `None`.
+/// Reads a `gen_ai.input.messages` / `gen_ai.output.messages` value.
 ///
-/// String values are parsed as JSON documents (the common OTLP encoding); a
-/// string that is not valid JSON is kept verbatim. Structured `arrayValue` /
-/// `kvlistValue` values (preferred by the spec) are converted directly. Empty or
-/// whitespace-only strings, `null`, `[]`, `{}` and `""` are absent (OTEL-1).
-pub(crate) fn content_value(value: Option<&AnyValue>) -> Option<Value> {
-    let json = match value? {
-        AnyValue::String(raw) => {
-            if raw.trim().is_empty() {
-                return None;
-            }
-            serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone()))
+/// Only an array of message objects is usable. Blank strings, `null`, `[]`, `{}`
+/// and `""` are absent (OTEL-1); anything else, including a string that is not
+/// valid JSON, is kept verbatim but marked unparseable.
+pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
+    let json = match value {
+        None | Some(AnyValue::Empty) => return Slot::default(),
+        Some(AnyValue::Invalid) => {
+            return Slot {
+                state: SlotState::Unparseable,
+                value: None,
+            };
         }
-        AnyValue::Empty | AnyValue::Invalid => return None,
-        other => other.to_json(),
+        Some(AnyValue::String(raw)) if raw.trim().is_empty() => return Slot::default(),
+        Some(AnyValue::String(raw)) => match parse_lenient(raw) {
+            Some(json) => json,
+            None => {
+                return Slot {
+                    state: SlotState::Unparseable,
+                    value: Some(Value::String(raw.clone())),
+                };
+            }
+        },
+        Some(other) => other.to_json(),
     };
-    if is_empty_json(&json) {
-        None
-    } else {
-        Some(json)
+    if is_blank(&json) {
+        return Slot::default();
+    }
+    let state = match json.as_array() {
+        Some(messages) if messages.iter().all(Value::is_object) => {
+            if messages.iter().any(message_has_content) {
+                SlotState::Captured
+            } else {
+                SlotState::Hollow
+            }
+        }
+        _ => SlotState::Unparseable,
+    };
+    Slot {
+        state,
+        value: Some(json),
     }
 }
 
-/// True for JSON values that carry no content.
-fn is_empty_json(value: &Value) -> bool {
+/// Reads a `gen_ai.system_instructions` value: an array of parts, or plain text.
+fn read_system(value: Option<&AnyValue>) -> Slot {
+    let cut_off = value.and_then(AnyValue::as_str).is_some_and(looks_cut_off);
+    match json_or_text(value) {
+        None => Slot::default(),
+        Some(json) => Slot {
+            state: if cut_off {
+                SlotState::Unparseable
+            } else {
+                SlotState::Captured
+            },
+            value: Some(json),
+        },
+    }
+}
+
+/// Converts an attribute into JSON: a string is parsed when it is JSON and kept
+/// verbatim otherwise. Values without content are `None`.
+pub(crate) fn json_or_text(value: Option<&AnyValue>) -> Option<Value> {
+    let json = match value? {
+        AnyValue::String(raw) => parse_lenient(raw).unwrap_or_else(|| Value::String(raw.clone())),
+        other => other.to_json(),
+    };
+    (!is_blank(&json)).then_some(json)
+}
+
+/// Reads tool-call arguments or a tool-call result.
+///
+/// A string holding a JSON object or array is parsed, unless that would change it
+/// (see [`parse_exact`]); every other string is kept verbatim, so `"1.10"` stays
+/// `"1.10"`. An explicit `{}` or `[]` is a real (empty) value; only a missing
+/// attribute, `null` and a blank string are absent. A plain string that was cut
+/// off by an attribute length limit cannot be told apart from a complete one.
+pub(crate) fn read_tool_value(value: Option<&AnyValue>) -> Option<Value> {
+    match value? {
+        AnyValue::String(raw) if matches!(raw.trim(), "" | "null") => None,
+        AnyValue::String(raw) => Some(exact_or_text(raw)),
+        other => Some(other.to_json()).filter(|v| !v.is_null()),
+    }
+}
+
+/// Parses an object or array exactly, falling back to the verbatim string.
+pub(crate) fn exact_or_text(raw: &str) -> Value {
+    parse_exact(raw).unwrap_or_else(|| Value::String(raw.to_owned()))
+}
+
+/// True for JSON values that carry no content: `null`, blank strings, `[]`, `{}`.
+pub(crate) fn is_blank(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::String(s) => s.trim().is_empty(),
@@ -98,52 +207,124 @@ fn is_empty_json(value: &Value) -> bool {
     }
 }
 
-/// Resolves the content slots of a span once (see the module docs).
-pub(crate) fn span_content(span: &NormalizedSpan) -> SpanContent {
-    let details: Option<&BTreeMap<String, AnyValue>> = span
-        .events_named(semconv::EVENT_INFERENCE_DETAILS)
-        .next()
-        .map(|e| &e.attributes);
-    let mut sources = ContentSources::default();
-    let mut resolve = |key: &str| -> Option<Value> {
-        if let Some(v) = content_value(span.attributes.get(key)) {
-            sources.attributes = true;
-            return Some(v);
-        }
-        if let Some(v) = content_value(details.and_then(|d| d.get(key))) {
-            sources.details_event = true;
-            return Some(v);
-        }
-        None
-    };
-    let mut content = SpanContent {
-        system_instructions: resolve(semconv::SYSTEM_INSTRUCTIONS),
-        input_messages: resolve(semconv::INPUT_MESSAGES),
-        output_messages: resolve(semconv::OUTPUT_MESSAGES),
-        sources,
-    };
-
-    let needs_legacy = content.system_instructions.is_none()
-        || content.input_messages.is_none()
-        || content.output_messages.is_none();
-    if needs_legacy
-        && span
-            .events
+/// True when a message object holds at least one part with content. Messages in the
+/// provider's own shape (`content` / `tool_calls` instead of `parts`) also count.
+pub(crate) fn message_has_content(message: &Value) -> bool {
+    match message.get("parts") {
+        Some(Value::Array(parts)) => parts.iter().any(part_has_content),
+        Some(other) if !is_blank(other) => true,
+        _ => ["content", "tool_calls"]
             .iter()
-            .any(|e| semconv::SUPPORTED_LEGACY_EVENTS.contains(&e.name.as_str()))
-    {
-        let synth = synthesize_structured_from_legacy(span);
-        let mut fill = |slot: &mut Option<Value>, value: Option<Value>| {
-            if slot.is_none() && value.is_some() {
-                *slot = value;
-                content.sources.legacy_events = true;
+            .any(|key| message.get(*key).is_some_and(|v| !is_blank(v))),
+    }
+}
+
+/// True when a message part carries content rather than only describing its type.
+fn part_has_content(part: &Value) -> bool {
+    let Some(object) = part.as_object() else {
+        return !is_blank(part);
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some("tool_call_response") => true,
+        None | Some("text" | "reasoning" | "transcription" | "compaction" | "blob") => {
+            ["content", "text"]
+                .iter()
+                .any(|key| object.get(*key).is_some_and(|v| !is_blank(v)))
+        }
+        Some(_) => object.iter().any(|(key, value)| {
+            !matches!(
+                key.as_str(),
+                "type" | "type_original" | "mime_type" | "modality"
+            ) && !is_blank(value)
+        }),
+    }
+}
+
+/// Resolves the content slots of a span once (see the module docs). `failed` says
+/// whether the span records a failure, which decides how the legacy events route.
+pub(crate) fn span_content(span: &NormalizedSpan, failed: bool) -> SpanContent {
+    let mut sources = ContentSources::default();
+    let legacy = legacy::reduce(span, failed);
+    let mut resolve = |key: &str, read: fn(Option<&AnyValue>) -> Slot, legacy: [Slot; 2]| {
+        let attributes = ContentSources {
+            attributes: true,
+            ..ContentSources::default()
+        };
+        let mut best = (read(span.attributes.get(key)), attributes);
+        let mut offer = |slot: Slot, source: ContentSources| {
+            if slot.state > best.0.state {
+                best = (slot, source);
             }
         };
-        fill(&mut content.system_instructions, synth.system_instructions);
-        fill(&mut content.input_messages, synth.input_messages);
-        fill(&mut content.output_messages, synth.output_messages);
+        for event in span.events_named(semconv::EVENT_INFERENCE_DETAILS) {
+            let source = ContentSources {
+                details_event: true,
+                log_records: event.from_log,
+                ..ContentSources::default()
+            };
+            offer(read(event.attributes.get(key)), source);
+        }
+        for (slot, from_log) in legacy.into_iter().zip([false, true]) {
+            let source = ContentSources {
+                legacy_events: true,
+                log_records: from_log,
+                ..ContentSources::default()
+            };
+            offer(slot, source);
+        }
+        if best.0.value.is_some() {
+            sources.merge(best.1);
+        }
+        best.0
+    };
+    let [from_span, from_logs] = legacy;
+    let system_instructions = resolve(
+        semconv::SYSTEM_INSTRUCTIONS,
+        read_system,
+        [from_span.system, from_logs.system],
+    );
+    let input_messages = resolve(
+        semconv::INPUT_MESSAGES,
+        read_messages,
+        [from_span.input, from_logs.input],
+    );
+    let output_messages = resolve(
+        semconv::OUTPUT_MESSAGES,
+        read_messages,
+        [from_span.output, from_logs.output],
+    );
+    SpanContent {
+        system_instructions,
+        input_messages,
+        output_messages,
+        sources,
     }
-    content
+}
+
+impl ContentSources {
+    /// Adds the sources of another span or slot.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.attributes |= other.attributes;
+        self.details_event |= other.details_event;
+        self.legacy_events |= other.legacy_events;
+        self.log_records |= other.log_records;
+    }
+}
+
+/// True when a span carries message or tool content in any supported form,
+/// whether or not the importer maps the span to an event.
+pub(crate) fn carries_content(span: &NormalizedSpan) -> bool {
+    let content = span_content(span, false);
+    [
+        &content.system_instructions,
+        &content.input_messages,
+        &content.output_messages,
+    ]
+    .iter()
+    .any(|slot| matches!(slot.state, SlotState::Captured | SlotState::Unparseable))
+        || [semconv::TOOL_CALL_ARGUMENTS, semconv::TOOL_CALL_RESULT]
+            .iter()
+            .any(|key| read_tool_value(span.attributes.get(*key)).is_some())
 }
 
 /// One assistant turn extracted from the output messages (OTEL-12).
@@ -167,16 +348,17 @@ impl AssistantContent {
             return true;
         }
         self.message.as_array().is_some_and(|parts| {
-            parts.iter().any(|p| match p.get("content") {
-                Some(Value::String(text)) => !text.trim().is_empty(),
-                Some(Value::Null) | None => false,
-                Some(_) => true,
-            })
+            parts
+                .iter()
+                .any(|p| p.get("content").is_some_and(|c| !is_blank(c)))
         })
     }
 }
 
 /// Extracts one [`AssistantContent`] per assistant message (choice) in the output.
+///
+/// A message without a role is the model's own output: conventions after v0.1.0
+/// leave the role unset when the API does not supply one.
 ///
 /// Only `text` parts (and untyped parts) become the turn's message; `tool_call`
 /// parts become its tool calls; any other part type (v1.38 `reasoning`, `uri`,
@@ -188,7 +370,10 @@ pub(crate) fn assistant_contents(output: Option<&Value>) -> Vec<AssistantContent
     };
     messages
         .iter()
-        .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .filter(|m| match m.get("role") {
+            None | Some(Value::Null) => true,
+            Some(role) => role.as_str() == Some("assistant"),
+        })
         .map(|assistant| {
             let mut text_parts = Vec::new();
             let mut tool_call_parts = Vec::new();
@@ -222,267 +407,67 @@ pub(crate) fn is_user(message: &Value) -> bool {
     message.get("role").and_then(Value::as_str) == Some("user")
 }
 
-/// Synthesized structured equivalents of a legacy span's message bodies (F8).
-#[derive(Debug, Default)]
-struct SynthMessages {
-    system_instructions: Option<Value>,
-    input_messages: Option<Value>,
-    output_messages: Option<Value>,
-}
-
-/// Reduces a legacy (<= v1.36) span's message events to structured-identical
-/// `serde_json::Value`s (the central correctness lever).
-///
-/// The reduction is byte-identical to the structured path for the supported
-/// single-turn text + tool_call shapes whenever legacy bodies are round-trippable
-/// JSON. Documented limitations on exact hash-match parity with *real-world*
-/// structured emitters:
-///
-/// - Per-message `finish_reason` is lifted from the `gen_ai.choice` body into the
-///   assistant message object (to match the v1.37 per-message field); parity
-///   holds for telemetry that agrees on this placement.
-/// - Tool-call `arguments` that are JSON strings are parsed to a value so they
-///   match the structured object form, but only round-trippable JSON canonicalizes
-///   identically.
-/// - `gen_ai.tool.message` reduction to a `tool_call_response` part is best-effort.
-///
-/// Deterministic role -> slot routing: `gen_ai.system.message` -> system; a
-/// `gen_ai.user.message` / `gen_ai.tool.message` -> input; a
-/// `gen_ai.assistant.message` -> input *only* when a `gen_ai.choice` exists in the
-/// same span (then the choice is the response), otherwise the assistant message is
-/// the response -> output; `gen_ai.choice` -> output.
-fn synthesize_structured_from_legacy(span: &NormalizedSpan) -> SynthMessages {
-    let has_choice = span.events_named(semconv::EVENT_CHOICE).next().is_some();
-
-    let mut system_parts: Vec<Value> = Vec::new();
-    for event in span.events_named(semconv::EVENT_SYSTEM_MESSAGE) {
-        if let Some(content) = event.attr_str(semconv::BODY_CONTENT) {
-            if !content.trim().is_empty() {
-                system_parts.extend(content_to_parts(content));
-            }
-        }
-    }
-
-    let mut input_messages: Vec<Value> = Vec::new();
-    let mut output_messages: Vec<Value> = Vec::new();
-    let mut choices: Vec<(i64, usize, Value)> = Vec::new();
-    for (event_pos, event) in span.events.iter().enumerate() {
-        match event.name.as_str() {
-            semconv::EVENT_USER_MESSAGE => {
-                input_messages.extend(legacy_user_message(event));
-            }
-            semconv::EVENT_TOOL_MESSAGE => {
-                input_messages.extend(legacy_tool_message(event));
-            }
-            semconv::EVENT_ASSISTANT_MESSAGE => {
-                if let Some(msg) = legacy_assistant_message(event) {
-                    if has_choice {
-                        input_messages.push(msg);
-                    } else {
-                        output_messages.push(msg);
-                    }
-                }
-            }
-            semconv::EVENT_CHOICE => {
-                if let Some(msg) = legacy_choice_message(event) {
-                    let index = event.attr_i64(semconv::BODY_INDEX).unwrap_or(0);
-                    choices.push((index, event_pos, msg));
-                }
-            }
-            _ => {}
-        }
-    }
-    choices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    output_messages.extend(choices.into_iter().map(|(_, _, msg)| msg));
-
-    let non_empty = |v: Vec<Value>| (!v.is_empty()).then_some(Value::Array(v));
-    SynthMessages {
-        system_instructions: non_empty(system_parts),
-        input_messages: non_empty(input_messages),
-        output_messages: non_empty(output_messages),
-    }
-}
-
-/// Converts a legacy event-body `content` string into the structured `parts`
-/// array shape (`[{"type":"text","content": <string>}]`).
-///
-/// Pass-through only happens for a JSON array whose elements are objects carrying
-/// a `type` (already structured parts); any other shape is wrapped verbatim as a
-/// single text part.
-fn content_to_parts(content: &str) -> Vec<Value> {
-    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(content) {
-        let already_parts = !items.is_empty()
-            && items
-                .iter()
-                .all(|item| item.get("type").and_then(Value::as_str).is_some());
-        if already_parts {
-            return items;
-        }
-    }
-    let mut part = Map::new();
-    part.insert("type".to_owned(), Value::String("text".to_owned()));
-    part.insert("content".to_owned(), Value::String(content.to_owned()));
-    vec![Value::Object(part)]
-}
-
-/// Builds a `{"role": role, "parts": [..]}` message object.
-fn legacy_message_object(role: &str, parts: Vec<Value>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("role".to_owned(), Value::String(role.to_owned()));
-    obj.insert("parts".to_owned(), Value::Array(parts));
-    Value::Object(obj)
-}
-
-/// Returns a non-blank string body attribute.
-fn body<'a>(event: &'a NormalizedEvent, key: &str) -> Option<&'a str> {
-    event.attr_str(key).filter(|c| !c.trim().is_empty())
-}
-
-/// Reduces a `gen_ai.user.message` event to a user message object.
-fn legacy_user_message(event: &NormalizedEvent) -> Option<Value> {
-    let content = body(event, semconv::BODY_CONTENT)?;
-    let role = event.attr_str(semconv::BODY_ROLE).unwrap_or("user");
-    Some(legacy_message_object(role, content_to_parts(content)))
-}
-
-/// Reduces a `gen_ai.tool.message` event to a tool message object.
-fn legacy_tool_message(event: &NormalizedEvent) -> Option<Value> {
-    let content = body(event, semconv::BODY_CONTENT)?;
-    let mut part = Map::new();
-    part.insert(
-        "type".to_owned(),
-        Value::String("tool_call_response".to_owned()),
-    );
-    if let Some(id) = event.attr_str(semconv::BODY_ID) {
-        part.insert("id".to_owned(), Value::String(id.to_owned()));
-    }
-    part.insert("response".to_owned(), parse_json_or_string(content));
-    Some(legacy_message_object("tool", vec![Value::Object(part)]))
-}
-
-/// Reduces a `gen_ai.assistant.message` event to an assistant message object.
-fn legacy_assistant_message(event: &NormalizedEvent) -> Option<Value> {
-    let mut parts = body(event, semconv::BODY_CONTENT)
-        .map(content_to_parts)
-        .unwrap_or_default();
-    parts.extend(
-        body(event, semconv::BODY_TOOL_CALLS)
-            .map(tool_calls_to_parts)
-            .unwrap_or_default(),
-    );
-    (!parts.is_empty()).then(|| legacy_message_object("assistant", parts))
-}
-
-/// Reduces a `gen_ai.choice` event to an assistant message object matching the
-/// structured `gen_ai.output.messages` element shape.
-fn legacy_choice_message(event: &NormalizedEvent) -> Option<Value> {
-    let message = event
-        .attr_str(semconv::BODY_MESSAGE)
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-
-    let content_str = message
-        .as_ref()
-        .and_then(|m| m.get(semconv::BODY_CONTENT))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| event.attr_str(semconv::BODY_CONTENT).map(str::to_owned));
-
-    let mut parts = content_str
-        .as_deref()
-        .filter(|c| !c.trim().is_empty())
-        .map(content_to_parts)
-        .unwrap_or_default();
-
-    let tool_calls_value = message
-        .as_ref()
-        .and_then(|m| m.get(semconv::BODY_TOOL_CALLS))
-        .cloned()
-        .or_else(|| {
-            event
-                .attr_str(semconv::BODY_TOOL_CALLS)
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        });
-    parts.extend(
-        tool_calls_value
-            .map(|v| tool_calls_value_to_parts(&v))
-            .unwrap_or_default(),
-    );
-    if parts.is_empty() {
-        return None;
-    }
-
-    let mut obj = Map::new();
-    obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
-    obj.insert("parts".to_owned(), Value::Array(parts));
-    if let Some(finish) = event.attr_str(semconv::BODY_FINISH_REASON) {
-        obj.insert("finish_reason".to_owned(), Value::String(finish.to_owned()));
-    }
-    Some(Value::Object(obj))
-}
-
-/// Parses a `tool_calls` JSON-string into structured `tool_call` parts.
-fn tool_calls_to_parts(raw: &str) -> Vec<Value> {
-    serde_json::from_str::<Value>(raw)
-        .map(|value| tool_calls_value_to_parts(&value))
-        .unwrap_or_default()
-}
-
-/// Converts an OpenAI-style `tool_calls` array value into structured `tool_call`
-/// parts (`{"type":"tool_call","id":..,"name":..,"arguments":..}`).
-fn tool_calls_value_to_parts(value: &Value) -> Vec<Value> {
-    let Some(calls) = value.as_array() else {
-        return Vec::new();
-    };
-    let mut parts = Vec::new();
-    for call in calls {
-        let mut part = Map::new();
-        part.insert("type".to_owned(), Value::String("tool_call".to_owned()));
-        if let Some(id) = call.get("id").and_then(Value::as_str) {
-            part.insert("id".to_owned(), Value::String(id.to_owned()));
-        }
-        let function = call.get("function");
-        if let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) {
-            part.insert("name".to_owned(), Value::String(name.to_owned()));
-        }
-        if let Some(arguments) = function.and_then(|f| f.get("arguments")) {
-            let arguments_value = match arguments {
-                Value::String(s) => parse_json_or_string(s),
-                other => other.clone(),
-            };
-            part.insert("arguments".to_owned(), arguments_value);
-        }
-        parts.push(Value::Object(part));
-    }
-    parts
-}
-
-/// Parses a string as JSON, falling back to the verbatim string on parse error.
-fn parse_json_or_string(raw: &str) -> Value {
-    serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    fn text(raw: &str) -> AnyValue {
+        AnyValue::String(raw.to_owned())
+    }
+
     #[test]
-    fn empty_content_is_absent() {
+    fn empty_messages_are_absent() {
         for v in [
-            AnyValue::String(String::new()),
-            AnyValue::String("   ".to_owned()),
-            AnyValue::String("[]".to_owned()),
-            AnyValue::String("null".to_owned()),
-            AnyValue::String("{}".to_owned()),
+            text(""),
+            text("   "),
+            text("[]"),
+            text("null"),
+            text("{}"),
             AnyValue::Array(Vec::new()),
             AnyValue::Empty,
         ] {
-            assert_eq!(content_value(Some(&v)), None, "{v:?}");
+            assert_eq!(read_messages(Some(&v)), Slot::default(), "{v:?}");
         }
+    }
+
+    #[test]
+    fn empty_tool_values_are_captured_but_missing_ones_are_not() {
+        for v in [text(""), text("  "), text("null"), AnyValue::Empty] {
+            assert_eq!(read_tool_value(Some(&v)), None, "{v:?}");
+        }
+        assert_eq!(read_tool_value(Some(&text("{}"))), Some(json!({})));
+        assert_eq!(read_tool_value(Some(&text("[]"))), Some(json!([])));
         assert_eq!(
-            content_value(Some(&AnyValue::String("rainy".to_owned()))),
-            Some(json!("rainy"))
+            read_tool_value(Some(&AnyValue::Kvlist(Vec::new()))),
+            Some(json!({}))
         );
+        assert_eq!(read_tool_value(Some(&text("rainy"))), Some(json!("rainy")));
+        assert_eq!(read_tool_value(Some(&text("1.10"))), Some(json!("1.10")));
+    }
+
+    #[test]
+    fn message_slots_need_a_part_with_content() {
+        let state = |raw: &str| read_messages(Some(&text(raw))).state;
+        for hollow in [
+            r#"[{"role":"user","parts":[]}]"#,
+            r#"[{"role":"assistant","parts":[{"type":"text","content":" "}]}]"#,
+            r#"[{"role":"user","parts":[{"type":"blob","modality":"image"}]}]"#,
+        ] {
+            assert_eq!(state(hollow), SlotState::Hollow, "{hollow}");
+        }
+        for real in [
+            r#"[{"role":"assistant","parts":[{"type":"tool_call","name":"t"}]}]"#,
+            r#"[{"role":"tool","parts":[{"type":"tool_call_response","response":""}]}]"#,
+            r#"[{"role":"user","parts":[{"type":"uri","uri":"https://x"}]}]"#,
+            r#"[{"role":"user","parts":[{"type":"acme.widget","payload":1}]}]"#,
+            r#"[{"role":"user","content":"hi"}]"#,
+        ] {
+            assert_eq!(state(real), SlotState::Captured, "{real}");
+        }
+        for bad in [r#"[{"role": "us"#, "hello", "[1,2]", r#"{"role":"user"}"#] {
+            assert_eq!(state(bad), SlotState::Unparseable, "{bad}");
+        }
     }
 
     #[test]

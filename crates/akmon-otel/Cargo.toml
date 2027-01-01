@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Import OpenTelemetry GenAI (semconv v1.37 .. v1.42.x structured form, plus legacy <= v1.36 events) traces into AGEF sessions (Item 9.1)."
+description = "Import OpenTelemetry GenAI (structured form from semconv v1.37 to GenAI v0.1.0, plus legacy <= v1.36 events) traces into AGEF sessions (Item 9.1)."
 
 [dependencies]
 akmon-journal = { path = "../akmon-journal" }

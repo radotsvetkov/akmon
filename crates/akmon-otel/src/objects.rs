@@ -88,10 +88,12 @@ pub struct ConfigFacts {
     /// The producer-declared semconv version(s), or `"undeclared"`.
     pub source_semconv: String,
     /// Which content forms were found (`structured_attributes`,
-    /// `inference_details_event`, `legacy_events`), or `"none"`.
+    /// `inference_details_event`, `legacy_events`, `log_records`), or `"none"`.
     pub source_form: String,
-    /// Non-legacy `gen_ai.*` events recorded as structural metadata.
-    pub structural_events: Vec<Value>,
+    /// Optional fields, present only when they say something: completeness
+    /// counters, per-call metadata and structural entries. They never replace one
+    /// of the fixed fields above.
+    pub optional: Map<String, Value>,
 }
 
 /// Builds the canonical bytes of the session config object (F9/F1).
@@ -123,11 +125,10 @@ pub fn config_object_bytes(capture_level: CaptureLevel, facts: &ConfigFacts) -> 
                 Value::Object(facts.agent_identity.clone()),
             );
         }
-        if !facts.structural_events.is_empty() {
-            obj.insert(
-                "structural_events".to_owned(),
-                Value::Array(facts.structural_events.clone()),
-            );
+        for (key, field) in &facts.optional {
+            if !obj.contains_key(key) {
+                obj.insert(key.clone(), field.clone());
+            }
         }
     }
     encode(&value)

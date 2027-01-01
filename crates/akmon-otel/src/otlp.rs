@@ -15,20 +15,30 @@
 //! `intValue`) degrades that one value to [`AnyValue::Invalid`] instead of
 //! failing the whole import, so one odd attribute on an unrelated span cannot
 //! reject an otherwise valid trace.
+//!
+//! The input may be one document or several (JSON Lines, as the Collector file
+//! exporter writes them), and each document may carry `resourceSpans`,
+//! `resourceLogs` or both. All documents are merged before trace selection.
 
 use crate::error::OtelImportError;
+use crate::logs::{NormalizedLog, ResourceLogs, normalize_logs};
+use crate::value::{AnyValue, IntLike, KeyValue};
 use serde::Deserialize;
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{self, Deserializer, Visitor};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
-/// Top-level OTLP/JSON `ExportTraceServiceRequest`.
+/// One OTLP/JSON document: an `ExportTraceServiceRequest`, an
+/// `ExportLogsServiceRequest`, or a file holding both.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ExportTraceServiceRequest {
+struct OtlpDocument {
     #[serde(default)]
     resource_spans: Vec<ResourceSpans>,
+    #[serde(default)]
+    resource_logs: Vec<ResourceLogs>,
 }
 
 /// One resource and its scoped span batches.
@@ -73,6 +83,12 @@ struct Span {
     events: Vec<SpanEvent>,
     #[serde(default)]
     status: Option<Status>,
+    /// Attributes the producer's SDK dropped (attribute limits).
+    #[serde(default)]
+    dropped_attributes_count: IntLike,
+    /// Events the producer's SDK dropped (event limits).
+    #[serde(default)]
+    dropped_events_count: IntLike,
 }
 
 /// OTLP span status.
@@ -86,82 +102,14 @@ struct Status {
 
 /// A timestamped span event.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SpanEvent {
     #[serde(default)]
     name: String,
     #[serde(default)]
     attributes: Vec<KeyValue>,
-}
-
-/// A single attribute key/value pair.
-#[derive(Debug, Deserialize)]
-struct KeyValue {
     #[serde(default)]
-    key: String,
-    #[serde(default)]
-    value: AnyValue,
-}
-
-/// OTLP `ArrayValue` wrapper.
-#[derive(Debug, Default, Deserialize)]
-struct ArrayValue {
-    #[serde(default)]
-    values: Vec<AnyValue>,
-}
-
-/// OTLP `KvlistValue` wrapper.
-#[derive(Debug, Default, Deserialize)]
-struct KvList {
-    #[serde(default)]
-    values: Vec<KeyValue>,
-}
-
-/// A 64-bit OTLP integer transported as a JSON string or number.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum IntLike {
-    /// Absent or `null`.
-    #[default]
-    Missing,
-    /// A well-formed integer.
-    Valid(i128),
-    /// Present but not an integer (non-numeric string, fractional number, ...).
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for IntLike {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl Visitor<'_> for V {
-            type Value = IntLike;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an int64 as a JSON number or decimal string")
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<IntLike, E> {
-                Ok(IntLike::Valid(i128::from(v)))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<IntLike, E> {
-                Ok(IntLike::Valid(i128::from(v)))
-            }
-            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<IntLike, E> {
-                Ok(IntLike::Invalid)
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<IntLike, E> {
-                Ok(v.trim()
-                    .parse::<i128>()
-                    .map_or(IntLike::Invalid, IntLike::Valid))
-            }
-            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<IntLike, E> {
-                Ok(IntLike::Invalid)
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<IntLike, E> {
-                Ok(IntLike::Missing)
-            }
-            fn visit_none<E: de::Error>(self) -> Result<IntLike, E> {
-                Ok(IntLike::Missing)
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
+    dropped_attributes_count: IntLike,
 }
 
 /// An OTLP status code given as an integer or as its enum name.
@@ -198,212 +146,6 @@ impl<'de> Deserialize<'de> for StatusCode {
     }
 }
 
-/// A `doubleValue` payload: number, numeric string, or NaN/Infinity spelling.
-struct DoubleLike(Option<f64>);
-
-impl<'de> Deserialize<'de> for DoubleLike {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl Visitor<'_> for V {
-            type Value = DoubleLike;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a double as a JSON number or proto-JSON string")
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<DoubleLike, E> {
-                Ok(DoubleLike(Some(v)))
-            }
-            #[allow(clippy::cast_precision_loss)]
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<DoubleLike, E> {
-                Ok(DoubleLike(Some(v as f64)))
-            }
-            #[allow(clippy::cast_precision_loss)]
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<DoubleLike, E> {
-                Ok(DoubleLike(Some(v as f64)))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<DoubleLike, E> {
-                Ok(DoubleLike(match v {
-                    "NaN" => Some(f64::NAN),
-                    "Infinity" => Some(f64::INFINITY),
-                    "-Infinity" => Some(f64::NEG_INFINITY),
-                    other => other.trim().parse::<f64>().ok(),
-                }))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<DoubleLike, E> {
-                Ok(DoubleLike(None))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-/// OTLP `AnyValue`, normalized.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) enum AnyValue {
-    /// UTF-8 string value.
-    String(String),
-    /// Boolean value.
-    Bool(bool),
-    /// 64-bit integer value.
-    Int(i64),
-    /// Double value (may be non-finite).
-    Double(f64),
-    /// Base64-encoded bytes value, kept verbatim.
-    Bytes(String),
-    /// Array of values.
-    Array(Vec<AnyValue>),
-    /// Nested key/value list, in source order.
-    Kvlist(Vec<(String, AnyValue)>),
-    /// No value set (`{}` or `null`).
-    #[default]
-    Empty,
-    /// A value whose scalar payload was malformed.
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for AnyValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = AnyValue;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an OTLP AnyValue object")
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<AnyValue, E> {
-                Ok(AnyValue::Empty)
-            }
-            fn visit_none<E: de::Error>(self) -> Result<AnyValue, E> {
-                Ok(AnyValue::Empty)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AnyValue, A::Error> {
-                let mut out = AnyValue::Empty;
-                while let Some(key) = map.next_key::<String>()? {
-                    let value = match key.as_str() {
-                        "stringValue" => map
-                            .next_value::<Option<String>>()?
-                            .map_or(AnyValue::Empty, AnyValue::String),
-                        "boolValue" => map
-                            .next_value::<Option<bool>>()?
-                            .map_or(AnyValue::Empty, AnyValue::Bool),
-                        "intValue" => match map.next_value::<IntLike>()? {
-                            IntLike::Missing => AnyValue::Empty,
-                            IntLike::Invalid => AnyValue::Invalid,
-                            IntLike::Valid(v) => {
-                                i64::try_from(v).map_or(AnyValue::Invalid, AnyValue::Int)
-                            }
-                        },
-                        "doubleValue" => match map.next_value::<DoubleLike>()? {
-                            DoubleLike(Some(d)) => AnyValue::Double(d),
-                            DoubleLike(None) => AnyValue::Invalid,
-                        },
-                        "bytesValue" => map
-                            .next_value::<Option<String>>()?
-                            .map_or(AnyValue::Empty, AnyValue::Bytes),
-                        "arrayValue" => {
-                            let arr = map.next_value::<Option<ArrayValue>>()?.unwrap_or_default();
-                            AnyValue::Array(arr.values)
-                        }
-                        "kvlistValue" => {
-                            let kv = map.next_value::<Option<KvList>>()?.unwrap_or_default();
-                            AnyValue::Kvlist(
-                                kv.values.into_iter().map(|e| (e.key, e.value)).collect(),
-                            )
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                            continue;
-                        }
-                    };
-                    if !matches!(value, AnyValue::Empty) {
-                        out = value;
-                    }
-                }
-                Ok(out)
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-impl AnyValue {
-    /// Returns the string payload when this value is a `stringValue`.
-    #[must_use]
-    pub(crate) fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    /// Returns the integer payload.
-    #[must_use]
-    pub(crate) fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::Int(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Returns a floating-point payload from a `doubleValue` or `intValue`.
-    #[must_use]
-    #[allow(clippy::cast_precision_loss)]
-    pub(crate) fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Double(d) => Some(*d),
-            Self::Int(v) => Some(*v as f64),
-            _ => None,
-        }
-    }
-
-    /// Returns the array elements when this value is an `arrayValue`.
-    #[must_use]
-    pub(crate) fn as_array(&self) -> Option<&[AnyValue]> {
-        match self {
-            Self::Array(values) => Some(values.as_slice()),
-            _ => None,
-        }
-    }
-
-    /// Converts this value into plain JSON (structured OTLP attributes such as an
-    /// `arrayValue` of `kvlistValue` messages become JSON arrays of objects).
-    ///
-    /// Non-finite doubles use the proto-JSON spellings as strings, bytes become
-    /// `{"bytes_base64": "..."}`, and empty/invalid values become `null`.
-    #[must_use]
-    pub(crate) fn to_json(&self) -> Value {
-        match self {
-            Self::String(s) => Value::String(s.clone()),
-            Self::Bool(b) => Value::Bool(*b),
-            Self::Int(v) => Value::from(*v),
-            Self::Double(d) => json_double(*d),
-            Self::Bytes(b) => {
-                let mut obj = Map::new();
-                obj.insert("bytes_base64".to_owned(), Value::String(b.clone()));
-                Value::Object(obj)
-            }
-            Self::Array(values) => Value::Array(values.iter().map(Self::to_json).collect()),
-            Self::Kvlist(entries) => {
-                let mut obj = Map::new();
-                for (k, v) in entries {
-                    obj.insert(k.clone(), v.to_json());
-                }
-                Value::Object(obj)
-            }
-            Self::Empty | Self::Invalid => Value::Null,
-        }
-    }
-}
-
-/// Encodes a double as JSON, using proto-JSON strings for non-finite values.
-pub(crate) fn json_double(d: f64) -> Value {
-    if d.is_nan() {
-        Value::String("NaN".to_owned())
-    } else if d.is_infinite() {
-        Value::String(if d > 0.0 { "Infinity" } else { "-Infinity" }.to_owned())
-    } else {
-        serde_json::Number::from_f64(d).map_or(Value::Null, Value::Number)
-    }
-}
-
 /// Normalized span status (OTEL-5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SpanStatus {
@@ -414,7 +156,7 @@ pub(crate) struct SpanStatus {
 }
 
 /// A span with its attributes flattened into a sorted, typed map (F7).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct NormalizedSpan {
     /// Source span identifier.
     pub(crate) span_id: String,
@@ -432,15 +174,25 @@ pub(crate) struct NormalizedSpan {
     pub(crate) attributes: BTreeMap<String, AnyValue>,
     /// Span events in OTLP source order.
     pub(crate) events: Vec<NormalizedEvent>,
+    /// Attributes the producer reported as dropped on the span itself.
+    pub(crate) dropped_attributes: u64,
+    /// Events the producer reported as dropped.
+    pub(crate) dropped_events: u64,
+    /// Producer-declared schema URLs of the span's resource and scope.
+    pub(crate) schema_urls: Arc<[String]>,
 }
 
 /// A span event with its attributes flattened into a sorted, typed map.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct NormalizedEvent {
     /// Event name.
     pub(crate) name: String,
     /// Flattened event-attribute map keyed by attribute name.
     pub(crate) attributes: BTreeMap<String, AnyValue>,
+    /// Attributes the producer reported as dropped on the event.
+    pub(crate) dropped_attributes: u64,
+    /// True when the event was joined from an OTLP log record.
+    pub(crate) from_log: bool,
 }
 
 impl NormalizedEvent {
@@ -467,28 +219,30 @@ impl NormalizedEvent {
 }
 
 impl NormalizedSpan {
+    /// True when two spans carry the same evidence: every parsed field except the
+    /// declared schema URLs and the dropped counts, which may legitimately differ
+    /// between two exports of one span.
+    #[must_use]
+    pub(crate) fn same_evidence(&self, other: &Self) -> bool {
+        self.span_id == other.span_id
+            && self.parent_span_id == other.parent_span_id
+            && self.trace_id == other.trace_id
+            && self.start == other.start
+            && self.end == other.end
+            && self.status == other.status
+            && self.attributes == other.attributes
+            && self.events.len() == other.events.len()
+            && self
+                .events
+                .iter()
+                .zip(&other.events)
+                .all(|(a, b)| a.name == b.name && a.attributes == b.attributes)
+    }
+
     /// Reads a string-typed attribute by key.
     #[must_use]
     pub(crate) fn attr_str(&self, key: &str) -> Option<&str> {
         self.attributes.get(key).and_then(AnyValue::as_str)
-    }
-
-    /// Reads an integer-typed attribute by key.
-    #[must_use]
-    pub(crate) fn attr_i64(&self, key: &str) -> Option<i64> {
-        self.attributes.get(key).and_then(AnyValue::as_i64)
-    }
-
-    /// Reads a float-typed attribute by key.
-    #[must_use]
-    pub(crate) fn attr_f64(&self, key: &str) -> Option<f64> {
-        self.attributes.get(key).and_then(AnyValue::as_f64)
-    }
-
-    /// Reads an array-typed attribute by key.
-    #[must_use]
-    pub(crate) fn attr_array(&self, key: &str) -> Option<&[AnyValue]> {
-        self.attributes.get(key).and_then(AnyValue::as_array)
     }
 
     /// Iterates over this span's events whose name equals `name`, in source order.
@@ -500,53 +254,96 @@ impl NormalizedSpan {
     }
 }
 
-/// A parsed, normalized trace.
+/// A parsed, normalized input file.
 #[derive(Debug)]
 pub(crate) struct ParsedTrace {
-    /// Every span, flattened across resource/scope batches, in source order.
+    /// Every span, flattened across documents and batches, in source order.
     pub(crate) spans: Vec<NormalizedSpan>,
-    /// Distinct non-empty producer-declared schema URLs (resource and scope).
-    pub(crate) schema_urls: BTreeSet<String>,
+    /// Every GenAI log record, in source order (not yet joined to spans).
+    pub(crate) logs: Vec<NormalizedLog>,
 }
 
-/// Parses OTLP/JSON bytes and flattens every span into a [`NormalizedSpan`].
+/// Parses one or more OTLP/JSON documents and flattens their spans and GenAI log
+/// records.
 ///
-/// Values are moved (not cloned) out of the deserialized request (OTEL-9).
+/// Values are moved (not cloned) out of the deserialized documents (OTEL-9).
 ///
 /// # Errors
 ///
-/// Returns [`OtelImportError::Parse`] when the bytes are not a valid OTLP/JSON
-/// `ExportTraceServiceRequest`.
+/// Returns [`OtelImportError::Parse`] when the input is empty or any document in
+/// it is not valid OTLP/JSON.
 pub(crate) fn parse_and_normalize(trace_json: &[u8]) -> Result<ParsedTrace, OtelImportError> {
-    let request: ExportTraceServiceRequest = serde_json::from_slice(trace_json)
-        .map_err(|err| OtelImportError::Parse(err.to_string()))?;
-
     let mut spans = Vec::new();
-    let mut schema_urls = BTreeSet::new();
-    for resource_spans in request.resource_spans {
-        if let Some(url) = resource_spans.schema_url.filter(|u| !u.trim().is_empty()) {
-            schema_urls.insert(url);
-        }
-        for scope_spans in resource_spans.scope_spans {
-            if let Some(url) = scope_spans.schema_url.filter(|u| !u.trim().is_empty()) {
-                schema_urls.insert(url);
+    let mut logs = Vec::new();
+    let mut documents = 0_usize;
+    for document in serde_json::Deserializer::from_slice(trace_json).into_iter::<OtlpDocument>() {
+        documents += 1;
+        let document = document.map_err(|err| {
+            OtelImportError::Parse(format!(
+                "document {documents}: {err} (expected OTLP/JSON: one document, or JSON Lines \
+                 with one complete document per line)"
+            ))
+        })?;
+        for resource_spans in document.resource_spans {
+            let resource_url = declared(resource_spans.schema_url);
+            for scope_spans in resource_spans.scope_spans {
+                let urls: Arc<[String]> = resource_url
+                    .iter()
+                    .cloned()
+                    .chain(declared(scope_spans.schema_url))
+                    .collect();
+                spans.extend(
+                    scope_spans
+                        .spans
+                        .into_iter()
+                        .map(|span| normalize_span(span, Arc::clone(&urls))),
+                );
             }
-            spans.extend(scope_spans.spans.into_iter().map(normalize_span));
         }
+        normalize_logs(document.resource_logs, &mut logs);
     }
-    Ok(ParsedTrace { spans, schema_urls })
+    if documents == 0 {
+        return Err(OtelImportError::Parse("the input is empty".to_owned()));
+    }
+    Ok(ParsedTrace { spans, logs })
+}
+
+/// A schema URL, when the producer declared a non-blank one.
+fn declared(url: Option<String>) -> Option<String> {
+    url.filter(|u| !u.trim().is_empty())
 }
 
 /// Flattens attributes into a map (last-writer-wins on malformed duplicate keys).
-fn flatten(attributes: Vec<KeyValue>) -> BTreeMap<String, AnyValue> {
+pub(crate) fn flatten(attributes: Vec<KeyValue>) -> BTreeMap<String, AnyValue> {
     attributes
         .into_iter()
         .map(|kv| (kv.key, kv.value))
         .collect()
 }
 
+/// A dropped-items counter as `u64` (absent or malformed counts as zero).
+pub(crate) fn dropped_count(count: IntLike) -> u64 {
+    match count {
+        IntLike::Valid(n) => u64::try_from(n).unwrap_or(0),
+        IntLike::Missing | IntLike::Invalid => 0,
+    }
+}
+
+/// Normalizes a trace or span id: hex ids become lowercase, and the all-zero id
+/// (invalid in OpenTelemetry, meaning "none") becomes empty. Ids in any other
+/// encoding are kept verbatim.
+pub(crate) fn normalize_id(id: String) -> String {
+    if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return id;
+    }
+    if matches!(id.len(), 16 | 32) && id.bytes().all(|b| b == b'0') {
+        return String::new();
+    }
+    id.to_ascii_lowercase()
+}
+
 /// Flattens one [`Span`] into a [`NormalizedSpan`], moving its values.
-fn normalize_span(span: Span) -> NormalizedSpan {
+fn normalize_span(span: Span, schema_urls: Arc<[String]>) -> NormalizedSpan {
     let status = span
         .status
         .map_or_else(SpanStatus::default, |s| SpanStatus {
@@ -559,17 +356,22 @@ fn normalize_span(span: Span) -> NormalizedSpan {
         .map(|event| NormalizedEvent {
             name: event.name,
             attributes: flatten(event.attributes),
+            dropped_attributes: dropped_count(event.dropped_attributes_count),
+            from_log: false,
         })
         .collect();
     NormalizedSpan {
-        span_id: span.span_id,
-        parent_span_id: span.parent_span_id,
-        trace_id: span.trace_id,
+        span_id: normalize_id(span.span_id),
+        parent_span_id: normalize_id(span.parent_span_id),
+        trace_id: normalize_id(span.trace_id),
         start: span.start_time_unix_nano,
         end: span.end_time_unix_nano,
         status,
         attributes: flatten(span.attributes),
         events,
+        dropped_attributes: dropped_count(span.dropped_attributes_count),
+        dropped_events: dropped_count(span.dropped_events_count),
+        schema_urls,
     }
 }
 
@@ -662,10 +464,32 @@ mod tests {
     }
 
     #[test]
-    fn schema_urls_are_collected() {
-        let json = br#"{"resourceSpans":[{"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scopeSpans":[{"schemaUrl":"","spans":[]}]}]}"#;
+    fn schema_urls_stay_with_their_spans() {
+        let json = br#"{"resourceSpans":[
+            {"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scopeSpans":[{"schemaUrl":"","spans":[{"spanId":"a"}]}]},
+            {"scopeSpans":[{"spans":[{"spanId":"b"}]}]}]}"#;
         let parsed = parse_and_normalize(json).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(parsed.schema_urls.len(), 1);
+        assert_eq!(parsed.spans[0].schema_urls.len(), 1);
+        assert!(parsed.spans[1].schema_urls.is_empty());
+    }
+
+    #[test]
+    fn json_lines_documents_are_merged_and_errors_name_the_document() {
+        let two = b"{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"spanId\":\"a\"}]}]}]}\n{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"spanId\":\"b\"}]}]}]}\n";
+        let parsed = parse_and_normalize(two).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parsed.spans.len(), 2);
+        let cut = &two[..two.len() - 6];
+        let err = parse_and_normalize(cut).expect_err("cut line must be refused");
+        assert!(err.to_string().contains("document 2"), "{err}");
+        assert!(err.to_string().contains("JSON Lines"), "{err}");
+        assert!(parse_and_normalize(b" \n").is_err());
+    }
+
+    #[test]
+    fn ids_are_normalized() {
+        assert_eq!(normalize_id("00F067AA".to_owned()), "00f067aa");
+        assert_eq!(normalize_id("0".repeat(16)), "");
+        assert_eq!(normalize_id("AAbb+/==".to_owned()), "AAbb+/==");
     }
 
     #[test]

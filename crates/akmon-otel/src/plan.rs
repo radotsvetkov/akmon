@@ -7,18 +7,24 @@
 //! `lib.rs` then only stores bytes and appends events, so the only failures that
 //! can happen after a session is opened are journal I/O failures.
 
-use crate::content::{self, ContentSources, SpanContent, assistant_contents, content_value};
+use crate::builder::{Builder, PlanStats, PlannedEvent};
+use crate::calls::{attr_str, insert_str};
+use crate::content::ContentSources;
 use crate::error::OtelImportError;
-use crate::objects::{
-    ConfigFacts, config_object_bytes, metadata_envelope_bytes, not_captured_bytes,
-    real_content_bytes, tool_error_bytes,
+use crate::logs::join_logs;
+use crate::objects::{ConfigFacts, config_object_bytes, not_captured_bytes};
+use crate::otlp::{NormalizedSpan, parse_and_normalize};
+use crate::semconv::{self, CaptureLevel};
+use crate::spans::{
+    SpanRole, dedupe_spans, depths, refuse_unknown_legacy, select_trace, span_role, span_times,
+    unresolved_parents,
 };
-use crate::otlp::{IntLike, NormalizedSpan, json_double, parse_and_normalize};
-use crate::semconv::{self, CaptureLevel, GenAiEventClass, Operation, classify_event};
-use akmon_journal::AttemptStatus;
-use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
-use time::OffsetDateTime;
+use crate::structural::{
+    Entries, SkippedOperation, insert_time, skipped_operations, structural_events, structural_spans,
+};
+use crate::tools::{Emitting, group_calls};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashMap};
 
 /// Default cap on the size of a trace input: 256 MiB (OTEL-9).
 pub const DEFAULT_MAX_TRACE_BYTES: u64 = 256 * 1024 * 1024;
@@ -42,52 +48,22 @@ impl Default for ImportOptions {
     }
 }
 
-/// One event of the plan, with its object bytes pre-computed.
-#[derive(Debug)]
-pub(crate) enum PlannedEvent {
-    SessionStart {
-        cwd: Vec<u8>,
-        config: Vec<u8>,
-    },
-    UserTurn {
-        prompt: Vec<u8>,
-    },
-    ProviderCall {
-        provider_id: String,
-        started_at: OffsetDateTime,
-        ended_at: OffsetDateTime,
-        status: AttemptStatus,
-        error_message: Option<String>,
-        request: Vec<u8>,
-        response: Vec<u8>,
-    },
-    AssistantTurn {
-        message: Vec<u8>,
-        tool_calls: Option<Vec<u8>>,
-    },
-    ToolCall {
-        tool_id: String,
-        input: Vec<u8>,
-        output: Vec<u8>,
-    },
-    SessionEnd,
-}
-
-/// Counters describing what the plan contains.
+/// What the importer left out, could not read or could not match.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PlanStats {
-    pub(crate) provider_calls: u64,
-    pub(crate) tool_calls: u64,
-    pub(crate) failed_calls: u64,
-    pub(crate) turns_emitted: u64,
-    pub(crate) turns_suppressed_no_content: u64,
-    pub(crate) user_messages_omitted: u64,
-    pub(crate) non_text_parts_omitted: u64,
+pub(crate) struct Gaps {
     pub(crate) duplicate_spans_dropped: u64,
     pub(crate) spans_skipped: u64,
+    pub(crate) skipped_operations: Vec<SkippedOperation>,
+    pub(crate) unresolved_parent_spans: u64,
+    pub(crate) dropped_attributes: u64,
+    pub(crate) dropped_events: u64,
+    pub(crate) log_records_joined: u64,
+    pub(crate) unjoined_log_records: u64,
+    pub(crate) duplicate_log_records_dropped: u64,
     pub(crate) structural_events_recorded: u64,
-    pub(crate) content_slots_real: u64,
-    pub(crate) content_slots_total: u64,
+    pub(crate) structural_spans_recorded: u64,
+    pub(crate) config_entries_omitted: u64,
+    pub(crate) capture_lowered: bool,
 }
 
 /// A fully validated import, ready to be written to a journal.
@@ -96,6 +72,7 @@ pub struct ImportPlan {
     pub(crate) events: Vec<PlannedEvent>,
     pub(crate) capture_level: CaptureLevel,
     pub(crate) stats: PlanStats,
+    pub(crate) gaps: Gaps,
     pub(crate) source_semconv: String,
     pub(crate) source_form: String,
     pub(crate) trace_id: Option<String>,
@@ -140,63 +117,64 @@ pub(crate) fn build_plan(
     // Select the trace FIRST, so content in a trace the user did not ask for (an
     // unknown legacy event, a conflicting duplicate span) cannot refuse the import.
     let (spans, trace_id) = select_trace(parsed.spans, options.trace_id.as_deref())?;
-    let (spans, duplicates) = dedupe_spans(spans)?;
+    let (mut spans, duplicate_spans_dropped) = dedupe_spans(spans)?;
+    let joined = join_logs(&mut spans, parsed.logs, trace_id.as_deref());
     refuse_unknown_legacy(&spans)?;
     let conversation_id = resolve_conversation(&spans)?;
 
-    let emitting_count = spans
-        .iter()
-        .filter(|s| span_operation(s).is_some_and(Operation::emits_event))
-        .count();
-    if emitting_count == 0 {
+    let classified: Vec<(&NormalizedSpan, SpanRole)> =
+        spans.iter().map(|s| (s, span_role(s))).collect();
+    let emitting = ordered_calls(&spans, &classified)?;
+    if emitting.is_empty() {
         return Err(OtelImportError::NoGenAiSpans { spans: spans.len() });
     }
-    let mut emitting: Vec<(&NormalizedSpan, Operation, SpanTimes)> =
-        Vec::with_capacity(emitting_count);
-    for span in &spans {
-        if let Some(op) = span_operation(span).filter(|op| op.emits_event()) {
-            emitting.push((span, op, span_times(span)?));
-        }
-    }
+    let source_semconv = source_semconv(emitting.iter().map(|e| e.span));
+    let emitting_count = emitting.len();
 
-    // Total deterministic order: start asc, then tree depth (a parent before a
-    // child starting in the same nanosecond), then span id.
-    let parents: HashMap<&str, &str> = spans
+    let mut builder = Builder::default();
+    let roles: HashMap<&str, (&NormalizedSpan, SpanRole)> = classified
         .iter()
-        .map(|s| (s.span_id.as_str(), s.parent_span_id.as_str()))
+        .filter(|(s, _)| !s.span_id.is_empty())
+        .map(|(s, role)| (s.span_id.as_str(), (*s, role.clone())))
         .collect();
-    emitting.sort_by_cached_key(|(span, _, times)| {
-        (
-            times.start_nanos,
-            depth(span, &parents),
-            span.span_id.clone(),
-        )
-    });
-
-    let mut builder = Builder {
-        stats: PlanStats {
-            duplicate_spans_dropped: duplicates,
-            spans_skipped: u64::try_from(spans.len().saturating_sub(emitting.len()))
-                .unwrap_or(u64::MAX),
-            ..PlanStats::default()
-        },
-        ..Builder::default()
-    };
-    for (span, op, times) in &emitting {
-        if *op == Operation::ExecuteTool {
-            builder.tool_span(span);
-        } else {
-            builder.provider_span(span, *op, times.start, times.end);
-        }
+    for call in group_calls(emitting, &roles) {
+        builder.call(&call);
     }
+    drop(roles);
 
-    let capture_level = CaptureLevel::from_slots(
+    let skipped = skipped_operations(&classified);
+    let events_recorded = structural_events(&spans, &mut builder.budget);
+    let spans_recorded = structural_spans(&classified, &mut builder.budget);
+    let (dropped_attributes, dropped_events) = dropped_totals(&classified);
+
+    let from_slots = CaptureLevel::from_slots(
         builder.stats.content_slots_real,
         builder.stats.content_slots_total,
     );
-    let structural_events = structural_events(&spans);
-    builder.stats.structural_events_recorded =
-        u64::try_from(structural_events.len()).unwrap_or(u64::MAX);
+    let capture_lowered =
+        from_slots == CaptureLevel::Full && (builder.incomplete || skipped.unrecognised_content);
+    let capture_level = if capture_lowered {
+        CaptureLevel::Partial
+    } else {
+        from_slots
+    };
+    let gaps = Gaps {
+        duplicate_spans_dropped,
+        spans_skipped: count(spans.len().saturating_sub(emitting_count)),
+        skipped_operations: skipped.operations,
+        unresolved_parent_spans: unresolved_parents(&spans),
+        dropped_attributes,
+        dropped_events,
+        log_records_joined: joined.joined,
+        unjoined_log_records: joined.unjoined,
+        duplicate_log_records_dropped: joined.duplicates,
+        structural_events_recorded: count(events_recorded.items.len()),
+        structural_spans_recorded: count(spans_recorded.items.len()),
+        config_entries_omitted: events_recorded.omitted
+            + spans_recorded.omitted
+            + builder.calls.omitted,
+        capture_lowered,
+    };
     let facts = ConfigFacts {
         provider: first_attr(&spans, semconv::PROVIDER_NAME)
             .or_else(|| first_attr(&spans, semconv::SYSTEM_DEPRECATED))
@@ -204,18 +182,18 @@ pub(crate) fn build_plan(
         model: first_attr(&spans, semconv::REQUEST_MODEL)
             .or_else(|| first_attr(&spans, semconv::RESPONSE_MODEL)),
         conversation_id,
-        agent: spans
+        agent: classified
             .iter()
-            .find(|s| {
+            .find(|(s, role)| {
                 s.parent_span_id.is_empty()
-                    && span_operation(s).is_some_and(Operation::is_session_root)
+                    && matches!(role, SpanRole::Known(op) if op.is_session_root())
             })
-            .map(|s| s.span_id.clone()),
+            .map(|(s, _)| s.span_id.clone()),
         agent_identity: agent_identity(&spans),
         trace_id: trace_id.clone(),
-        source_semconv: source_semconv(&parsed.schema_urls),
+        source_semconv,
         source_form: source_form(builder.sources),
-        structural_events,
+        optional: optional_fields(&gaps, &mut builder, events_recorded, spans_recorded),
     };
     let mut events = Vec::with_capacity(builder.events.len() + 2);
     events.push(PlannedEvent::SessionStart {
@@ -229,315 +207,122 @@ pub(crate) fn build_plan(
         events,
         capture_level,
         stats: builder.stats,
+        gaps,
         source_semconv: facts.source_semconv,
         source_form: facts.source_form,
         trace_id,
     })
 }
 
-/// Accumulates planned events across spans.
-#[derive(Default)]
-struct Builder {
-    events: Vec<PlannedEvent>,
-    stats: PlanStats,
-    sources: ContentSources,
-    /// The previous provider span's input history (for trailing-user detection).
-    prev_input: Vec<Value>,
-    /// Canonical bytes of every user message already emitted as a `UserTurn`.
-    emitted_users: HashSet<Vec<u8>>,
-    last_user: Option<Vec<u8>>,
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-impl Builder {
-    /// Plans a provider call (plus its user and assistant turns).
-    ///
-    /// Embeddings spans emit a provider call but add NO content slots: the semantic
-    /// conventions define no input/output message content for embeddings, so such
-    /// slots could never be filled and would pin every RAG trace at `partial`.
-    fn provider_span(
-        &mut self,
-        span: &NormalizedSpan,
-        op: Operation,
-        started_at: OffsetDateTime,
-        ended_at: OffsetDateTime,
-    ) {
-        let is_embeddings = op == Operation::Embeddings;
-        let content = content::span_content(span);
-        merge_sources(&mut self.sources, content.sources);
-        self.user_turns(&content);
-
-        let request = content.request();
-        if !is_embeddings {
-            // System instructions alone do not make the request slot real: the
-            // user/input side of the conversation must have been captured.
-            self.count_slot(content.input_messages.is_some());
-            self.count_slot(content.output_messages.is_some());
-        }
-        let request = request.map_or_else(|| request_envelope(span), |v| real_content_bytes(&v));
-        let response = content
-            .output_messages
-            .as_ref()
-            .map_or_else(|| response_envelope(span), real_content_bytes);
-
-        let (status, error_message) = match failure(span) {
-            None => (AttemptStatus::Success, None),
-            Some(f) => {
-                self.stats.failed_calls += 1;
-                (AttemptStatus::Other(f.label), f.message)
-            }
-        };
-        let provider_id = span
-            .attr_str(semconv::PROVIDER_NAME)
-            .or_else(|| span.attr_str(semconv::SYSTEM_DEPRECATED))
-            .unwrap_or("unknown")
-            .to_owned();
-        self.events.push(PlannedEvent::ProviderCall {
-            provider_id,
-            started_at,
-            ended_at,
-            status,
-            error_message,
-            request,
-            response,
-        });
-        self.stats.provider_calls += 1;
-
-        if is_embeddings {
-            return;
-        }
-        let (turns, empty): (Vec<_>, Vec<_>) = assistant_contents(content.output_messages.as_ref())
-            .into_iter()
-            .partition(content::AssistantContent::has_real_content);
-        // A choice with no text and no tool calls (only reasoning/uri/blob/file
-        // parts, or nothing) is not emitted as an AssistantTurn; its parts stay in
-        // the provider call's response object.
-        for turn in &empty {
-            self.stats.non_text_parts_omitted += turn.parts_not_in_turn;
-        }
-        if turns.is_empty() {
-            self.stats.turns_suppressed_no_content += 1;
-        }
-        for turn in turns {
-            self.stats.non_text_parts_omitted += turn.parts_not_in_turn;
-            self.events.push(PlannedEvent::AssistantTurn {
-                message: real_content_bytes(&turn.message),
-                tool_calls: turn.tool_calls.as_ref().map(real_content_bytes),
+/// The spans that produce events, with valid timestamps, in a total deterministic
+/// order: start ascending, then tree depth (a parent before a child starting in
+/// the same nanosecond), then span id.
+fn ordered_calls<'a>(
+    spans: &'a [NormalizedSpan],
+    classified: &[(&'a NormalizedSpan, SpanRole)],
+) -> Result<Vec<Emitting<'a>>, OtelImportError> {
+    let mut emitting = Vec::new();
+    for (span, role) in classified {
+        if let Some(op) = role.emitting() {
+            emitting.push(Emitting {
+                span,
+                op,
+                times: span_times(span)?,
             });
-            self.stats.turns_emitted += 1;
         }
     }
-
-    /// Plans `UserTurn`s for user messages that are new in this span (OTEL-12).
-    ///
-    /// When the previous provider span's input history is a prefix of this one
-    /// (the usual multi-turn shape), every user message in the new suffix is
-    /// emitted. Otherwise only the trailing user message is emitted (unless it
-    /// repeats the last one emitted), and earlier user messages never emitted
-    /// before are counted in `user_messages_omitted`.
-    fn user_turns(&mut self, content: &SpanContent) {
-        let input = content.input_slice();
-        if input.is_empty() {
-            return;
-        }
-        let new_users: Vec<&Value> = if input.starts_with(&self.prev_input) {
-            input[self.prev_input.len()..]
-                .iter()
-                .filter(|m| content::is_user(m))
-                .collect()
-        } else {
-            let users: Vec<&Value> = input.iter().filter(|m| content::is_user(m)).collect();
-            let Some((last, earlier)) = users.split_last() else {
-                self.prev_input = input.to_vec();
-                return;
-            };
-            let omitted = earlier
-                .iter()
-                .filter(|m| !self.emitted_users.contains(&real_content_bytes(m)))
-                .count();
-            self.stats.user_messages_omitted += u64::try_from(omitted).unwrap_or(u64::MAX);
-            let last_bytes = real_content_bytes(last);
-            if self.last_user.as_ref() == Some(&last_bytes) {
-                Vec::new()
-            } else {
-                vec![*last]
-            }
-        };
-        for user in new_users {
-            let prompt = real_content_bytes(user);
-            self.emitted_users.insert(prompt.clone());
-            self.last_user = Some(prompt.clone());
-            self.events.push(PlannedEvent::UserTurn { prompt });
-            self.stats.turns_emitted += 1;
-        }
-        self.prev_input = input.to_vec();
-    }
-
-    /// Plans a tool call for an `execute_tool` span.
-    fn tool_span(&mut self, span: &NormalizedSpan) {
-        let tool_name = span.attr_str(semconv::TOOL_NAME).unwrap_or("unknown");
-        let args = content_value(span.attributes.get(semconv::TOOL_CALL_ARGUMENTS));
-        let result = content_value(span.attributes.get(semconv::TOOL_CALL_RESULT));
-        self.count_slot(args.is_some());
-        self.count_slot(result.is_some());
-        if args.is_some() || result.is_some() {
-            self.sources.attributes = true;
-        }
-
-        let input = args.as_ref().map_or_else(
-            || {
-                let mut attrs = Map::new();
-                attrs.insert("tool_name".to_owned(), Value::String(tool_name.to_owned()));
-                if let Some(call_id) = span.attr_str(semconv::TOOL_CALL_ID) {
-                    attrs.insert("tool_call_id".to_owned(), Value::String(call_id.to_owned()));
-                }
-                metadata_envelope_bytes("tool_input", attrs)
-            },
-            real_content_bytes,
-        );
-        let output = if let Some(f) = failure(span) {
-            self.stats.failed_calls += 1;
-            let mut error = Map::new();
-            error.insert("tool_name".to_owned(), Value::String(tool_name.to_owned()));
-            error.insert("error_type".to_owned(), Value::String(f.label));
-            error.insert(
-                "message".to_owned(),
-                f.message.map_or(Value::Null, Value::String),
-            );
-            error.insert("status_error".to_owned(), Value::Bool(span.status.is_error));
-            tool_error_bytes(error, result)
-        } else {
-            result.as_ref().map_or_else(
-                || {
-                    let mut attrs = Map::new();
-                    attrs.insert("tool_name".to_owned(), Value::String(tool_name.to_owned()));
-                    metadata_envelope_bytes("tool_output", attrs)
-                },
-                real_content_bytes,
-            )
-        };
-        self.events.push(PlannedEvent::ToolCall {
-            tool_id: tool_name.to_owned(),
-            input,
-            output,
-        });
-        self.stats.tool_calls += 1;
-    }
-
-    fn count_slot(&mut self, real: bool) {
-        self.stats.content_slots_total += 1;
-        if real {
-            self.stats.content_slots_real += 1;
-        }
-    }
+    let depths = depths(spans);
+    emitting.sort_by_cached_key(|e| {
+        (
+            e.times.start.unix_timestamp_nanos(),
+            depths.get(e.span.span_id.as_str()).copied().unwrap_or(0),
+            e.span.span_id.clone(),
+        )
+    });
+    Ok(emitting)
 }
 
-fn merge_sources(into: &mut ContentSources, from: ContentSources) {
-    into.attributes |= from.attributes;
-    into.details_event |= from.details_event;
-    into.legacy_events |= from.legacy_events;
-}
-
-/// Returns the recognized GenAI operation for a span, if any.
-fn span_operation(span: &NormalizedSpan) -> Option<Operation> {
-    span.attr_str(semconv::OPERATION_NAME)
-        .and_then(Operation::from_name)
-}
-
-/// Refuses legacy-shaped message events we cannot reduce (OTEL-2 / F8).
-fn refuse_unknown_legacy(spans: &[NormalizedSpan]) -> Result<(), OtelImportError> {
-    let unknown = spans
-        .iter()
-        .flat_map(|s| s.events.iter())
-        .find(|e| classify_event(&e.name) == GenAiEventClass::UnknownLegacy);
-    match unknown {
-        Some(event) => Err(OtelImportError::LegacySemconvUnsupported(
-            event.name.clone(),
-        )),
-        None => Ok(()),
-    }
-}
-
-/// Drops duplicate spans (OTLP retries re-export batches) and rejects differing
-/// spans sharing a `(trace_id, span_id)` (OTEL-6).
-///
-/// "Duplicate" means *normalized-equal*, not byte-identical: two spans compare
-/// equal when every field the importer parses (ids, parent, times, status,
-/// attributes, events) is equal. Fields the importer does not parse (for example
-/// dropped-attribute counts) are ignored, so spans differing only there are
-/// treated as duplicates. Because attribute values compare with `f64` equality, a
-/// retried span carrying a `doubleValue` of NaN never equals itself and is
-/// rejected as [`OtelImportError::DuplicateSpanId`] rather than dropped.
-fn dedupe_spans(spans: Vec<NormalizedSpan>) -> Result<(Vec<NormalizedSpan>, u64), OtelImportError> {
-    let mut seen: HashMap<(String, String), usize> = HashMap::new();
-    let mut out: Vec<NormalizedSpan> = Vec::with_capacity(spans.len());
-    let mut dropped = 0_u64;
-    for span in spans {
-        if span.span_id.is_empty() {
-            out.push(span);
+/// Sums what the producer reported as dropped on GenAI spans and their events.
+fn dropped_totals(classified: &[(&NormalizedSpan, SpanRole)]) -> (u64, u64) {
+    let mut attributes = 0_u64;
+    let mut events = 0_u64;
+    for (span, role) in classified {
+        if *role == SpanRole::NotGenAi {
             continue;
         }
-        let key = (
-            span.trace_id.to_ascii_lowercase(),
-            span.span_id.to_ascii_lowercase(),
-        );
-        if let Some(&idx) = seen.get(&key) {
-            if out.get(idx) == Some(&span) {
-                dropped += 1;
-                continue;
-            }
-            return Err(OtelImportError::DuplicateSpanId {
-                trace_id: span.trace_id,
-                span_id: span.span_id,
-            });
+        attributes = attributes.saturating_add(span.dropped_attributes);
+        events = events.saturating_add(span.dropped_events);
+        for event in &span.events {
+            attributes = attributes.saturating_add(event.dropped_attributes);
         }
-        seen.insert(key, out.len());
-        out.push(span);
     }
-    Ok((out, dropped))
+    (attributes, events)
 }
 
-/// Restricts the spans to a single trace (OTEL-6).
-fn select_trace(
-    spans: Vec<NormalizedSpan>,
-    requested: Option<&str>,
-) -> Result<(Vec<NormalizedSpan>, Option<String>), OtelImportError> {
-    let ids: BTreeSet<String> = spans
-        .iter()
-        .filter(|s| !s.trace_id.is_empty())
-        .map(|s| s.trace_id.to_ascii_lowercase())
-        .collect();
-    let joined = || ids.iter().cloned().collect::<Vec<_>>().join(", ");
-    match requested {
-        Some(wanted) => {
-            let wanted = wanted.trim().to_ascii_lowercase();
-            if !ids.contains(&wanted) {
-                return Err(OtelImportError::TraceIdNotFound {
-                    requested: wanted,
-                    available: joined(),
-                });
-            }
-            let selected = spans
-                .into_iter()
-                .filter(|s| s.trace_id.to_ascii_lowercase() == wanted)
-                .collect();
-            Ok((selected, Some(wanted)))
-        }
-        None if ids.len() > 1 => Err(OtelImportError::MultipleTraces {
-            count: ids.len(),
-            ids: joined(),
-        }),
-        None => {
-            let id = ids.into_iter().next();
-            Ok((spans, id))
+/// The optional fields of the config object, each present only when non-empty.
+fn optional_fields(
+    gaps: &Gaps,
+    builder: &mut Builder,
+    events: Entries,
+    spans: Entries,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let stats = &builder.stats;
+    for (key, n) in [
+        ("unresolved_parent_spans", gaps.unresolved_parent_spans),
+        ("unjoined_log_records", gaps.unjoined_log_records),
+        ("unparseable_content_slots", stats.content_slots_unparseable),
+        ("referenced_content_slots", stats.content_slots_referenced),
+        ("structural_events_omitted", events.omitted),
+        ("structural_spans_omitted", spans.omitted),
+        ("calls_omitted", builder.calls.omitted),
+    ] {
+        if n > 0 {
+            out.insert(key.to_owned(), Value::from(n));
         }
     }
+    if gaps.dropped_attributes > 0 || gaps.dropped_events > 0 {
+        out.insert(
+            "dropped".to_owned(),
+            json!({"attributes": gaps.dropped_attributes, "events": gaps.dropped_events}),
+        );
+    }
+    let skipped = gaps.skipped_operations.iter();
+    let skipped = skipped.map(
+        |s| json!({"operation": s.operation, "spans": s.spans, "with_content": s.with_content}),
+    );
+    for (key, items) in [
+        ("skipped_operations", skipped.collect()),
+        ("calls", std::mem::take(&mut builder.calls.items)),
+        (
+            "tool_definitions",
+            std::mem::take(&mut builder.tool_definitions),
+        ),
+        ("structural_events", events.items),
+        ("structural_spans", spans.items),
+    ] {
+        if !items.is_empty() {
+            out.insert(key.to_owned(), Value::Array(items));
+        }
+    }
+    if let Some(window) = builder.window {
+        let mut range = Map::new();
+        insert_time(&mut range, "start", window.start);
+        insert_time(&mut range, "end", window.end);
+        out.insert("activity_window".to_owned(), Value::Object(range));
+    }
+    out
 }
 
 /// Rejects traces with more than one `gen_ai.conversation.id` (F6).
 fn resolve_conversation(spans: &[NormalizedSpan]) -> Result<Option<String>, OtelImportError> {
     let ids: BTreeSet<&str> = spans
         .iter()
-        .filter_map(|s| s.attr_str(semconv::CONVERSATION_ID))
+        .filter_map(|s| attr_str(s, semconv::CONVERSATION_ID))
         .collect();
     if ids.len() > 1 {
         return Err(OtelImportError::MultipleSessions(
@@ -547,181 +332,11 @@ fn resolve_conversation(spans: &[NormalizedSpan]) -> Result<Option<String>, Otel
     Ok(ids.into_iter().next().map(str::to_owned))
 }
 
-/// A span's validated timestamps.
-#[derive(Debug, Clone, Copy)]
-struct SpanTimes {
-    start: OffsetDateTime,
-    end: OffsetDateTime,
-    start_nanos: i128,
-}
-
-/// Validates a span's timestamps (OTEL-10). Never fabricates an instant.
-fn span_times(span: &NormalizedSpan) -> Result<SpanTimes, OtelImportError> {
-    let bad = |reason: String| OtelImportError::InvalidTimestamp {
-        span_id: span.span_id.clone(),
-        reason,
-    };
-    let check = |field: &str, value: IntLike| -> Result<(i128, OffsetDateTime), OtelImportError> {
-        let nanos = match value {
-            IntLike::Missing => return Err(bad(format!("{field} is missing"))),
-            IntLike::Invalid => return Err(bad(format!("{field} is not an integer"))),
-            IntLike::Valid(0) => return Err(bad(format!("{field} is 0 (unset)"))),
-            IntLike::Valid(n) if n < 0 => return Err(bad(format!("{field} is negative ({n})"))),
-            IntLike::Valid(n) => n,
-        };
-        let time = OffsetDateTime::from_unix_timestamp_nanos(nanos)
-            .map_err(|_| bad(format!("{field} is out of range ({nanos})")))?;
-        Ok((nanos, time))
-    };
-    let (start_nanos, start) = check("startTimeUnixNano", span.start)?;
-    let (end_nanos, end) = check("endTimeUnixNano", span.end)?;
-    if end_nanos < start_nanos {
-        return Err(bad(format!(
-            "endTimeUnixNano ({end_nanos}) is before startTimeUnixNano ({start_nanos})"
-        )));
-    }
-    Ok(SpanTimes {
-        start,
-        end,
-        start_nanos,
-    })
-}
-
-/// Number of ancestors of a span within the trace (cycle-safe).
-fn depth(span: &NormalizedSpan, parents: &HashMap<&str, &str>) -> usize {
-    let mut depth = 0;
-    let mut current = span.parent_span_id.as_str();
-    while !current.is_empty() && depth <= parents.len() {
-        depth += 1;
-        current = parents.get(current).copied().unwrap_or("");
-    }
-    depth
-}
-
-/// A recorded failure of a span (OTEL-5).
-struct Failure {
-    label: String,
-    message: Option<String>,
-}
-
-/// Detects a failed span: status ERROR, an `error.type` attribute, or an
-/// exception event.
-fn failure(span: &NormalizedSpan) -> Option<Failure> {
-    let exception = span
-        .events
-        .iter()
-        .find(|e| classify_event(&e.name) == GenAiEventClass::Exception);
-    let error_type = span.attr_str(semconv::ERROR_TYPE);
-    if !span.status.is_error && error_type.is_none() && exception.is_none() {
-        return None;
-    }
-    let exc_type = exception.and_then(|e| e.attr_str(semconv::EXCEPTION_TYPE));
-    let exc_message = exception.and_then(|e| e.attr_str(semconv::EXCEPTION_MESSAGE));
-    let label = error_type
-        .or(exc_type)
-        .unwrap_or(if span.status.is_error {
-            "span_status_error"
-        } else {
-            "exception"
-        })
-        .to_owned();
-    let message = span
-        .status
-        .message
-        .clone()
-        .or_else(|| exc_message.map(str::to_owned))
-        .or_else(|| error_type.map(str::to_owned));
-    Some(Failure { label, message })
-}
-
-/// Builds the request metadata envelope (no real input content).
-fn request_envelope(span: &NormalizedSpan) -> Vec<u8> {
-    let mut attrs = Map::new();
-    insert_str(&mut attrs, "model", span.attr_str(semconv::REQUEST_MODEL));
-    if let Some(temp) = span.attr_f64(semconv::REQUEST_TEMPERATURE) {
-        attrs.insert("temperature".to_owned(), json_double(temp));
-    }
-    insert_int(
-        &mut attrs,
-        "max_tokens",
-        span.attr_i64(semconv::REQUEST_MAX_TOKENS),
-    );
-    insert_int(
-        &mut attrs,
-        "input_tokens",
-        span.attr_i64(semconv::USAGE_INPUT_TOKENS),
-    );
-    insert_int(
-        &mut attrs,
-        "cache_read_input_tokens",
-        span.attr_i64(semconv::USAGE_CACHE_READ_INPUT_TOKENS),
-    );
-    insert_int(
-        &mut attrs,
-        "cache_creation_input_tokens",
-        span.attr_i64(semconv::USAGE_CACHE_CREATION_INPUT_TOKENS),
-    );
-    if let Some(crate::otlp::AnyValue::Bool(stream)) = span.attributes.get(semconv::REQUEST_STREAM)
-    {
-        attrs.insert("stream".to_owned(), Value::Bool(*stream));
-    }
-    if let Some(defs) = content_value(span.attributes.get(semconv::TOOL_DEFINITIONS)) {
-        attrs.insert("tool_definitions".to_owned(), defs);
-    }
-    metadata_envelope_bytes("request", attrs)
-}
-
-/// Builds the response metadata envelope (no real output content).
-fn response_envelope(span: &NormalizedSpan) -> Vec<u8> {
-    let mut attrs = Map::new();
-    insert_str(&mut attrs, "model", span.attr_str(semconv::RESPONSE_MODEL));
-    insert_int(
-        &mut attrs,
-        "output_tokens",
-        span.attr_i64(semconv::USAGE_OUTPUT_TOKENS),
-    );
-    insert_int(
-        &mut attrs,
-        "reasoning_output_tokens",
-        span.attr_i64(semconv::USAGE_REASONING_OUTPUT_TOKENS),
-    );
-    if let Some(reasons) = span.attr_array(semconv::FINISH_REASONS) {
-        let reasons: Vec<Value> = reasons
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| Value::String(s.to_owned())))
-            .collect();
-        attrs.insert("finish_reasons".to_owned(), Value::Array(reasons));
-    }
-    insert_str(
-        &mut attrs,
-        "response_id",
-        span.attr_str(semconv::RESPONSE_ID),
-    );
-    insert_str(
-        &mut attrs,
-        "output_type",
-        span.attr_str(semconv::OUTPUT_TYPE),
-    );
-    metadata_envelope_bytes("response", attrs)
-}
-
-fn insert_str(attrs: &mut Map<String, Value>, key: &str, value: Option<&str>) {
-    if let Some(v) = value {
-        attrs.insert(key.to_owned(), Value::String(v.to_owned()));
-    }
-}
-
-fn insert_int(attrs: &mut Map<String, Value>, key: &str, value: Option<i64>) {
-    if let Some(v) = value {
-        attrs.insert(key.to_owned(), Value::from(v));
-    }
-}
-
 /// First string value of `key` across spans.
 fn first_attr(spans: &[NormalizedSpan], key: &str) -> Option<String> {
     spans
         .iter()
-        .find_map(|s| s.attr_str(key))
+        .find_map(|s| attr_str(s, key))
         .map(str::to_owned)
 }
 
@@ -736,38 +351,26 @@ fn agent_identity(spans: &[NormalizedSpan]) -> Map<String, Value> {
         insert_str(
             &mut identity,
             name,
-            spans.iter().find_map(|s| s.attr_str(key)),
+            spans.iter().find_map(|s| attr_str(s, key)),
         );
     }
     identity
 }
 
-/// Non-legacy `gen_ai.*` events (e.g. `gen_ai.evaluation.result`) recorded as
-/// structural metadata, in span source order.
-fn structural_events(spans: &[NormalizedSpan]) -> Vec<Value> {
-    let mut out = Vec::new();
-    for span in spans {
-        for event in &span.events {
-            if classify_event(&event.name) == GenAiEventClass::StructuralMetadata {
-                let mut obj = Map::new();
-                obj.insert("span_id".to_owned(), Value::String(span.span_id.clone()));
-                obj.insert("name".to_owned(), Value::String(event.name.clone()));
-                obj.insert(
-                    "attributes".to_owned(),
-                    Value::Object(event.attributes_json()),
-                );
-                out.push(Value::Object(obj));
+/// The semconv version(s) declared by the `schemaUrl`s of the imported calls, or
+/// `"undeclared"`. This is the last path segment (`1.42.0`), except that the
+/// standalone GenAI conventions keep their family name
+/// (`semconv-genai-dev/0.1.0-dev`), because their version line restarted at 0.1.
+fn source_semconv<'a>(spans: impl Iterator<Item = &'a NormalizedSpan>) -> String {
+    let versions: BTreeSet<&str> = spans
+        .flat_map(|s| s.schema_urls.iter())
+        .map(|url| {
+            let url = url.trim_end_matches('/');
+            match url.split_once("/schemas/") {
+                Some((_, version)) if version.starts_with("semconv-genai") => version,
+                _ => url.rsplit('/').next().unwrap_or(url),
             }
-        }
-    }
-    out
-}
-
-/// The producer-declared semconv version(s) from `schemaUrl`s, or `"undeclared"`.
-fn source_semconv(schema_urls: &BTreeSet<String>) -> String {
-    let versions: BTreeSet<&str> = schema_urls
-        .iter()
-        .filter_map(|url| url.trim_end_matches('/').rsplit('/').next())
+        })
         .filter(|v| !v.is_empty())
         .collect();
     if versions.is_empty() {
@@ -779,16 +382,15 @@ fn source_semconv(schema_urls: &BTreeSet<String>) -> String {
 
 /// Which content forms supplied content (`+`-joined), or `"none"`.
 fn source_form(sources: ContentSources) -> String {
-    let mut forms = Vec::new();
-    if sources.attributes {
-        forms.push("structured_attributes");
-    }
-    if sources.details_event {
-        forms.push("inference_details_event");
-    }
-    if sources.legacy_events {
-        forms.push("legacy_events");
-    }
+    let forms: Vec<&str> = [
+        (sources.attributes, "structured_attributes"),
+        (sources.details_event, "inference_details_event"),
+        (sources.legacy_events, "legacy_events"),
+        (sources.log_records, "log_records"),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| present.then_some(name))
+    .collect();
     if forms.is_empty() {
         "none".to_owned()
     } else {

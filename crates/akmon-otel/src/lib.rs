@@ -2,19 +2,26 @@
 //!
 //! Supported input forms (see [`SEMCONV_VERSION`]):
 //!
-//! - the structured GenAI form (v1.37 through the v1.42.x
-//!   `semantic-conventions-genai` repository): `gen_ai.input.messages` /
+//! - the structured GenAI form (core v1.37 through the standalone
+//!   `semantic-conventions-genai` v0.1.0): `gen_ai.input.messages` /
 //!   `gen_ai.output.messages` / `gen_ai.system_instructions` as span attributes
 //!   (JSON strings or structured `arrayValue`/`kvlistValue`), or carried on a
-//!   `gen_ai.client.inference.operation.details` span event;
+//!   `gen_ai.client.inference.operation.details` event, which may be a span event
+//!   or an OTLP log record with the span's trace and span id;
 //! - the legacy (<= v1.36) message-event form (`gen_ai.system.message` /
 //!   `gen_ai.user.message` / `gen_ai.assistant.message` / `gen_ai.tool.message` /
 //!   `gen_ai.choice`), reduced to the *same* canonical role+parts JSON, so the
-//!   forms produce identical content-object hashes for identical content.
+//!   forms produce identical content-object hashes for identical content;
+//! - MCP `tools/call` spans, with or without a `gen_ai.operation.name`.
+//!
+//! The input is one OTLP/JSON document or several (JSON Lines), each holding
+//! `resourceSpans`, `resourceLogs` or both.
 //!
 //! Other current `gen_ai.*` events (for example `gen_ai.evaluation.result`) are
-//! recorded as structural metadata in the signed config object; only
-//! legacy-shaped message events that cannot be reduced are refused.
+//! recorded as structural metadata in the signed config object, and so are
+//! retrieval, memory and plan spans; only legacy-shaped message events that cannot
+//! be reduced are refused. Whatever the importer leaves out or finds incomplete is
+//! counted in the config object and in the [`ImportReport`].
 //!
 //! An import has two phases. [`plan_otel_import`] parses and fully validates the
 //! trace and pre-computes every event and object, with no side effects;
@@ -29,74 +36,38 @@
 
 #![warn(missing_docs)]
 
+mod builder;
+mod calls;
 mod canonical;
 mod content;
 mod error;
+mod json_text;
+mod legacy;
+mod logs;
 mod objects;
 mod otlp;
 mod plan;
+mod report;
 mod semconv;
+mod spans;
+mod structural;
+mod tools;
+mod value;
 
 pub use error::OtelImportError;
 pub use plan::{DEFAULT_MAX_TRACE_BYTES, ImportOptions, ImportPlan};
+pub use report::ImportReport;
 pub use semconv::{CaptureLevel, SEMCONV_VERSION};
+pub use structural::SkippedOperation;
 
 use akmon_journal::{
     AttemptRecord, EventKind, ObjectStore, RedbObjectStore, RedbSessionGraph, SessionGraph,
 };
-use plan::PlannedEvent;
+use builder::PlannedEvent;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
-
-/// Outcome of importing one OTLP/JSON GenAI trace into an AGEF session.
-#[derive(Debug, Clone)]
-pub struct ImportReport {
-    /// Identifier of the session the events were appended to.
-    pub session_id: Uuid,
-    /// Capture level recorded in the session (see [`CaptureLevel`]).
-    pub capture_level: CaptureLevel,
-    /// Number of provider-call events emitted.
-    pub provider_calls: u64,
-    /// Number of tool-call events emitted.
-    pub tool_calls: u64,
-    /// Number of provider/tool calls recorded as failed (span status ERROR,
-    /// `error.type`, or an exception event).
-    pub failed_calls: u64,
-    /// Number of user/assistant turn events emitted (with real content).
-    pub turns_emitted: u64,
-    /// Number of provider calls for which no assistant turn was emitted because
-    /// only metadata (no real output content) was available.
-    pub turns_suppressed_no_content: u64,
-    /// User messages present in an input history that were never emitted as a
-    /// `UserTurn` (history that does not extend the previous call's history).
-    pub user_messages_omitted: u64,
-    /// Non-text assistant parts (reasoning, uri, blob, file, ...) kept only in
-    /// the provider-call response object, not in the `AssistantTurn`.
-    pub non_text_parts_omitted: u64,
-    /// Byte-identical duplicate spans dropped (OTLP retry re-exports).
-    pub duplicate_spans_dropped: u64,
-    /// Spans that produced no event (non-GenAI spans, agent/workflow spans).
-    pub spans_skipped: u64,
-    /// Non-legacy `gen_ai.*` events recorded as structural metadata.
-    pub structural_events_recorded: u64,
-    /// Content slots filled with real captured content.
-    pub content_slots_real: u64,
-    /// Total content slots (request+response per provider call, input+output
-    /// per tool call).
-    pub content_slots_total: u64,
-    /// The semconv version this importer supports ([`SEMCONV_VERSION`]).
-    pub semconv_version: String,
-    /// The producer-declared semconv version(s) from `schemaUrl`, or
-    /// `"undeclared"`.
-    pub source_semconv: String,
-    /// Content forms found (`structured_attributes`, `inference_details_event`,
-    /// `legacy_events`, `+`-joined), or `"none"`.
-    pub source_form: String,
-    /// The imported trace id, when the spans carried one.
-    pub trace_id: Option<String>,
-}
 
 /// Parses and fully validates an OTLP/JSON GenAI trace without side effects.
 ///
@@ -182,6 +153,7 @@ impl ImportPlan {
             graph.append(kind)?;
         }
         let s = self.stats;
+        let gaps = self.gaps;
         Ok(ImportReport {
             session_id: graph.session_id(),
             capture_level: self.capture_level,
@@ -192,9 +164,22 @@ impl ImportPlan {
             turns_suppressed_no_content: s.turns_suppressed_no_content,
             user_messages_omitted: s.user_messages_omitted,
             non_text_parts_omitted: s.non_text_parts_omitted,
-            duplicate_spans_dropped: s.duplicate_spans_dropped,
-            spans_skipped: s.spans_skipped,
-            structural_events_recorded: s.structural_events_recorded,
+            duplicate_spans_dropped: gaps.duplicate_spans_dropped,
+            spans_skipped: gaps.spans_skipped,
+            skipped_operations: gaps.skipped_operations,
+            tool_spans_merged: s.tool_spans_merged,
+            unresolved_parent_spans: gaps.unresolved_parent_spans,
+            dropped_attributes: gaps.dropped_attributes,
+            dropped_events: gaps.dropped_events,
+            log_records_joined: gaps.log_records_joined,
+            unjoined_log_records: gaps.unjoined_log_records,
+            duplicate_log_records_dropped: gaps.duplicate_log_records_dropped,
+            structural_events_recorded: gaps.structural_events_recorded,
+            structural_spans_recorded: gaps.structural_spans_recorded,
+            config_entries_omitted: gaps.config_entries_omitted,
+            unparseable_content_slots: s.content_slots_unparseable,
+            referenced_content_slots: s.content_slots_referenced,
+            capture_lowered: gaps.capture_lowered,
             content_slots_real: s.content_slots_real,
             content_slots_total: s.content_slots_total,
             semconv_version: SEMCONV_VERSION.to_owned(),

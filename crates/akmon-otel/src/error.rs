@@ -7,7 +7,7 @@
 /// journal, so a refused trace never leaves a session behind (OTEL-8).
 #[derive(Debug, thiserror::Error)]
 pub enum OtelImportError {
-    /// The input bytes are not a well-formed OTLP/JSON `ExportTraceServiceRequest`.
+    /// The input is empty or holds a document that is not well-formed OTLP/JSON.
     #[error("otel trace parse error: {0}")]
     Parse(String),
     /// A legacy-shaped `gen_ai.<role>.message` span event was found that is not
@@ -53,7 +53,7 @@ pub enum OtelImportError {
     /// No span maps to a provider call or tool execution, so the session would
     /// carry no evidence.
     #[error(
-        "no recognised GenAI spans: none of the {spans} span(s) has a gen_ai.operation.name of chat, text_completion, generate_content, embeddings or execute_tool"
+        "no recognised GenAI spans: none of the {spans} span(s) is a model call (gen_ai.operation.name of chat, text_completion, generate_content, realtime_inference, fetch_response or embeddings) or a tool call (execute_tool, or an MCP tools/call)"
     )]
     NoGenAiSpans {
         /// Number of spans in the (selected) trace.
@@ -82,7 +82,7 @@ pub enum OtelImportError {
     /// An underlying journal/object-store/graph operation failed.
     #[error(transparent)]
     Journal(#[from] akmon_journal::JournalError),
-    /// The trace contains no spans to import.
+    /// The input contains no spans to import (log records alone are not enough).
     #[error("empty trace: no spans found in resourceSpans")]
     EmptyTrace,
 }

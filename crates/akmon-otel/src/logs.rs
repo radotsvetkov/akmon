@@ -1,0 +1,226 @@
+//! OTLP log records carrying GenAI events.
+//!
+//! Since the standalone GenAI conventions v0.1.0, message content and failures are
+//! emitted as log records (events) correlated with a span by trace and span id.
+//! The importer joins each record to its span and then treats it exactly like a
+//! span event of the same name.
+
+use crate::json_text::parse_lenient;
+use crate::otlp::{NormalizedEvent, NormalizedSpan, dropped_count, flatten, normalize_id};
+use crate::semconv::{self, GenAiEventClass, classify_event};
+use crate::value::{AnyValue, IntLike, KeyValue};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// One resource and its scoped log batches.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResourceLogs {
+    #[serde(default)]
+    scope_logs: Vec<ScopeLogs>,
+}
+
+/// One instrumentation scope and its log records.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeLogs {
+    #[serde(default)]
+    log_records: Vec<LogRecord>,
+}
+
+/// A single OTLP log record.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LogRecord {
+    #[serde(default)]
+    trace_id: String,
+    #[serde(default)]
+    span_id: String,
+    #[serde(default)]
+    time_unix_nano: IntLike,
+    #[serde(default)]
+    observed_time_unix_nano: IntLike,
+    #[serde(default)]
+    event_name: Option<String>,
+    #[serde(default)]
+    body: AnyValue,
+    #[serde(default)]
+    attributes: Vec<KeyValue>,
+    #[serde(default)]
+    dropped_attributes_count: IntLike,
+}
+
+/// A GenAI log record reduced to the span-event shape, with its join keys.
+#[derive(Debug)]
+pub(crate) struct NormalizedLog {
+    trace_id: String,
+    span_id: String,
+    time: IntLike,
+    observed: IntLike,
+    event: NormalizedEvent,
+}
+
+/// Result of joining log records to the selected spans.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct JoinStats {
+    /// Records attached to a span.
+    pub(crate) joined: u64,
+    /// GenAI records of the selected trace (or of no trace) without a span.
+    pub(crate) unjoined: u64,
+    /// Identical records dropped (export retries).
+    pub(crate) duplicates: u64,
+}
+
+/// Flattens the GenAI log records of one document into `out`, in source order.
+/// Records that are neither GenAI events nor exceptions are ignored.
+pub(crate) fn normalize_logs(batches: Vec<ResourceLogs>, out: &mut Vec<NormalizedLog>) {
+    out.extend(
+        batches
+            .into_iter()
+            .flat_map(|r| r.scope_logs)
+            .flat_map(|s| s.log_records)
+            .filter_map(normalize_log),
+    );
+}
+
+fn normalize_log(record: LogRecord) -> Option<NormalizedLog> {
+    let mut attributes = flatten(record.attributes);
+    let name = record
+        .event_name
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            attributes
+                .get("event.name")
+                .and_then(AnyValue::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    attributes.remove("event.name");
+    merge_body(&mut attributes, record.body, &name);
+    let carries_messages = [
+        semconv::SYSTEM_INSTRUCTIONS,
+        semconv::INPUT_MESSAGES,
+        semconv::OUTPUT_MESSAGES,
+    ]
+    .iter()
+    .any(|key| attributes.contains_key(*key));
+    let name = if name.is_empty() && carries_messages {
+        // Older collectors drop the event name; the attributes identify the event.
+        semconv::EVENT_INFERENCE_DETAILS.to_owned()
+    } else {
+        name
+    };
+    if classify_event(&name) == GenAiEventClass::NotGenAi {
+        return None;
+    }
+    Some(NormalizedLog {
+        trace_id: normalize_id(record.trace_id),
+        span_id: normalize_id(record.span_id),
+        time: record.time_unix_nano,
+        observed: record.observed_time_unix_nano,
+        event: NormalizedEvent {
+            name,
+            attributes,
+            dropped_attributes: dropped_count(record.dropped_attributes_count),
+            from_log: true,
+        },
+    })
+}
+
+/// Merges a log body into the event attributes. A map body (or a string holding a
+/// JSON object) supplies fields by name without overriding attributes; any other
+/// body is the message content of a legacy event, or is kept under `body`.
+fn merge_body(attributes: &mut BTreeMap<String, AnyValue>, body: AnyValue, name: &str) {
+    let fields: Vec<(String, AnyValue)> = match body {
+        AnyValue::Empty => return,
+        AnyValue::Kvlist(entries) => entries,
+        AnyValue::String(raw) => match parse_lenient(&raw) {
+            Some(Value::Object(object)) => object
+                .into_iter()
+                .map(|(k, v)| (k, AnyValue::from_json(v)))
+                .collect(),
+            _ => vec![(body_key(name).to_owned(), AnyValue::String(raw))],
+        },
+        other => vec![(body_key(name).to_owned(), other)],
+    };
+    for (key, value) in fields {
+        attributes.entry(key).or_insert(value);
+    }
+}
+
+fn body_key(name: &str) -> &'static str {
+    if classify_event(name) == GenAiEventClass::SupportedLegacy {
+        semconv::BODY_CONTENT
+    } else {
+        "body"
+    }
+}
+
+/// Identity of a log record for retry detection: span index, time, observed time,
+/// event name and attributes as JSON.
+type RetryKey = (usize, Option<i128>, Option<i128>, String, String);
+
+/// Attaches each log record to the span with the same trace and span id, after the
+/// span's own events and ordered by time when every record of the span has one.
+pub(crate) fn join_logs(
+    spans: &mut [NormalizedSpan],
+    logs: Vec<NormalizedLog>,
+    selected_trace: Option<&str>,
+) -> JoinStats {
+    let mut stats = JoinStats::default();
+    if logs.is_empty() {
+        return stats;
+    }
+    let index: HashMap<(String, String), usize> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.span_id.is_empty())
+        .map(|(i, s)| ((s.trace_id.clone(), s.span_id.clone()), i))
+        .collect();
+    let mut seen: HashSet<RetryKey> = HashSet::new();
+    let mut by_span: BTreeMap<usize, Vec<(Option<i128>, NormalizedEvent)>> = BTreeMap::new();
+    for log in logs {
+        let key = (log.trace_id, log.span_id);
+        let Some(&span) = index.get(&key) else {
+            let ours = key.0.is_empty()
+                || selected_trace.is_some_and(|t| t.eq_ignore_ascii_case(key.0.as_str()));
+            if ours && log.event.name.starts_with("gen_ai.") {
+                stats.unjoined += 1;
+            }
+            continue;
+        };
+        let (time, observed) = (stamp(log.time), stamp(log.observed));
+        // Only a timestamped record can be recognised as a retry; two equal
+        // messages without a timestamp may both be genuine.
+        if time.is_some() || observed.is_some() {
+            let attributes = Value::Object(log.event.attributes_json()).to_string();
+            if !seen.insert((span, time, observed, log.event.name.clone(), attributes)) {
+                stats.duplicates += 1;
+                continue;
+            }
+        }
+        stats.joined += 1;
+        by_span
+            .entry(span)
+            .or_default()
+            .push((time.or(observed), log.event));
+    }
+    for (span, mut events) in by_span {
+        if events.iter().all(|(time, _)| time.is_some()) {
+            events.sort_by_key(|(time, _)| *time);
+        }
+        if let Some(span) = spans.get_mut(span) {
+            span.events.extend(events.into_iter().map(|(_, e)| e));
+        }
+    }
+    stats
+}
+
+/// A usable timestamp (absent, malformed and zero mean "unknown").
+fn stamp(time: IntLike) -> Option<i128> {
+    match time {
+        IntLike::Valid(n) if n > 0 => Some(n),
+        _ => None,
+    }
+}

@@ -1,0 +1,214 @@
+//! Parsing of JSON carried inside string attributes without altering it.
+//!
+//! `serde_json` reads numbers through `i64`/`u64`/`f64`, so a 30-digit account
+//! number silently loses digits, and a repeated object key silently loses its
+//! first value. Evidence must not change that way, so both cases are detected
+//! here on the original text.
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+use std::fmt;
+
+/// Parses a JSON object or array exactly.
+///
+/// Returns `None`, so that the caller keeps the original string, for scalars, for
+/// invalid JSON, and for documents holding a number that does not survive parsing
+/// or a repeated object key.
+pub(crate) fn parse_exact(raw: &str) -> Option<Value> {
+    if !is_container(raw) {
+        return None;
+    }
+    let value = serde_json::from_str::<UniqueKeys>(raw).ok()?.0;
+    quote_inexact_numbers(raw).is_none().then_some(value)
+}
+
+/// Parses any JSON document, keeping a number that would lose precision as a
+/// string with its original digits. Returns `None` for invalid JSON.
+pub(crate) fn parse_lenient(raw: &str) -> Option<Value> {
+    serde_json::from_str::<IgnoredAny>(raw).ok()?;
+    match quote_inexact_numbers(raw) {
+        Some(quoted) => serde_json::from_str(&quoted).ok(),
+        None => serde_json::from_str(raw).ok(),
+    }
+}
+
+/// True when the text looks like a cut-off JSON structure: it opens one but is not
+/// valid JSON.
+pub(crate) fn looks_cut_off(raw: &str) -> bool {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).take(2).collect();
+    (compact == "[{" || compact == "{\"") && serde_json::from_str::<IgnoredAny>(raw).is_err()
+}
+
+fn is_container(raw: &str) -> bool {
+    raw.trim_start().starts_with(['{', '['])
+}
+
+/// Quotes every number of a valid JSON text that parsing would alter; `None` when
+/// all numbers are exact.
+fn quote_inexact_numbers(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    let mut in_string = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+        } else if b == b'-' || b.is_ascii_digit() {
+            let len = bytes
+                .iter()
+                .skip(i)
+                .take_while(|c| c.is_ascii_digit() || b"+-.eE".contains(c))
+                .count();
+            let end = i + len;
+            let token = raw.get(i..end).unwrap_or_default();
+            if !is_exact(token) {
+                out.push_str(raw.get(copied..i).unwrap_or_default());
+                out.push('"');
+                out.push_str(token);
+                out.push('"');
+                copied = end;
+            }
+            i = end;
+        } else {
+            in_string = b == b'"';
+            i += 1;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(raw.get(copied..).unwrap_or_default());
+    Some(out)
+}
+
+/// True when the number keeps its decimal value through `serde_json`.
+fn is_exact(token: &str) -> bool {
+    let Ok(Value::Number(parsed)) = serde_json::from_str::<Value>(token) else {
+        return false;
+    };
+    let original = decimal(token);
+    original.is_some() && original == decimal(&parsed.to_string())
+}
+
+/// A decimal number as (negative, significant digits, power of ten).
+fn decimal(text: &str) -> Option<(bool, String, i64)> {
+    let (negative, text) = text
+        .strip_prefix('-')
+        .map_or((false, text), |rest| (true, rest));
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let shift = i64::try_from(digits.len() - significant.len()).ok()?;
+    let exponent = exponent
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(shift)?;
+    Some((negative, significant.to_owned(), exponent))
+}
+
+/// A JSON value whose objects have no repeated keys.
+struct UniqueKeys(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = UniqueKeys;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(Value::Null))
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(Value::Bool(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(Value::from(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(Value::from(v)))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(Value::from(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys(Value::String(v.to_owned())))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueKeys, A::Error> {
+                let mut items = Vec::new();
+                while let Some(UniqueKeys(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(UniqueKeys(Value::Array(items)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UniqueKeys, A::Error> {
+                let mut object = Map::new();
+                while let Some((key, UniqueKeys(value))) = map.next_entry::<String, UniqueKeys>()? {
+                    if object.insert(key, value).is_some() {
+                        return Err(de::Error::custom("repeated object key"));
+                    }
+                }
+                Ok(UniqueKeys(Value::Object(object)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exact_parsing_refuses_anything_it_would_alter() {
+        assert_eq!(
+            parse_exact(r#"{"a":1,"b":[1.5,-2e3,0.10]}"#),
+            Some(json!({"a":1,"b":[1.5,-2000.0,0.1]}))
+        );
+        for raw in [
+            "1.10",
+            "57",
+            "true",
+            "rainy",
+            r#"{"account":123456789012345678901234567890}"#,
+            r#"[0.12345678901234567890123]"#,
+            r#"{"a":1e999}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"cut":"#,
+        ] {
+            assert_eq!(parse_exact(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn lenient_parsing_keeps_the_digits_of_inexact_numbers() {
+        assert_eq!(
+            parse_lenient(r#"[{"n":123456789012345678901234567890,"s":"1e999 \" 12","k":2}]"#),
+            Some(json!([{"n":"123456789012345678901234567890","s":"1e999 \" 12","k":2}]))
+        );
+        assert_eq!(parse_lenient(r#"[{"role": "us"#), None);
+    }
+
+    #[test]
+    fn cut_off_json_is_recognised() {
+        assert!(looks_cut_off(r#" [ {"type":"te"#));
+        assert!(!looks_cut_off("[INST] be terse"));
+        assert!(!looks_cut_off(r#"[{"type":"text"}]"#));
+    }
+}
