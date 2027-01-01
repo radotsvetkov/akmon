@@ -22,6 +22,7 @@ pub fn project_hash_for_root(root: &Path) -> String {
 /// Execution context: sandbox path rules and the active policy engine (for future pre-flight checks).
 ///
 /// Tools interact only through methods on this type; internals are not exposed.
+#[derive(Clone)]
 pub struct ToolContext {
     sandbox: Sandbox,
     policy: Arc<PolicyEngine>,

@@ -106,13 +106,59 @@ struct SearchRun {
     pattern: String,
     results: Vec<JsonValue>,
     truncated: bool,
+    /// Files not searched because policy denies them or they hold secrets by convention.
+    files_skipped: usize,
 }
 
+/// `.env`, `.env.local`, ... but not the placeholder files that are meant to be committed.
+fn is_env_secret_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let Some(rest) = name.strip_prefix(".env") else {
+        return false;
+    };
+    (rest.is_empty() || rest.starts_with('.'))
+        && !matches!(rest, ".example" | ".sample" | ".template" | ".dist")
+}
+
+/// Decides which files below an approved search root may be opened.
+///
+/// The session's policy check covers only the search root, so every file is checked here.
+struct FileGate {
+    /// Same sandbox and policy as the call.
+    ctx: ToolContext,
+    /// Search root as given by the caller. Rules are checked against this spelling as well as the
+    /// resolved one, like the session does for `read_file`.
+    requested: PathBuf,
+}
+
+impl FileGate {
+    /// Whether `path` (reached as `below` under the search root) may be searched.
+    fn allows(&self, path: &Path, below: &Path) -> bool {
+        if self.ctx.has_configured_policy() {
+            let requested = if below.as_os_str().is_empty() {
+                self.requested.clone()
+            } else {
+                self.requested.join(below)
+            };
+            !self.ctx.policy_denies_read(path) && !self.ctx.policy_denies_read(&requested)
+        } else {
+            // No rules to consult: the approval covered the directory, not the secrets in it. A
+            // file named explicitly is what was approved.
+            below.as_os_str().is_empty() || !is_env_secret_file(path)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_search(
     pattern_str: &str,
     case_sensitive: bool,
     start: PathBuf,
     sandbox_root: PathBuf,
+    gate: &FileGate,
     file_glob: Option<GlobPattern>,
     max_results: usize,
     max_file_size_bytes: usize,
@@ -127,7 +173,15 @@ fn run_search(
     let mut results: Vec<JsonValue> = Vec::new();
     let mut truncated = false;
 
-    'walk: for entry in WalkDir::new(&start).follow_links(false) {
+    let mut files_skipped = 0usize;
+
+    // `.git` is skipped unless the search starts inside it: it holds credentials and object data,
+    // never project text.
+    let walk = WalkDir::new(&start)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().eq_ignore_ascii_case(".git"));
+    'walk: for entry in walk {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -140,18 +194,23 @@ fn run_search(
             continue;
         }
 
+        if let Some(ref g) = file_glob
+            && !file_name_matches(g, path)
+        {
+            continue;
+        }
+
+        if !gate.allows(path, path.strip_prefix(&start).unwrap_or(path)) {
+            files_skipped += 1;
+            continue;
+        }
+
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(_) => continue,
         };
         let len = meta.len() as usize;
         if len > max_file_size_bytes {
-            continue;
-        }
-
-        if let Some(ref g) = file_glob
-            && !file_name_matches(g, path)
-        {
             continue;
         }
 
@@ -212,6 +271,7 @@ fn run_search(
         pattern: pattern_str.to_string(),
         results,
         truncated,
+        files_skipped,
     })
 }
 
@@ -223,7 +283,7 @@ impl Tool for SearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search for a pattern in files within the project sandbox. Use this to find function definitions, variable names, imports, or any text pattern. Always search before editing. On success, the JSON field total_matches is the number of result rows returned in this response (same as the length of results), not necessarily the total count of matches in the codebase; when truncated is true, more matches may exist beyond the limit."
+        "Search for a pattern in files within the project sandbox. Use this to find function definitions, variable names, imports, or any text pattern. Always search before editing. On success, the JSON field total_matches is the number of result rows returned in this response (same as the length of results), not necessarily the total count of matches in the codebase; when truncated is true, more matches may exist beyond the limit. files_skipped counts files that were not searched because policy denies reading them or because they are .env files."
     }
 
     fn required_permissions(&self) -> &[Permission] {
@@ -318,6 +378,10 @@ impl Tool for SearchTool {
         let pattern_owned = pattern_str.to_string();
         let max_results = self.max_results;
         let max_file_size = self.max_file_size_bytes;
+        let gate = FileGate {
+            ctx: ctx.clone(),
+            requested: PathBuf::from(path_str),
+        };
 
         let outcome = tokio::task::spawn_blocking(move || {
             run_search(
@@ -325,6 +389,7 @@ impl Tool for SearchTool {
                 case_sensitive,
                 start,
                 sandbox_root,
+                &gate,
                 file_glob,
                 max_results,
                 max_file_size,
@@ -351,12 +416,15 @@ impl Tool for SearchTool {
         // total_matches = number of rows in `results` for this response; when `truncated` is true,
         // more matches may exist in the project than this count.
         let total_matches = run.results.len();
-        let payload = json!({
+        let mut payload = json!({
             "pattern": run.pattern,
             "total_matches": total_matches,
             "truncated": run.truncated,
             "results": run.results,
         });
+        if run.files_skipped > 0 {
+            payload["files_skipped"] = json!(run.files_skipped);
+        }
 
         match serde_json::to_string(&payload) {
             Ok(content) => ToolOutput::Success { content },
@@ -499,5 +567,98 @@ mod tests {
         assert_eq!(v["total_matches"], 1);
         let file = v["results"][0]["file"].as_str().expect("file path");
         assert!(file.contains("ok.txt"));
+    }
+
+    fn configured_ctx(dir: &std::path::Path, allow: &[&str], deny: &[&str]) -> ToolContext {
+        let mut policy = akmon_core::PolicyConfig::default();
+        policy.filesystem.read.allow = allow.iter().map(ToString::to_string).collect();
+        policy.filesystem.read.deny = deny.iter().map(ToString::to_string).collect();
+        ToolContext::new(
+            akmon_core::Sandbox::new(dir),
+            Arc::new(PolicyEngine::new(akmon_core::PolicyEngineMode::Configured(
+                policy,
+            ))),
+        )
+    }
+
+    async fn search(ctx: &ToolContext, path: &str) -> JsonValue {
+        let out = SearchTool::new()
+            .execute(json!({"pattern": "KEY", "path": path}), ctx)
+            .await;
+        let ToolOutput::Success { content } = out else {
+            panic!("expected success: {out:?}");
+        };
+        serde_json::from_str(&content).expect("json")
+    }
+
+    fn files(v: &JsonValue) -> Vec<&str> {
+        let mut files: Vec<&str> = v["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .filter_map(|r| r["file"].as_str())
+            .collect();
+        files.sort_unstable();
+        files
+    }
+
+    fn secret_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tmp");
+        for (path, text) in [
+            (".env", "API_KEY=hunter2\n"),
+            ("src/.env.local", "KEY=hunter2\n"),
+            ("src/.ENV", "KEY=hunter2\n"),
+            (".env.example", "KEY=\n"),
+            (".git/config", "KEY=hunter2\n"),
+            ("src/a.rs", "// KEY\n"),
+            ("private/b.txt", "KEY=hunter2\n"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn configured_read_denies_apply_to_every_file() {
+        let dir = secret_tree();
+        let ctx = configured_ctx(dir.path(), &["**"], &[".git/**", "**/.env*", "private/**"]);
+        for path in [".", "src", ".env", ".git", "private"] {
+            let v = search(&ctx, path).await;
+            assert!(!v.to_string().contains("hunter2"), "{path}: {v}");
+            assert!(v["files_skipped"].as_u64() > Some(0), "{path}: {v}");
+        }
+        assert_eq!(files(&search(&ctx, ".").await), ["src/a.rs"]);
+    }
+
+    #[tokio::test]
+    async fn configured_allow_list_limits_nested_files() {
+        let dir = secret_tree();
+        let ctx = configured_ctx(dir.path(), &[".", "src/*.rs"], &[]);
+        assert_eq!(files(&search(&ctx, ".").await), ["src/a.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_rules_cover_both_spellings_of_a_linked_root() {
+        let dir = secret_tree();
+        std::os::unix::fs::symlink("private", dir.path().join("link")).expect("symlink");
+        for deny in ["private/**", "link/**"] {
+            let ctx = configured_ctx(dir.path(), &["**"], &[deny]);
+            let v = search(&ctx, "link").await;
+            assert!(files(&v).is_empty(), "{deny}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_rules_git_and_env_files_are_skipped_unless_named() {
+        let dir = secret_tree();
+        let ctx = ctx(dir.path());
+        let v = search(&ctx, ".").await;
+        assert_eq!(files(&v), [".env.example", "private/b.txt", "src/a.rs"]);
+        assert!(v["files_skipped"].as_u64() >= Some(2), "{v}");
+        assert_eq!(files(&search(&ctx, ".env").await), [".env"]);
+        assert_eq!(files(&search(&ctx, ".git").await), [".git/config"]);
     }
 }
