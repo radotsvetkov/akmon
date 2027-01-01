@@ -1251,8 +1251,8 @@ fn emit_session_start<RS: ObjectStore, RG: SessionGraph>(
     let failed = |err: String| ReplayError::SessionRunFailed {
         reason: format!("start replay session: {err}"),
     };
-    let mut config_bytes = Vec::new();
-    ciborium::ser::into_writer(config, &mut config_bytes).map_err(|e| failed(e.to_string()))?;
+    let config_bytes =
+        akmon_query::native_session_config_cbor(config).map_err(|e| failed(e.to_string()))?;
     let put = |bytes: &[u8]| journal.store.put(bytes).map_err(|e| failed(e.to_string()));
     let kind = EventKind::SessionStart {
         cwd_hash: put(source_cwd.to_string_lossy().as_bytes())?,

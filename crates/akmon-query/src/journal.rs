@@ -166,6 +166,26 @@ fn journal_err(e: JournalError) -> AgentError {
     }
 }
 
+/// Key of a `SessionStart` config object that marks the session as captured natively by Akmon, with
+/// the value `true`.
+///
+/// Same key as `akmon_bundle::NATIVE_CONFIG_MARKER`, which readers use to tell a native capture from
+/// an import. Objects written up to 3.0.0 do not have it.
+pub const NATIVE_CONFIG_MARKER: &str = "akmon_native_config";
+
+/// Encodes `config` as the config object of a natively captured session: a canonical CBOR map of its
+/// fields plus [`NATIVE_CONFIG_MARKER`]. It still decodes as an [`AgentConfig`].
+pub fn native_session_config_cbor(config: &AgentConfig) -> Result<Vec<u8>, AgentError> {
+    let failed = |message: String| AgentError::SessionFailed { message };
+    let encoded = ciborium::Value::serialized(config)
+        .map_err(|e| failed(format!("session config CBOR: {e}")))?;
+    let ciborium::Value::Map(mut entries) = encoded else {
+        return Err(failed("session config is not a CBOR map".into()));
+    };
+    entries.push((NATIVE_CONFIG_MARKER.into(), true.into()));
+    canonical_cbor_bytes(&ciborium::Value::Map(entries))
+}
+
 /// Writes [`SessionStart`](EventKind::SessionStart) evidence objects and appends the event.
 pub(crate) fn emit_session_start<S, G>(
     journal: &JournalHandle<S, G>,
@@ -180,7 +200,7 @@ where
     })?;
     let cwd_bytes = cwd.to_string_lossy().as_bytes().to_vec();
     let cwd_hash = journal.store.put(&cwd_bytes).map_err(journal_err)?;
-    let config_bytes = canonical_cbor_bytes(config)?;
+    let config_bytes = native_session_config_cbor(config)?;
     let config_hash = journal.store.put(&config_bytes).map_err(journal_err)?;
     let mut guard = journal
         .graph
@@ -374,5 +394,24 @@ mod journal_contains_session_tests {
         .unwrap();
         drop(open_or_resume_journal_in(&dir, Uuid::new_v4(), false).unwrap());
         assert_eq!((mode(&dir), mode(&journal_db_path(&dir))), (0o700, 0o600));
+    }
+
+    #[test]
+    fn native_config_is_marked_recognised_and_still_an_agent_config() {
+        assert_eq!(NATIVE_CONFIG_MARKER, akmon_bundle::NATIVE_CONFIG_MARKER);
+        let config = AgentConfig {
+            max_iterations: 7,
+            max_budget_usd: Some(1.5),
+            ..AgentConfig::default()
+        };
+        let bytes = native_session_config_cbor(&config).expect("encode");
+        assert!(akmon_bundle::is_native_config(&bytes));
+        let value: ciborium::Value = ciborium::de::from_reader(bytes.as_slice()).expect("cbor");
+        let marker = (NATIVE_CONFIG_MARKER.into(), true.into());
+        assert!(value.as_map().expect("map").contains(&marker));
+        let decoded: AgentConfig = ciborium::de::from_reader(bytes.as_slice()).expect("config");
+        assert_eq!(decoded.max_iterations, 7);
+        assert_eq!(decoded.max_budget_usd, Some(1.5));
+        assert_eq!(decoded.session_id, config.session_id);
     }
 }

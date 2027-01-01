@@ -27,5 +27,6 @@ tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+akmon-bundle = { path = "../akmon-bundle" }
 akmon-journal = { path = "../akmon-journal", features = ["test-utils"] }
 tempfile = "3"
