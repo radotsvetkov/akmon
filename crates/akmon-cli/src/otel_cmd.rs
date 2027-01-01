@@ -1,7 +1,7 @@
 //! `akmon otel` — import OpenTelemetry GenAI traces into AGEF sessions (Item 9.1).
 //!
 //! `akmon otel import` ingests an OTLP/JSON OpenTelemetry GenAI trace (structured
-//! semconv v1.37 .. v1.42.x form, or the legacy <= v1.36 message events) into a
+//! semconv v1.37 to GenAI v0.1.0 form, or the legacy <= v1.36 message events) into a
 //! fresh AGEF session in the local journal, so the producer-agnostic result
 //! composes with `akmon bundle export` / `sign` / `verify` and the standalone
 //! `agef-verify` tool.
@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use akmon_bundle::sanitize_display;
 use akmon_journal::{HashAlgorithm, RedbObjectStore, RedbSessionGraph};
 use akmon_otel::{
     CaptureLevel, DEFAULT_MAX_TRACE_BYTES, ImportOptions, ImportReport, OtelImportError,
-    plan_otel_import, read_trace_file,
+    SkippedOperation, plan_otel_import, read_trace_file,
 };
 use akmon_query::{default_journal_dir, journal_db_path};
 use clap::{Args, Subcommand, ValueEnum};
@@ -46,16 +47,19 @@ pub enum OtelCommands {
     /// Import an OTLP/JSON OpenTelemetry GenAI trace into a new AGEF session.
     #[command(
         long_about = "Import an OTLP/JSON OpenTelemetry GenAI trace into a new AGEF session.\n\n\
-Parses a single OTLP `ExportTraceServiceRequest` JSON document carrying GenAI spans in the \
-structured semconv form (v1.37 through the v1.42.x semantic-conventions-genai repository: \
+Parses OTLP/JSON carrying GenAI spans: one `ExportTraceServiceRequest` document, or JSON Lines \
+with one document per line as the Collector file exporter writes them. Documents may also hold \
+`resourceLogs`; GenAI log records are joined to their span by trace id and span id. Supported are \
+the structured semconv form (core v1.37 through the standalone GenAI conventions v0.1.0: \
 `gen_ai.input.messages` / `gen_ai.output.messages` / `gen_ai.system_instructions` as span \
-attributes or on a `gen_ai.client.inference.operation.details` event) or the supported legacy \
-(<= v1.36) message-event form (`gen_ai.system.message` / `gen_ai.user.message` / \
-`gen_ai.assistant.message` / `gen_ai.tool.message` / `gen_ai.choice`, reduced to the same \
-structured content). Other current gen_ai.* events (e.g. `gen_ai.evaluation.result`) are \
-recorded as structural metadata. Spans are mapped onto AGEF events in a deterministic order and \
-appended to a fresh session in the local journal. The trace is fully validated before anything \
-is written, so a refused trace leaves no session behind.\n\n\
+attributes or on a `gen_ai.client.inference.operation.details` event) and the legacy (<= v1.36) \
+message events (`gen_ai.system.message` / `gen_ai.user.message` / `gen_ai.assistant.message` / \
+`gen_ai.tool.message` / `gen_ai.choice`, reduced to the same structured content). MCP tools/call \
+spans are tool calls; nested spans of one tool call become one call that lists every span id. \
+Retrieval, memory and plan spans, and other current gen_ai.* events (e.g. \
+`gen_ai.evaluation.result`), are recorded as structural metadata. Spans are mapped onto AGEF \
+events in a deterministic order and appended to a fresh session in the local journal. The trace \
+is fully validated before anything is written, so a refused trace leaves no session behind.\n\n\
 The produced session is a valid AGEF merkle chain:\n\
   akmon otel import trace.json --journal ./j\n\
   akmon bundle export <session-id> --journal ./j --output session.akmon\n\
@@ -64,19 +68,24 @@ The produced session is a valid AGEF merkle chain:\n\
 Capture-level honesty: GenAI message/tool content is opt-in in the OpenTelemetry conventions. \
 The capture level counts the content slots actually emitted (request and response of every \
 provider call, input and output of every tool call): capture_level=full when every slot holds \
-real captured content, partial when only some do, structural when none do (metadata only). It \
-is baked into the signed session head.\n\n\
+real captured content, partial when only some do, structural when none do (metadata only). \
+Truncated message JSON and content that is only referenced by URI never count as captured, and \
+full is lowered to partial when the trace itself shows that content is missing. The level is \
+baked into the signed session head. Everything skipped or incomplete (skipped operations, parent \
+spans missing from the input, dropped data, unmatched log records) is printed and recorded in \
+the signed session config.\n\n\
 Input rules: one trace per import (use --trace-id when the file holds several); byte-identical \
 duplicate spans are dropped, differing duplicates are refused; GenAI spans must carry valid \
-start/end timestamps; a trace with no chat/text_completion/generate_content/embeddings/\
-execute_tool span is refused; span status ERROR, error.type or an exception event records the \
-call as failed.\n\n\
+start/end timestamps; a trace with no model call (chat, text_completion, generate_content, \
+realtime_inference, fetch_response, embeddings) and no tool call is refused; span status ERROR, \
+error.type or an exception event records the call as failed. A tool argument or result given as \
+plain text that an SDK length limit cut off cannot be told apart from a complete one.\n\n\
 Output: in human mode the new session id is printed alone on stdout (details on stderr), so \
 `sid=$(akmon otel import trace.json)` works.\n\n\
 Examples:\n\
   akmon otel import trace.json\n\
   akmon otel import trace.json --journal ~/audit/journal\n\
-  akmon otel import batch.json --trace-id 4bf92f3577b34da6a3ce929d0e0e4736\n\
+  akmon otel import collector-output.jsonl --trace-id 4bf92f3577b34da6a3ce929d0e0e4736\n\
   akmon otel import trace.json --format json\n\n\
 Exit codes:\n\
   0 — trace imported successfully\n\
@@ -90,7 +99,7 @@ traces/sessions, duplicate span ids, no GenAI spans, invalid timestamps, empty t
 /// Arguments for `akmon otel import`.
 #[derive(Args, Debug, Clone)]
 pub struct OtelImportArgs {
-    /// Path to the OTLP/JSON OpenTelemetry GenAI trace file to import.
+    /// Path to the OTLP/JSON (or JSON Lines) OpenTelemetry GenAI trace file to import.
     pub(crate) trace: PathBuf,
     /// Path to the journal directory.
     ///
@@ -136,10 +145,52 @@ pub struct OtelImportReportV1 {
     user_messages_omitted: u64,
     /// Non-text assistant parts kept only in the provider response object.
     non_text_parts_omitted: u64,
-    /// Byte-identical duplicate spans dropped.
+    /// Identical duplicate spans dropped.
     duplicate_spans_dropped: u64,
     /// Spans that produced no event.
     spans_skipped: u64,
+    /// Skipped GenAI spans by operation, and how many of them carried content.
+    #[serde(default)]
+    skipped_operations: Vec<SkippedOperation>,
+    /// Tool spans folded into the tool call of an enclosing span.
+    #[serde(default)]
+    tool_spans_merged: u64,
+    /// Spans whose parent span is not in the input.
+    #[serde(default)]
+    unresolved_parent_spans: u64,
+    /// Attributes the producer reported as dropped.
+    #[serde(default)]
+    dropped_attributes: u64,
+    /// Events the producer reported as dropped.
+    #[serde(default)]
+    dropped_events: u64,
+    /// GenAI log records joined to a span.
+    #[serde(default)]
+    log_records_joined: u64,
+    /// GenAI log records that matched no span of the trace.
+    #[serde(default)]
+    unjoined_log_records: u64,
+    /// Identical duplicate log records dropped.
+    #[serde(default)]
+    duplicate_log_records_dropped: u64,
+    /// Content that was present but unparseable or truncated.
+    #[serde(default)]
+    unparseable_content_slots: u64,
+    /// Content slots for which the trace holds only a URI.
+    #[serde(default)]
+    referenced_content_slots: u64,
+    /// True when the level was lowered from full to partial.
+    #[serde(default)]
+    capture_lowered: bool,
+    /// Retrieval, memory and plan spans recorded with their attributes.
+    #[serde(default)]
+    structural_spans_recorded: u64,
+    /// Metadata entries over the recording limits.
+    #[serde(default)]
+    config_entries_omitted: u64,
+    /// The same account as sentences, as printed on stderr.
+    #[serde(default)]
+    notices: Vec<String>,
     /// Non-legacy gen_ai.* events recorded as structural metadata.
     structural_events_recorded: u64,
     /// The semconv version this importer supports.
@@ -213,6 +264,8 @@ pub(crate) struct OtelImportOutcome {
 /// Shared by `akmon otel import` and other commands (e.g. `akmon seal`). The
 /// trace is read under `options.max_bytes` and validated before the journal
 /// directory, store or session are created, so a refused trace writes nothing.
+/// Everything that makes the session less complete than the trace suggests is
+/// printed on stderr, so no caller can seal a cut-off trace without a warning.
 pub(crate) fn import_trace_into_journal(
     trace: &Path,
     journal: Option<PathBuf>,
@@ -271,6 +324,9 @@ pub(crate) fn import_trace_into_journal(
         )
     })?;
     let report = plan.emit(store.as_ref(), &mut graph)?;
+    for notice in report.notices() {
+        eprintln!("akmon: warning: {}", sanitize_display(&notice));
+    }
     Ok(OtelImportOutcome {
         report,
         journal_dir,
@@ -344,6 +400,7 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
     let next = next_command(&sid, &journal_path);
 
     if json {
+        let notices = report.notices();
         let body = OtelImportReportV1 {
             akmon_version: env!("CARGO_PKG_VERSION").to_owned(),
             session_id: sid,
@@ -359,6 +416,20 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
             non_text_parts_omitted: report.non_text_parts_omitted,
             duplicate_spans_dropped: report.duplicate_spans_dropped,
             spans_skipped: report.spans_skipped,
+            skipped_operations: report.skipped_operations,
+            tool_spans_merged: report.tool_spans_merged,
+            unresolved_parent_spans: report.unresolved_parent_spans,
+            dropped_attributes: report.dropped_attributes,
+            dropped_events: report.dropped_events,
+            log_records_joined: report.log_records_joined,
+            unjoined_log_records: report.unjoined_log_records,
+            duplicate_log_records_dropped: report.duplicate_log_records_dropped,
+            unparseable_content_slots: report.unparseable_content_slots,
+            referenced_content_slots: report.referenced_content_slots,
+            capture_lowered: report.capture_lowered,
+            structural_spans_recorded: report.structural_spans_recorded,
+            config_entries_omitted: report.config_entries_omitted,
+            notices,
             structural_events_recorded: report.structural_events_recorded,
             semconv_version: report.semconv_version,
             source_semconv: report.source_semconv,
@@ -384,12 +455,12 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
         report.content_slots_total
     );
     match report.capture_level {
-        CaptureLevel::Structural => eprintln!(
-            "    note: metadata only; message content was NOT captured by the source telemetry"
-        ),
-        CaptureLevel::Partial => eprintln!(
-            "    note: some provider/tool calls carry only metadata; content was partially captured"
-        ),
+        CaptureLevel::Structural => {
+            eprintln!("    note: metadata only; no message content was imported");
+        }
+        CaptureLevel::Partial => {
+            eprintln!("    note: some of the content is missing; content was partially imported");
+        }
         CaptureLevel::Full => {}
     }
     eprintln!(
@@ -406,6 +477,21 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
             report.duplicate_spans_dropped
         );
     }
+    if report.tool_spans_merged > 0 {
+        eprintln!(
+            "  tool spans merged into an enclosing call: {}",
+            report.tool_spans_merged
+        );
+    }
+    if report.log_records_joined > 0 {
+        eprintln!("  log records joined: {}", report.log_records_joined);
+    }
+    if report.structural_spans_recorded > 0 {
+        eprintln!(
+            "  retrieval/memory/plan spans recorded as metadata: {}",
+            report.structural_spans_recorded
+        );
+    }
     if report.structural_events_recorded > 0 {
         eprintln!(
             "  gen_ai events recorded as metadata: {}",
@@ -414,7 +500,9 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
     }
     eprintln!(
         "  semconv: source {} ({}), importer supports {}",
-        report.source_semconv, report.source_form, report.semconv_version
+        sanitize_display(&report.source_semconv),
+        report.source_form,
+        report.semconv_version
     );
     eprintln!("  journal: {journal_path}");
     eprintln!("  session id: {sid}");
