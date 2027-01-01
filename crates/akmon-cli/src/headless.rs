@@ -18,17 +18,19 @@ use akmon_query::{
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 
+use crate::agent_setup::{
+    build_tool_registry, exit_early_config_error, exit_resume_session_error,
+    load_user_global_config, merged_cli_model, merged_mcp_server_configs, planner_model_for_tui,
+    register_mcp_tools, resolve_audit_log_path, resolve_llm, resolve_resume_session_id,
+    sandbox_for_cli, seed_project_dot_akmon_if_applicable,
+};
+use crate::cli_args::{Cli, OutputFormat};
+use crate::project_root::load_akmon_md;
 use crate::run_report::{
     RunTotals, UnattendedDenial, build_run_report, exit_code_for_agent_error, print_run_report,
     write_evidence_artifact,
 };
-use crate::{
-    Cli, OutputFormat, build_tool_registry, exit_early_config_error, exit_resume_session_error,
-    load_akmon_md, load_user_global_config, merged_cli_model, merged_mcp_server_configs,
-    planner_model_for_tui, policy_cmd, register_mcp_tools, resolve_audit_log_path, resolve_llm,
-    resolve_resume_session_id, sandbox_for_cli, seed_project_dot_akmon_if_applicable,
-    session_index, session_transcript,
-};
+use crate::{policy_cmd, session_index, session_transcript};
 
 /// Everything the sessions of one headless invocation share.
 struct HeadlessContext<'a> {

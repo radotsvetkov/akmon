@@ -16,7 +16,8 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{Cli, provider_resolution_for_cli};
+use crate::agent_setup::provider_resolution_for_cli;
+use crate::cli_args::Cli;
 
 /// Aggregated token counters for `--output json` (Anthropic cache fields are zero when unused).
 #[derive(Debug, Serialize)]
