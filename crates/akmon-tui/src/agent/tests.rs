@@ -386,6 +386,63 @@ fn the_ui_records_the_last_session_at_the_end_of_a_turn_or_when_left_inside_one(
     );
 }
 
+/// Session ids found in the audit log at `path`.
+fn audited_sessions(path: &Path) -> Vec<String> {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let mut ids: Vec<String> = raw
+        .lines()
+        .filter_map(|line| {
+            let record: serde_json::Value = serde_json::from_str(line).expect("audit record");
+            record["session_id"].as_str().map(str::to_owned)
+        })
+        .collect();
+    ids.dedup();
+    ids
+}
+
+#[test]
+fn a_chosen_audit_log_goes_to_the_first_session_that_records_something() {
+    in_fresh_home(
+        "agent::tests::a_chosen_audit_log_goes_to_the_first_session_that_records_something",
+        async |project| {
+            let (url, _requests) = mock_provider();
+            let cases = [
+                (None, false),
+                (Some("/model mock-b"), false),
+                (Some("/reset"), false),
+                (None, true),
+            ];
+            for (i, (command, architect)) in cases.into_iter().enumerate() {
+                let custom = project.join(format!("custom-{i}.jsonl"));
+                let mut config = crate::app::tests::sample_config();
+                config.session_id = Uuid::new_v4();
+                config.audit_log_path.clone_from(&custom);
+                let mut ui = Ui::start_with(config, project, &url, "mock-a");
+                if let Some(command) = command {
+                    ui.slash(command);
+                }
+                let first = ui.turn("one", architect).await;
+                assert_eq!(audited_sessions(&custom), [first.to_string()], "case {i}");
+                assert_eq!(ui.app.audit_log_path, custom, "case {i}");
+
+                // The next session must not overwrite it, and the user is told where it logs.
+                ui.slash("/reset");
+                let next = ui.turn("two", false).await;
+                let next_log = default_audit_log_path(project, next);
+                assert_eq!(audited_sessions(&custom), [first.to_string()], "case {i}");
+                assert_eq!(audited_sessions(&next_log), [next.to_string()], "case {i}");
+                let named = ui.app.messages.iter().any(|m| {
+                    matches!(m, TuiMessage::SystemInfo { content }
+                        if content.contains(&custom.display().to_string())
+                            && content.contains(&next_log.display().to_string()))
+                });
+                assert!(named, "case {i}: {:?}", ui.app.messages);
+                assert_eq!(ui.quit().await, Vec::<String>::new());
+            }
+        },
+    );
+}
+
 #[test]
 fn a_model_without_a_provider_keeps_the_running_session() {
     in_fresh_home(
