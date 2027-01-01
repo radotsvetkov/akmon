@@ -16,6 +16,8 @@ mod git_filter;
 pub mod journaling;
 mod list_directory;
 
+mod http_error;
+mod ip_guard;
 mod mcp_client;
 mod memory_write;
 mod output;
@@ -37,7 +39,9 @@ pub use git::{GitTool, try_auto_commit_after_file_tool};
 pub use journaling::JournalingTool;
 pub use list_directory::ListDirectoryTool;
 pub use mcp_client::{McpTool, discover_mcp_tools};
-pub use memory_write::{MemoryWriteTool, format_relevant_memories_block, load_relevant_memories};
+pub use memory_write::{
+    MemoryWriteTool, format_relevant_memories_block, load_relevant_memories, memory_write_path,
+};
 pub use output::{ToolErrorCode, ToolOutput};
 pub use patch::{PatchTool, patch_write_relative_paths};
 pub use read_file::{DEFAULT_MAX_READ_BYTES, ReadFileTool};
