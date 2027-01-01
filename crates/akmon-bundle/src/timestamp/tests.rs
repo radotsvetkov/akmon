@@ -95,6 +95,10 @@ fn t_ecdsa_sha512_is_unsupported_never_invalid() {
             .expect("detail")
             .contains("openssl ts -verify")
     );
+    // It can still be stored and exported, so that openssl can check it.
+    let none = TsaTrust::default();
+    super::check_new_token(token, fixture!("data.txt"), &none).expect("can be stored");
+    assert!(super::check_new_token(token, b"other", &none).is_err());
 }
 
 #[test]
