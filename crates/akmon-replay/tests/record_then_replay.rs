@@ -10,8 +10,8 @@ use akmon_core::{
     PolicyEngine, PolicyEngineMode, PolicyVerdict, Sandbox, Secret,
 };
 use akmon_journal::{
-    Event, EventKind, Hash, HashAlgorithm, MemoryObjectStore, MemorySessionGraph, ObjectStore,
-    SessionGraph,
+    AttemptStatus, Event, EventKind, Hash, HashAlgorithm, MemoryObjectStore, MemorySessionGraph,
+    ObjectStore, SessionGraph,
 };
 use akmon_models::stream_record::StreamChunkRecord;
 use akmon_models::{AnthropicBackend, LlmProvider, OllamaBackend, OpenAiCompatBackend};
@@ -29,17 +29,24 @@ type Source = SourceSession<MemoryObjectStore, MemorySessionGraph>;
 #[derive(Clone, Copy, Debug)]
 enum Wire {
     OpenAi,
+    /// Usage in its own chunk after the finish reason, as OpenAI sends it.
+    OpenAiLateUsage,
     Anthropic,
     Ollama,
 }
 
-const WIRES: [Wire; 3] = [Wire::OpenAi, Wire::Anthropic, Wire::Ollama];
+const WIRES: [Wire; 4] = [
+    Wire::OpenAi,
+    Wire::OpenAiLateUsage,
+    Wire::Anthropic,
+    Wire::Ollama,
+];
 const MODES: [ReplayMode; 2] = [ReplayMode::Default, ReplayMode::Strict];
 
 impl Wire {
     fn path(self) -> &'static str {
         match self {
-            Wire::OpenAi => "/chat/completions",
+            Wire::OpenAi | Wire::OpenAiLateUsage => "/chat/completions",
             Wire::Anthropic => "/v1/messages",
             Wire::Ollama => "/api/chat",
         }
@@ -47,7 +54,7 @@ impl Wire {
 
     fn backend(self, url: String) -> Arc<dyn LlmProvider + Send + Sync> {
         match self {
-            Wire::OpenAi => Arc::new(OpenAiCompatBackend::custom(
+            Wire::OpenAi | Wire::OpenAiLateUsage => Arc::new(OpenAiCompatBackend::custom(
                 url,
                 "k".into(),
                 "gpt-4o".into(),
@@ -65,7 +72,7 @@ impl Wire {
     fn body(self, calls: &Calls) -> String {
         let sse = |v: Value| format!("data: {v}\n\n");
         match self {
-            Wire::OpenAi => {
+            Wire::OpenAi | Wire::OpenAiLateUsage => {
                 let tool_calls: Vec<Value> = calls
                     .iter()
                     .enumerate()
@@ -79,9 +86,16 @@ impl Wire {
                 } else {
                     "tool_calls"
                 };
+                let usage = json!({"prompt_tokens": 11, "completion_tokens": 7});
                 sse(json!({"choices": [{"delta": {"content": "ok", "tool_calls": tool_calls}}]}))
-                    + &sse(json!({"choices": [{"delta": {}, "finish_reason": finish}],
-                        "usage": {"prompt_tokens": 11, "completion_tokens": 7}}))
+                    + &if matches!(self, Wire::OpenAi) {
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": finish}],
+                            "usage": usage}))
+                    } else {
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": finish}],
+                            "usage": null}))
+                            + &sse(json!({"choices": [], "usage": usage}))
+                    }
                     + "data: [DONE]\n\n"
             }
             Wire::Anthropic => {
@@ -160,6 +174,8 @@ struct Recorded {
     id: Uuid,
     history: Vec<(Hash, Event)>,
     mcp_runs: Arc<AtomicUsize>,
+    /// Input and output tokens the live session counted.
+    live_tokens: (u32, u32),
 }
 
 impl Recorded {
@@ -202,9 +218,21 @@ async fn record(
     replies: &[PolicyVerdict],
     batches: Vec<Calls>,
 ) -> Recorded {
+    let end = wire.body(&Vec::new());
+    record_with_end(wire, root, mode, replies, batches, end).await
+}
+
+/// [`record`] with an explicit last response body.
+async fn record_with_end(
+    wire: Wire,
+    root: &Path,
+    mode: PolicyEngineMode,
+    replies: &[PolicyVerdict],
+    batches: Vec<Calls>,
+    end: String,
+) -> Recorded {
     let mut server = mockito::Server::new_async().await;
     let bodies: Vec<String> = batches.iter().map(|b| wire.body(b)).collect();
-    let end = wire.body(&Vec::new());
     let next = AtomicUsize::new(0);
     let _mock = server
         .mock("POST", wire.path())
@@ -258,6 +286,7 @@ async fn record(
         .await
         .expect("run");
     session.end(None).expect("end");
+    let live_tokens = (session.total_input_tokens(), session.total_output_tokens());
     let history = graph.lock().unwrap().history().unwrap();
     Recorded {
         store,
@@ -265,6 +294,7 @@ async fn record(
         id,
         history,
         mcp_runs,
+        live_tokens,
     }
 }
 
@@ -321,8 +351,45 @@ async fn session_without_tools_replays_through_every_adapter() {
     for wire in WIRES {
         let dir = project();
         let rec = record(wire, dir.path(), auto_reads(), &[], vec![]).await;
+        if !matches!(wire, Wire::Ollama) {
+            assert_eq!(rec.live_tokens, (11, 7), "{wire:?}");
+        }
         assert_replays(&rec, &format!("{wire:?}")).await;
     }
+}
+
+/// After its tool calls a model may have nothing to add; Ollama then ends with an empty message.
+#[tokio::test]
+async fn ollama_empty_final_reply_completes_and_replays() {
+    let dir = project();
+    let empty = json!({"message": {"role": "assistant", "content": ""}, "done": true,
+        "done_reason": "stop"});
+    let rec = record_with_end(
+        Wire::Ollama,
+        dir.path(),
+        auto_reads(),
+        &[],
+        vec![vec![read("a.txt")]],
+        format!("{empty}\n"),
+    )
+    .await;
+    assert_eq!(rec.executed(), 1);
+    let calls: Vec<_> = rec
+        .history
+        .iter()
+        .filter_map(|(_, e)| match &e.kind {
+            EventKind::ProviderCall { attempts, .. } => Some(attempts),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|a| a.len() == 1 && a[0].status == AttemptStatus::Success),
+        "{calls:?}"
+    );
+    assert_replays(&rec, "empty end").await;
 }
 
 #[tokio::test]

@@ -989,7 +989,9 @@ async fn run_streaming(
         }
     }
 
-    if !received_content && !received_tool_calls {
+    // A reply that ended with `done: true` is complete even when empty: models often have nothing to
+    // add after their tool calls did the work.
+    if final_done.is_none() && !received_content && !received_tool_calls {
         let err = ModelError::StreamInterrupted {
             message: no_output_remediation_message(
                 capability_hint.context_window_tokens_hint,
@@ -1381,7 +1383,8 @@ async fn run_buffered(
     let reason = stop_reason_from_line(&parsed);
     let tool_calls = extract_tool_calls_from_line(&parsed);
     let received_tool_calls = !tool_calls.is_empty();
-    if !received_content && !received_tool_calls {
+    // As in `run_streaming`: `done: true` with an empty message is a complete reply.
+    if !parsed.done && !received_content && !received_tool_calls {
         let err = ModelError::StreamInterrupted {
             message: no_output_remediation_message(
                 capability_hint.context_window_tokens_hint,
