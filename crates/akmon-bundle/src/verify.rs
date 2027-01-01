@@ -236,8 +236,8 @@ impl BundleViolation {
 
 /// Fail-soft result of verifying a parsed bundle's integrity.
 ///
-/// All detectable violations are accumulated rather than failing on the first,
-/// so an auditor sees every problem in one pass. Use [`BundleVerificationReport::is_clean`]
+/// Every detectable violation is counted rather than failing on the first, and the first
+/// [`MAX_STORED_VIOLATIONS`] are kept in detail. Use [`BundleVerificationReport::is_clean`]
 /// for the pass/fail decision.
 #[derive(Debug, Clone, Default)]
 pub struct BundleVerificationReport {
@@ -245,15 +245,35 @@ pub struct BundleVerificationReport {
     pub events_checked: u64,
     /// Number of object references resolved against the bundle object set.
     pub object_references_checked: u64,
-    /// All violations found (empty when the bundle passes).
+    /// The first [`MAX_STORED_VIOLATIONS`] violations found (empty when the bundle passes).
     pub violations: Vec<BundleViolation>,
+    /// Number of violations found, including those not stored in [`Self::violations`].
+    pub violations_total: u64,
 }
+
+/// How many violations a report keeps. A small crafted bundle can contain millions of broken events;
+/// storing (and printing) a violation for each would exhaust memory on the verifying machine.
+pub const MAX_STORED_VIOLATIONS: usize = 1000;
 
 impl BundleVerificationReport {
     /// Returns `true` when no violations were recorded.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.violations.is_empty()
+        self.violations_total == 0 && self.violations.is_empty()
+    }
+
+    /// Returns `true` when more violations were found than [`Self::violations`] holds.
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        self.violations_total > self.violations.len() as u64
+    }
+
+    /// Counts a violation, storing it only while fewer than [`MAX_STORED_VIOLATIONS`] are held.
+    fn push(&mut self, violation: BundleViolation) {
+        self.violations_total = self.violations_total.saturating_add(1);
+        if self.violations.len() < MAX_STORED_VIOLATIONS {
+            self.violations.push(violation);
+        }
     }
 }
 
@@ -268,44 +288,44 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
     let algorithm = match parse_algorithm(&contents.manifest.hash_algorithm) {
         Ok(algorithm) => algorithm,
         Err(_) => {
-            report
-                .violations
-                .push(BundleViolation::UnsupportedHashAlgorithm(
-                    contents.manifest.hash_algorithm.clone(),
-                ));
+            report.push(BundleViolation::UnsupportedHashAlgorithm(
+                contents.manifest.hash_algorithm.clone(),
+            ));
             return report;
         }
     };
 
     // Declared counts must match what the archive actually contains.
     if contents.manifest.object_count != contents.objects.len() as u64 {
-        report
-            .violations
-            .push(BundleViolation::ObjectCountMismatch {
-                declared: contents.manifest.object_count,
-                actual: contents.objects.len() as u64,
-            });
+        report.push(BundleViolation::ObjectCountMismatch {
+            declared: contents.manifest.object_count,
+            actual: contents.objects.len() as u64,
+        });
     }
     if contents.manifest.event_count != contents.events.len() as u64 {
-        report.violations.push(BundleViolation::EventCountMismatch {
+        report.push(BundleViolation::EventCountMismatch {
             declared: contents.manifest.event_count,
             actual: contents.events.len() as u64,
         });
     }
 
     // Every stored object's bytes must re-hash to its declared key.
-    for (hash, bytes) in &contents.objects {
-        if digest_bytes(algorithm, bytes.as_slice()) != *hash {
-            report
-                .violations
-                .push(BundleViolation::ObjectKeyHashMismatch {
-                    object_hash: hash.clone(),
-                });
-        }
+    // Sorted so that the stored (possibly truncated) list does not depend on hash-map order.
+    let mut mismatched: Vec<&Hash> = contents
+        .objects
+        .iter()
+        .filter(|(hash, bytes)| digest_bytes(algorithm, bytes.as_slice()) != **hash)
+        .map(|(hash, _)| hash)
+        .collect();
+    mismatched.sort_by(|a, b| a.bytes.cmp(&b.bytes));
+    for object_hash in mismatched {
+        report.push(BundleViolation::ObjectKeyHashMismatch {
+            object_hash: object_hash.clone(),
+        });
     }
 
     if contents.events.is_empty() {
-        report.violations.push(BundleViolation::NoEvents);
+        report.push(BundleViolation::NoEvents);
         return report;
     }
 
@@ -325,7 +345,7 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
         }
 
         if event.sequence != idx as u64 {
-            report.violations.push(BundleViolation::SequenceMismatch {
+            report.push(BundleViolation::SequenceMismatch {
                 position: idx,
                 declared: event.sequence,
             });
@@ -334,7 +354,7 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
         let content_hash = match event.content_hash(algorithm) {
             Ok(hash) => hash,
             Err(err) => {
-                report.violations.push(BundleViolation::EventContentHash {
+                report.push(BundleViolation::EventContentHash {
                     position: idx,
                     error: err.to_string(),
                 });
@@ -345,7 +365,7 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
 
         if idx == 0 {
             if !matches!(event.kind, EventKind::SessionStart { .. }) || !event.parents.is_empty() {
-                report.violations.push(BundleViolation::BrokenParentChain {
+                report.push(BundleViolation::BrokenParentChain {
                     position: idx,
                     detail: "first event must be SessionStart with no parents".to_owned(),
                 });
@@ -353,7 +373,7 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
         } else if let Some(prev) = prev_hash.as_ref()
             && (event.parents.len() != 1 || event.parents.first() != Some(prev))
         {
-            report.violations.push(BundleViolation::BrokenParentChain {
+            report.push(BundleViolation::BrokenParentChain {
                 position: idx,
                 detail: format!(
                     "parent does not match prior event hash (expected {})",
@@ -363,7 +383,7 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
         }
 
         if let Some(detail) = event_invariant_violation(&event.kind) {
-            report.violations.push(BundleViolation::EventInvariant {
+            report.push(BundleViolation::EventInvariant {
                 position: idx,
                 detail,
             });
@@ -373,7 +393,7 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
             report.object_references_checked += 1;
             referenced.insert(object_hash.clone());
             if !contents.objects.contains_key(&object_hash) {
-                report.violations.push(BundleViolation::MissingObject {
+                report.push(BundleViolation::MissingObject {
                     object_hash,
                     referenced_by: content_hash.clone(),
                 });
@@ -389,25 +409,21 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
         .keys()
         .filter(|hash| !referenced.contains(*hash))
         .collect();
-    unreferenced.sort_by_key(|hash| hash.to_hex());
+    unreferenced.sort_by(|a, b| a.bytes.cmp(&b.bytes));
     for object_hash in unreferenced {
-        report.violations.push(BundleViolation::UnreferencedObject {
+        report.push(BundleViolation::UnreferencedObject {
             object_hash: object_hash.clone(),
         });
     }
 
     match session_end_count {
-        0 => report.violations.push(BundleViolation::SessionEndMissing),
+        0 => report.push(BundleViolation::SessionEndMissing),
         1 => {
             if last_session_end_position != Some(contents.events.len() - 1) {
-                report
-                    .violations
-                    .push(BundleViolation::SessionEndNotTerminal);
+                report.push(BundleViolation::SessionEndNotTerminal);
             }
         }
-        count => report
-            .violations
-            .push(BundleViolation::SessionEndDuplicate { count }),
+        count => report.push(BundleViolation::SessionEndDuplicate { count }),
     }
 
     // `prev_hash` is the terminal event's content hash iff the final event hashed
@@ -416,16 +432,12 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
         match Hash::parse_hex(algorithm, &contents.manifest.session.head) {
             Ok(declared) => {
                 if declared != terminal {
-                    report
-                        .violations
-                        .push(BundleViolation::HeadMismatch { declared, terminal });
+                    report.push(BundleViolation::HeadMismatch { declared, terminal });
                 }
             }
-            Err(err) => report
-                .violations
-                .push(BundleViolation::InvalidManifestHead {
-                    detail: err.to_string(),
-                }),
+            Err(err) => report.push(BundleViolation::InvalidManifestHead {
+                detail: err.to_string(),
+            }),
         }
     }
 

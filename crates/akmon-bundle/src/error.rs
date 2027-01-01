@@ -72,4 +72,10 @@ pub enum BundleError {
         "bundle decompressed size exceeds the {0}-byte safety limit (possible decompression bomb); for a legitimately large bundle raise it with --max-decoded-bytes"
     )]
     BundleTooLarge(u64),
+
+    /// `events.bin` holds more events than the configured safety limit.
+    #[error(
+        "bundle holds more than {0} events (safety limit); for a legitimately large bundle raise it with --max-events"
+    )]
+    TooManyEvents(u64),
 }

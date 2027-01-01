@@ -25,8 +25,9 @@ pub mod spki;
 pub mod verify;
 
 pub use archive::{
-    BundleContents, DEFAULT_MAX_BUNDLE_DECODED_BYTES, ReadBundleOptions, WriteBundleOptions,
-    parse_algorithm, read_bundle, read_bundle_limited, read_verified_bundle, write_bundle,
+    BundleContents, DEFAULT_MAX_BUNDLE_DECODED_BYTES, DEFAULT_MAX_BUNDLE_EVENTS, ReadBundleLimits,
+    ReadBundleOptions, WriteBundleOptions, parse_algorithm, read_bundle, read_bundle_limited,
+    read_bundle_with_limits, read_verified_bundle, write_bundle,
 };
 pub use capture::{OtelCaptureInfo, otel_capture_info};
 pub use error::BundleError;
@@ -60,4 +61,7 @@ pub use signing::{
     verify_operator_attestations, verify_statement,
 };
 pub use spki::{ED25519_SPKI_DER_LEN, ed25519_spki_der, ed25519_spki_pem};
-pub use verify::{BundleVerificationReport, BundleViolation, verify_bundle, verify_bundle_strict};
+pub use verify::{
+    BundleVerificationReport, BundleViolation, MAX_STORED_VIOLATIONS, verify_bundle,
+    verify_bundle_strict,
+};

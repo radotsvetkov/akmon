@@ -295,6 +295,7 @@ pub fn bundle_read_error_category(err: &BundleError) -> &'static str {
         BundleError::HeadMismatch { .. } => "head_mismatch",
         BundleError::UnknownBundleFile(_) => "unknown_bundle_file",
         BundleError::BundleTooLarge(_) => "bundle_too_large",
+        BundleError::TooManyEvents(_) => "too_many_events",
     }
 }
 

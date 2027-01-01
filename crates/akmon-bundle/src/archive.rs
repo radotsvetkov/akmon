@@ -6,8 +6,7 @@ use crate::manifest::Manifest;
 use crate::objects::object_filename;
 use akmon_journal::{AGEF_SPEC_VERSION, Event, Hash, HashAlgorithm};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Read, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, Cursor, Read, Write};
 
 /// Default cap on the total number of bytes a single bundle is allowed to decompress to.
 ///
@@ -16,6 +15,17 @@ use std::path::PathBuf;
 /// decompression-bomb guard). 1 GiB is generous for real agent sessions while still bounding
 /// the worst case.
 pub const DEFAULT_MAX_BUNDLE_DECODED_BYTES: u64 = 1 << 30;
+
+/// Default cap on the number of events decoded from one bundle.
+///
+/// The decoded-byte cap alone does not bound memory: millions of tiny repeated events compress to a
+/// few kilobytes but each becomes an in-memory structure. A bundle's own `manifest.event_count` is
+/// attacker-controlled, so this absolute cap applies as well.
+pub const DEFAULT_MAX_BUNDLE_EVENTS: u64 = 1_000_000;
+
+/// Cap on the size of `manifest.json`. Real manifests are a few kilobytes; the limit only bounds
+/// the memory a crafted manifest (for example one with millions of signature entries) can use.
+const MAX_MANIFEST_BYTES: usize = 16 << 20;
 
 /// Fully-materialized bundle contents.
 #[derive(Debug, Clone)]
@@ -46,6 +56,24 @@ impl Default for ReadBundleOptions {
     }
 }
 
+/// Resource limits applied while reading an untrusted bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadBundleLimits {
+    /// Maximum total decompressed size in bytes.
+    pub max_decoded_bytes: u64,
+    /// Maximum number of events decoded from `events.bin`.
+    pub max_events: u64,
+}
+
+impl Default for ReadBundleLimits {
+    fn default() -> Self {
+        Self {
+            max_decoded_bytes: DEFAULT_MAX_BUNDLE_DECODED_BYTES,
+            max_events: DEFAULT_MAX_BUNDLE_EVENTS,
+        }
+    }
+}
+
 /// Write options for bundle emission.
 #[derive(Debug, Clone)]
 pub struct WriteBundleOptions {
@@ -60,6 +88,10 @@ impl Default for WriteBundleOptions {
 }
 
 /// Writes one AGEF bundle as `tar.zst`.
+///
+/// The tar trailer and the final zstd block are written explicitly and the writer is flushed, so a
+/// full disk or an exceeded quota is returned as an error instead of leaving a truncated file
+/// behind a success result. Callers writing to a file should still `sync_all` it.
 pub fn write_bundle<W: Write>(
     writer: W,
     manifest: &Manifest,
@@ -83,7 +115,7 @@ pub fn write_bundle<W: Write>(
     let encoder = zstd::Encoder::new(writer, options.zstd_level).map_err(|err| {
         BundleError::InvalidCompression(format!("zstd encoder init failed: {err}"))
     })?;
-    let mut builder = tar::Builder::new(encoder.auto_finish());
+    let mut builder = tar::Builder::new(encoder);
     append_bytes(&mut builder, "manifest.json", &manifest_bytes)?;
     append_bytes(&mut builder, "events.bin", &events_bytes)?;
 
@@ -95,9 +127,9 @@ pub fn write_bundle<W: Write>(
         let path = format!("objects/{}", object_filename(hash));
         append_bytes(&mut builder, &path, bytes)?;
     }
-    builder
-        .finish()
-        .map_err(|err| BundleError::InvalidArchive(format!("tar finalize failed: {err}")))?;
+    let encoder = builder.into_inner()?;
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -108,7 +140,15 @@ pub fn write_bundle<W: Write>(
 /// object file names must be exactly 64 lowercase hex characters. In strict mode
 /// (`allow_extra_files == false`) every entry must be a regular file, except a single directory
 /// entry named exactly `objects/`; symlinks, hard links, devices, and other entry types are
-/// rejected. The total decompressed size is capped at [`DEFAULT_MAX_BUNDLE_DECODED_BYTES`]; use
+/// rejected.
+///
+/// Strict mode also requires the file to end where the archive ends: exactly one zstd frame, whose
+/// decoded bytes after the tar end-of-archive marker are all zero. A concatenated second archive,
+/// any further zstd frame (including an empty or skippable one, which would decode to nothing and
+/// so stay invisible), and raw trailing bytes are rejected, because none of them is covered by the
+/// session head.
+///
+/// The total decompressed size is capped at [`DEFAULT_MAX_BUNDLE_DECODED_BYTES`]; use
 /// [`read_bundle_limited`] to choose a different cap.
 pub fn read_bundle<R: Read>(
     reader: R,
@@ -119,15 +159,38 @@ pub fn read_bundle<R: Read>(
 
 /// Like [`read_bundle`], but with an explicit cap on the total decompressed size in bytes (the
 /// decompression-bomb guard). Exposed so a verifier can let an operator raise the cap deliberately
-/// for a legitimately large session (`--max-decoded-bytes`).
+/// for a legitimately large session (`--max-decoded-bytes`). The number of events is capped at
+/// [`DEFAULT_MAX_BUNDLE_EVENTS`]; use [`read_bundle_with_limits`] to choose both.
 pub fn read_bundle_limited<R: Read>(
     reader: R,
     options: &ReadBundleOptions,
     max_decoded_bytes: u64,
 ) -> Result<BundleContents, BundleError> {
-    let decoder = zstd::Decoder::new(reader).map_err(|err| {
+    let limits = ReadBundleLimits {
+        max_decoded_bytes,
+        ..ReadBundleLimits::default()
+    };
+    read_bundle_with_limits(reader, options, &limits)
+}
+
+/// Like [`read_bundle`], but with explicit [`ReadBundleLimits`].
+///
+/// Decoding also stops as soon as `events.bin` holds more events than `manifest.event_count`
+/// declares: such a bundle can never verify, so there is no reason to materialize the rest.
+pub fn read_bundle_with_limits<R: Read>(
+    reader: R,
+    options: &ReadBundleOptions,
+    limits: &ReadBundleLimits,
+) -> Result<BundleContents, BundleError> {
+    let strict = !options.allow_extra_files;
+    let max_decoded_bytes = limits.max_decoded_bytes;
+    let mut decoder = zstd::Decoder::new(reader).map_err(|err| {
         BundleError::InvalidCompression(format!("zstd decoder init failed: {err}"))
     })?;
+    if strict {
+        // Stop at the end of the first frame so that whatever follows it can be detected below.
+        decoder = decoder.single_frame();
+    }
     let mut archive = tar::Archive::new(LimitedReader::new(decoder, max_decoded_bytes));
 
     let mut manifest_bytes: Option<Vec<u8>> = None;
@@ -142,11 +205,11 @@ pub fn read_bundle_limited<R: Read>(
         let mut entry = entry
             .map_err(|err| archive_read_error(err, max_decoded_bytes, "tar entry read failed"))?;
         let entry_type = entry.header().entry_type();
-        let path = entry
-            .path()
-            .map_err(|err| BundleError::InvalidArchive(format!("invalid tar path: {err}")))?
-            .to_path_buf();
-        let path_str = path_to_unix(path);
+        let path_str = match entry_path(&entry.path_bytes()) {
+            Ok(path) => path,
+            Err(_) if !strict => continue,
+            Err(err) => return Err(err),
+        };
         if !entry_type.is_file() {
             if options.allow_extra_files || (entry_type.is_dir() && path_str == "objects/") {
                 continue;
@@ -160,23 +223,23 @@ pub fn read_bundle_limited<R: Read>(
             .read_to_end(&mut bytes)
             .map_err(|err| archive_read_error(err, max_decoded_bytes, "tar entry payload"))?;
 
-        match path_str.as_str() {
-            "manifest.json" => {
+        match (path_str.as_str(), path_str.strip_prefix("objects/")) {
+            ("manifest.json", _) => {
                 if manifest_bytes.replace(bytes).is_some() {
                     return Err(BundleError::InvalidArchive(
                         "duplicate manifest.json entry".to_owned(),
                     ));
                 }
             }
-            "events.bin" => {
+            ("events.bin", _) => {
                 if events_bytes.replace(bytes).is_some() {
                     return Err(BundleError::InvalidArchive(
                         "duplicate events.bin entry".to_owned(),
                     ));
                 }
             }
-            _ if path_str.starts_with("objects/") => {
-                let name = path_str.trim_start_matches("objects/").to_owned();
+            (_, Some(name)) => {
+                let name = name.to_owned();
                 if name.contains('/') || name.is_empty() {
                     return Err(BundleError::InvalidArchive(format!(
                         "invalid object entry path: {path_str}"
@@ -197,8 +260,17 @@ pub fn read_bundle_limited<R: Read>(
         }
     }
 
+    if strict {
+        reject_trailing_data(archive.into_inner(), max_decoded_bytes)?;
+    }
+
     let manifest_bytes = manifest_bytes
         .ok_or_else(|| BundleError::InvalidArchive("missing required manifest.json".to_owned()))?;
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(BundleError::InvalidManifest(format!(
+            "manifest.json is larger than {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
     let events_bytes = events_bytes
         .ok_or_else(|| BundleError::InvalidArchive("missing required events.bin".to_owned()))?;
 
@@ -213,6 +285,16 @@ pub fn read_bundle_limited<R: Read>(
         options.max_event_frame_len,
     );
     while let Some(event) = er.read_event()? {
+        let decoded = events.len() as u64;
+        if decoded >= limits.max_events {
+            return Err(BundleError::TooManyEvents(limits.max_events));
+        }
+        if decoded >= manifest.event_count {
+            return Err(BundleError::InvalidManifest(format!(
+                "events.bin holds more events than manifest event_count {}",
+                manifest.event_count
+            )));
+        }
         events.push(event);
     }
 
@@ -273,8 +355,59 @@ fn append_bytes<W: Write>(
     Ok(())
 }
 
-fn path_to_unix(path: PathBuf) -> String {
-    path.to_string_lossy().replace('\\', "/")
+/// Decodes a raw tar entry name. Names are matched byte for byte and never normalized: a name that
+/// another reader could resolve differently (a backslash, bytes that are not UTF-8) is refused.
+fn entry_path(raw: &[u8]) -> Result<String, BundleError> {
+    let shown = || crate::sanitize::sanitize_display(&String::from_utf8_lossy(raw));
+    match std::str::from_utf8(raw) {
+        Ok(path) if !path.contains('\\') => Ok(path.to_owned()),
+        Ok(_) => Err(BundleError::InvalidArchive(format!(
+            "entry name contains a backslash: {}",
+            shown()
+        ))),
+        Err(_) => Err(BundleError::InvalidArchive(format!(
+            "entry name is not UTF-8: {}",
+            shown()
+        ))),
+    }
+}
+
+/// Requires that nothing but zero padding follows the tar end-of-archive marker inside the zstd
+/// frame, and that nothing at all follows the frame.
+fn reject_trailing_data<R: BufRead>(
+    mut rest: LimitedReader<zstd::Decoder<'_, R>>,
+    max_decoded_bytes: u64,
+) -> Result<(), BundleError> {
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let read = match rest.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(archive_read_error(
+                    err,
+                    max_decoded_bytes,
+                    "reading after the tar end marker failed",
+                ));
+            }
+        };
+        if buf[..read].iter().any(|b| *b != 0) {
+            return Err(BundleError::InvalidArchive(
+                "data after the tar end-of-archive marker (not covered by the session head)"
+                    .to_owned(),
+            ));
+        }
+    }
+    let mut after_frame = rest.inner.finish();
+    let trailing = after_frame.fill_buf()?;
+    if !trailing.is_empty() {
+        return Err(BundleError::InvalidArchive(
+            "data after the zstd frame (a second frame or raw bytes, not covered by the session head)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Maps a manifest `hash_algorithm` string to a [`HashAlgorithm`].
@@ -693,5 +826,165 @@ mod tests {
             builder.finish().expect("finish");
         }
         assert!(read_bundle(Cursor::new(archive_bytes), &ReadBundleOptions::default()).is_ok());
+    }
+
+    /// The sample bundle, its tar stream (decoded), and the same stream as one zstd frame.
+    fn sample_bundle() -> Vec<u8> {
+        let mut out = Vec::new();
+        write_bundle(
+            &mut out,
+            &sample_manifest(),
+            &[sample_event(0)],
+            &HashMap::new(),
+            &WriteBundleOptions::default(),
+        )
+        .expect("write");
+        out
+    }
+
+    fn read_strict(bytes: &[u8]) -> Result<BundleContents, BundleError> {
+        read_bundle(Cursor::new(bytes), &ReadBundleOptions::default())
+    }
+
+    fn assert_rejected(bytes: &[u8], needle: &str) {
+        match read_strict(bytes) {
+            Err(BundleError::InvalidArchive(msg)) => assert!(msg.contains(needle), "{msg}"),
+            other => panic!("expected InvalidArchive({needle}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t_read_bundle_rejects_second_archive_after_end_marker() {
+        let tar = zstd::decode_all(sample_bundle().as_slice()).expect("decode");
+        let mut twice = tar.clone();
+        twice.extend_from_slice(&tar);
+        let bytes = zstd::encode_all(twice.as_slice(), 1).expect("encode");
+        assert_rejected(&bytes, "after the tar end-of-archive marker");
+
+        // Extra zero padding is what ordinary tar writers emit and stays accepted.
+        let mut padded = tar;
+        padded.extend_from_slice(&[0_u8; 10_240]);
+        let bytes = zstd::encode_all(padded.as_slice(), 1).expect("encode");
+        read_strict(&bytes).expect("zero padding is fine");
+    }
+
+    #[test]
+    fn t_read_bundle_rejects_anything_after_the_zstd_frame() {
+        let second_frame = zstd::encode_all(&b"hidden"[..], 1).expect("encode");
+        let empty_frame = zstd::encode_all(&b""[..], 1).expect("encode");
+        let skippable = [&[0x50, 0x2A, 0x4D, 0x18, 6, 0, 0, 0][..], b"hidden"].concat();
+        for tail in [second_frame, empty_frame, skippable, b"raw".to_vec()] {
+            let bytes = [sample_bundle(), tail].concat();
+            assert_rejected(&bytes, "after the zstd frame");
+        }
+    }
+
+    /// The sample bundle plus one entry with exactly the raw name `name`.
+    fn with_raw_entry(name: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let encoder = zstd::Encoder::new(&mut out, 1)
+                .expect("encoder")
+                .auto_finish();
+            let mut builder = tar::Builder::new(encoder);
+            append_bytes(&mut builder, "manifest.json", &manifest_bytes()).expect("manifest");
+            let mut header = tar::Header::new_ustar();
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name);
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).expect("entry");
+            builder.finish().expect("finish");
+        }
+        out
+    }
+
+    #[test]
+    fn t_read_bundle_rejects_ambiguous_object_names() {
+        let hex = "ab".repeat(32);
+        assert_rejected(
+            &with_raw_entry(format!("objects/objects/{hex}").as_bytes()),
+            "invalid object entry path",
+        );
+        assert_rejected(
+            &with_raw_entry(format!("objects\\{hex}").as_bytes()),
+            "backslash",
+        );
+        assert_rejected(&with_raw_entry(b"objects/\xff\xfe"), "not UTF-8");
+    }
+
+    #[test]
+    fn t_read_bundle_stops_at_event_limits() {
+        let events = std::iter::repeat_n(sample_event(0), 100).collect::<Vec<_>>();
+        let bundle = |declared: u64| {
+            let mut manifest = sample_manifest();
+            manifest.event_count = declared;
+            let mut out = Vec::new();
+            write_bundle(
+                &mut out,
+                &manifest,
+                &events,
+                &HashMap::new(),
+                &WriteBundleOptions::default(),
+            )
+            .expect("write");
+            out
+        };
+        assert!(matches!(
+            read_strict(&bundle(3)),
+            Err(BundleError::InvalidManifest(msg)) if msg.contains("more events than manifest event_count 3")
+        ));
+        let limits = ReadBundleLimits {
+            max_events: 99,
+            ..ReadBundleLimits::default()
+        };
+        let honest = bundle(100);
+        assert!(matches!(
+            read_bundle_with_limits(Cursor::new(&honest), &ReadBundleOptions::default(), &limits),
+            Err(BundleError::TooManyEvents(99))
+        ));
+        assert_eq!(read_strict(&honest).expect("read").events.len(), 100);
+    }
+
+    /// Accepts `budget` bytes, then fails like a full disk.
+    struct FullDisk {
+        budget: usize,
+        fail_flush: bool,
+    }
+
+    impl Write for FullDisk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.budget == 0 {
+                return Err(std::io::Error::other("disk full"));
+            }
+            let n = buf.len().min(self.budget);
+            self.budget -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                return Err(std::io::Error::other("flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn t_write_bundle_reports_a_failing_final_write_or_flush() {
+        let size = sample_bundle().len();
+        let write = |budget, fail_flush| {
+            write_bundle(
+                FullDisk { budget, fail_flush },
+                &sample_manifest(),
+                &[sample_event(0)],
+                &HashMap::new(),
+                &WriteBundleOptions::default(),
+            )
+        };
+        write(size, false).expect("exactly enough space");
+        assert!(write(size - 1, false).is_err(), "last byte did not fit");
+        assert!(write(0, false).is_err(), "nothing fit");
+        assert!(write(size, true).is_err(), "flush failed");
     }
 }
