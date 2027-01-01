@@ -17,8 +17,10 @@ use tokio::sync::mpsc;
 use crate::config::CompletionConfig;
 use crate::error::ModelError;
 use crate::message::{Message, MessageRole};
+use crate::redact::SecretRedactor;
 use crate::stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent, UsageReport};
 use crate::stream_record::{ResponseRecord, StreamChunkRecord};
+use crate::tool_arguments::parse_tool_arguments;
 use crate::tool_def::ToolDefinition;
 use crate::{AttemptObserver, LlmProvider};
 use akmon_journal::{AttemptRecord, AttemptStatus, Hash, HashAlgorithm};
@@ -34,6 +36,7 @@ pub const DEFAULT_ANTHROPIC_CONTEXT_WINDOW: usize = 200_000;
 
 struct AnthropicInner {
     api_key: Secret<String>,
+    redactor: SecretRedactor,
     model: String,
     base_url: String,
     context_window: usize,
@@ -73,6 +76,7 @@ impl AnthropicBackend {
         };
         Self {
             inner: Arc::new(AnthropicInner {
+                redactor: SecretRedactor::new([api_key.expose_secret().as_str()]),
                 api_key,
                 model,
                 base_url,
@@ -98,6 +102,7 @@ impl AnthropicBackend {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+            .map(|observer| self.inner.redactor.observer(observer))
     }
 }
 
@@ -459,6 +464,27 @@ where
     }
 }
 
+impl ToolAccum {
+    fn into_call(self) -> ModelToolCall {
+        ModelToolCall {
+            id: self.id,
+            name: self.name,
+            arguments: parse_tool_arguments(&self.partial_json),
+        }
+    }
+}
+
+/// Calls received so far. One that the stream never closed is included with the text that arrived.
+pub(crate) fn collect_tool_calls(
+    tool_builds: &mut BTreeMap<usize, ToolAccum>,
+    finished_tools: &mut BTreeMap<usize, ModelToolCall>,
+) -> Vec<ModelToolCall> {
+    for (index, open) in std::mem::take(tool_builds) {
+        finished_tools.insert(index, open.into_call());
+    }
+    finished_tools.values().cloned().collect()
+}
+
 /// Applies one Anthropic/Bedrock Claude streaming protocol JSON object (`type` discriminant).
 pub(crate) fn apply_anthropic_sse_json(
     v: &Value,
@@ -541,22 +567,7 @@ pub(crate) fn apply_anthropic_sse_json(
         "content_block_stop" => {
             let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
             if let Some(acc) = tool_builds.remove(&index) {
-                let arguments = if acc.partial_json.trim().is_empty() {
-                    json!({})
-                } else {
-                    match serde_json::from_str::<Value>(&acc.partial_json) {
-                        Ok(obj) => obj,
-                        Err(_) => json!({}),
-                    }
-                };
-                finished_tools.insert(
-                    index,
-                    ModelToolCall {
-                        id: acc.id,
-                        name: acc.name,
-                        arguments,
-                    },
-                );
+                finished_tools.insert(index, acc.into_call());
             }
         }
         "message_delta" => {
@@ -587,7 +598,7 @@ pub(crate) fn apply_anthropic_sse_json(
                     "max_tokens" => StopReason::MaxTokens,
                     _ => StopReason::EndTurn,
                 };
-                let tool_calls: Vec<ModelToolCall> = finished_tools.values().cloned().collect();
+                let tool_calls = collect_tool_calls(tool_builds, finished_tools);
                 if let Some(snap) = usage_acc.as_ref() {
                     out.push(StreamEvent::UsageReport(snap.clone()));
                 }
@@ -724,7 +735,9 @@ async fn run_anthropic_stream(
             if rate_limited {
                 rate_limit_attempts = rate_limit_attempts.saturating_add(1);
                 let headers = resp.headers().clone();
-                let body_text = resp.text().await.unwrap_or_default();
+                let body_text = inner
+                    .redactor
+                    .redact(&resp.text().await.unwrap_or_default());
                 if let Some(request_hash) = request_hash
                     && let Some(obs) = observer.as_ref()
                 {
@@ -771,7 +784,7 @@ async fn run_anthropic_stream(
 
             let headers = resp.headers().clone();
             let body_text = match resp.text().await {
-                Ok(t) => t,
+                Ok(t) => inner.redactor.redact(&t),
                 Err(e) => {
                     let err = ModelError::StreamInterrupted {
                         message: e.to_string(),
@@ -1037,7 +1050,7 @@ async fn run_anthropic_stream(
             }
             let done_ev = StreamEvent::Done {
                 stop_reason: StopReason::EndTurn,
-                tool_calls: vec![],
+                tool_calls: collect_tool_calls(&mut tool_builds, &mut finished_tools),
             };
             if let Some(obs) = observer.as_ref()
                 && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
@@ -1135,7 +1148,7 @@ impl LlmProvider for AnthropicBackend {
         let observer = self.observer();
         tokio::spawn(run_anthropic_stream(inner, body, cfg, observer, tx));
 
-        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        Ok(self.inner.redactor.stream(rx))
     }
 }
 

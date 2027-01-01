@@ -14,7 +14,8 @@ pub struct ModelToolCall {
     pub id: String,
     /// Registered tool name (e.g. `read_file`).
     pub name: String,
-    /// Parsed JSON arguments object (empty object if the model sent none).
+    /// Parsed JSON arguments object (empty object if the model sent none). Text that is not valid
+    /// JSON is kept in a marker object, see [`crate::invalid_tool_arguments`].
     pub arguments: serde_json::Value,
 }
 

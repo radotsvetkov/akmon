@@ -19,8 +19,10 @@ use crate::config::CompletionConfig;
 use crate::error::ModelError;
 use crate::max_tokens::max_tokens_for_openai_style_model;
 use crate::message::{Message, MessageRole};
+use crate::redact::SecretRedactor;
 use crate::stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent, UsageReport};
 use crate::stream_record::{ResponseRecord, StreamChunkRecord};
+use crate::tool_arguments::parse_tool_arguments;
 use crate::tool_def::ToolDefinition;
 use crate::{AttemptObserver, LlmProvider};
 use akmon_journal::{AttemptRecord, AttemptStatus, Hash, HashAlgorithm};
@@ -271,6 +273,7 @@ struct OpenAiCompatInner {
     display_name: String,
     post_url: String,
     api_key: Secret<String>,
+    redactor: SecretRedactor,
     model: String,
     client: reqwest::Client,
     auth: AuthStyle,
@@ -302,6 +305,7 @@ impl OpenAiCompatBackend {
             inner: Arc::new(OpenAiCompatInner {
                 display_name,
                 post_url,
+                redactor: SecretRedactor::new([api_key.expose_secret().as_str()]),
                 api_key,
                 model,
                 client,
@@ -426,6 +430,7 @@ impl OpenAiCompatBackend {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+            .map(|observer| self.inner.redactor.observer(observer))
     }
 }
 
@@ -668,36 +673,31 @@ fn apply_openai_sse_line(
             "length" => StopReason::MaxTokens,
             _ => StopReason::EndTurn,
         };
-        let mut model_calls: Vec<ModelToolCall> = Vec::new();
-        if stop == StopReason::ToolUse {
-            let drained = std::mem::take(tools);
-            for (_i, part) in drained {
-                if part.name.is_empty() {
-                    continue;
-                }
-                let arguments = if part.args.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&part.args).unwrap_or(json!({}))
-                };
-                model_calls.push(ModelToolCall {
-                    id: if part.id.is_empty() {
-                        format!("call_{name}", name = part.name)
-                    } else {
-                        part.id
-                    },
-                    name: part.name,
-                    arguments,
-                });
-            }
-        }
         out.push(StreamEvent::Done {
             stop_reason: stop,
-            tool_calls: model_calls,
+            tool_calls: take_tool_calls(tools),
         });
     }
 
     Ok(out)
+}
+
+/// Calls received so far. They count whatever the stop reason is: a reply that was cut off inside
+/// a call must not be recorded as one without calls.
+fn take_tool_calls(tools: &mut BTreeMap<u32, ToolPart>) -> Vec<ModelToolCall> {
+    std::mem::take(tools)
+        .into_values()
+        .filter(|part| !part.name.is_empty())
+        .map(|part| ModelToolCall {
+            id: if part.id.is_empty() {
+                format!("call_{name}", name = part.name)
+            } else {
+                part.id
+            },
+            arguments: parse_tool_arguments(&part.args),
+            name: part.name,
+        })
+        .collect()
 }
 
 fn u32_from(v: Option<&Value>) -> u32 {
@@ -929,7 +929,9 @@ async fn run_openai_stream(
             if rate_limited {
                 rate_attempts = rate_attempts.saturating_add(1);
                 let headers = resp.headers().clone();
-                let body_txt = resp.text().await.unwrap_or_default();
+                let body_txt = inner
+                    .redactor
+                    .redact(&resp.text().await.unwrap_or_default());
                 if let Some(request_hash) = request_hash
                     && let Some(obs) = observer.as_ref()
                 {
@@ -973,7 +975,7 @@ async fn run_openai_stream(
             }
 
             let body_txt = match resp.text().await {
-                Ok(t) => t,
+                Ok(t) => inner.redactor.redact(&t),
                 Err(e) => {
                     let err = ModelError::StreamInterrupted {
                         message: e.to_string(),
@@ -1226,9 +1228,9 @@ async fn run_openai_stream(
         if final_done.is_some() && usage_acc.is_none() {
             usage_acc = read_trailing_usage(&mut buf, &mut byte_stream, TRAILING_USAGE_WAIT).await;
         }
-        let done_ev = final_done.unwrap_or(StreamEvent::Done {
+        let done_ev = final_done.unwrap_or_else(|| StreamEvent::Done {
             stop_reason: StopReason::EndTurn,
-            tool_calls: vec![],
+            tool_calls: take_tool_calls(&mut tools),
         });
         let usage_ev = usage_acc.map(StreamEvent::UsageReport);
         for ev in usage_ev.iter().chain([&done_ev]) {
@@ -1354,7 +1356,7 @@ impl LlmProvider for OpenAiCompatBackend {
         let footer = openai_stream_footer_label(self.inner.display_name.as_str());
         let observer = self.observer();
         tokio::spawn(run_openai_stream(inner, body, cfg, footer, observer, tx));
-        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        Ok(self.inner.redactor.stream(rx))
     }
 }
 

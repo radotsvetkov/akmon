@@ -21,8 +21,10 @@ use tokio::sync::mpsc;
 use crate::config::CompletionConfig;
 use crate::error::ModelError;
 use crate::message::{Message, MessageRole};
+use crate::redact::SecretRedactor;
 use crate::stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent};
 use crate::stream_record::{ResponseRecord, StreamChunkRecord};
+use crate::tool_arguments::parse_tool_arguments;
 use crate::tool_def::ToolDefinition;
 use crate::{AttemptObserver, LlmProvider};
 use crate::{infer_ollama_capability_hint, probe_ollama};
@@ -204,6 +206,7 @@ pub struct OllamaBackend {
     base_url: String,
     model: String,
     client: reqwest::Client,
+    redactor: SecretRedactor,
     attempt_observer: Arc<RwLock<Option<Arc<dyn AttemptObserver>>>>,
     /// Advertised context size (approximate; Ollama does not always expose this per pull).
     context_window_tokens: usize,
@@ -215,6 +218,7 @@ impl Clone for OllamaBackend {
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             client: self.client.clone(),
+            redactor: self.redactor.clone(),
             attempt_observer: Arc::clone(&self.attempt_observer),
             context_window_tokens: self.context_window_tokens,
         }
@@ -229,6 +233,11 @@ impl OllamaBackend {
             base_url.pop();
         }
         let client = build_http_client();
+        // The only credential Ollama can be configured with is a password in the URL.
+        let password = reqwest::Url::parse(&base_url)
+            .ok()
+            .and_then(|url| url.password().map(str::to_owned));
+        let redactor = SecretRedactor::new(password.as_deref());
         let model = model.into();
         let context_window_tokens =
             infer_ollama_capability_hint(&model, None).context_window_tokens_hint;
@@ -236,6 +245,7 @@ impl OllamaBackend {
             base_url,
             model,
             client,
+            redactor,
             attempt_observer: Arc::new(RwLock::new(None)),
             context_window_tokens,
         }
@@ -266,6 +276,7 @@ impl OllamaBackend {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+            .map(|observer| self.redactor.observer(observer))
     }
 
     fn emit_attempt(&self, attempt: AttemptRecord) {
@@ -383,14 +394,9 @@ fn stop_reason_from_line(line: &OllamaChatLine) -> StopReason {
 }
 
 fn parse_arguments_field(v: &serde_json::Value) -> serde_json::Value {
-    if let Some(s) = v.as_str() {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
-            parsed
-        } else {
-            serde_json::Value::String(s.to_string())
-        }
-    } else {
-        v.clone()
+    match v.as_str() {
+        Some(raw) => parse_tool_arguments(raw),
+        None => v.clone(),
     }
 }
 
@@ -1545,6 +1551,7 @@ impl LlmProvider for OllamaBackend {
         config: &CompletionConfig,
     ) -> Result<CompletionStream, ModelError> {
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, ModelError>>(64);
+        let redactor = self.redactor.clone();
         let backend = self.clone();
         let messages_vec: Vec<Message> = messages.to_vec();
         let cfg = config.clone();
@@ -1555,7 +1562,7 @@ impl LlmProvider for OllamaBackend {
             tokio::spawn(run_buffered(backend, messages_vec, cfg, tx));
         }
 
-        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        Ok(redactor.stream(rx))
     }
 }
 

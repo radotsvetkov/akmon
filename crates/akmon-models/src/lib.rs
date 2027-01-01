@@ -16,9 +16,11 @@ mod ollama_models;
 mod openai_compat;
 mod provider_error;
 mod provider_resolution;
+mod redact;
 mod stream;
 pub mod stream_record;
 mod text;
+mod tool_arguments;
 mod tool_def;
 
 use std::sync::Arc;
@@ -48,6 +50,7 @@ pub use provider_resolution::{
     ProviderResolutionCandidate, ProviderResolutionTrace, canonical_provider_id,
 };
 pub use stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent, UsageReport};
+pub use tool_arguments::invalid_tool_arguments;
 pub use tool_def::ToolDefinition;
 
 use async_trait::async_trait;

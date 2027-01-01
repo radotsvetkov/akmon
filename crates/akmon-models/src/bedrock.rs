@@ -17,11 +17,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use crate::anthropic::{ToolAccum, apply_anthropic_sse_json, build_bedrock_anthropic_invoke_json};
+use crate::anthropic::{
+    ToolAccum, apply_anthropic_sse_json, build_bedrock_anthropic_invoke_json, collect_tool_calls,
+};
 use crate::config::CompletionConfig;
 use crate::error::ModelError;
 use crate::message::Message;
 use crate::openai_compat::infer_context_window_tokens;
+use crate::redact::SecretRedactor;
 use crate::stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent, UsageReport};
 use crate::stream_record::{ResponseRecord, StreamChunkRecord};
 use crate::{AttemptObserver, LlmProvider};
@@ -211,6 +214,7 @@ struct BedrockInner {
     access_key_id: Secret<String>,
     secret_access_key: Secret<String>,
     session_token: Option<Secret<String>>,
+    redactor: SecretRedactor,
     client: reqwest::Client,
     name_buf: String,
     context_window: usize,
@@ -239,8 +243,14 @@ impl BedrockBackend {
         });
         let name_buf = format!("bedrock/{model_id}");
         let context_window = infer_context_window_tokens(&model_id);
+        let redactor = SecretRedactor::new(
+            [access_key_id.as_str(), secret_access_key.as_str()]
+                .into_iter()
+                .chain(session_token.as_deref()),
+        );
         Self {
             inner: Arc::new(BedrockInner {
+                redactor,
                 region,
                 model_id,
                 access_key_id: Secret::new(access_key_id),
@@ -258,6 +268,7 @@ impl BedrockBackend {
     #[cfg(test)]
     fn with_endpoint_base(mut self, endpoint_base: String) -> Self {
         let mut inner = BedrockInner {
+            redactor: self.inner.redactor.clone(),
             region: self.inner.region.clone(),
             model_id: self.inner.model_id.clone(),
             access_key_id: Secret::new(self.inner.access_key_id.expose_secret().clone()),
@@ -315,6 +326,7 @@ impl BedrockBackend {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+            .map(|observer| self.inner.redactor.observer(observer))
     }
 }
 
@@ -554,7 +566,9 @@ async fn run_bedrock_response_stream(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = inner
+            .redactor
+            .redact(&resp.text().await.unwrap_or_default());
         let err = match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ModelError::AuthError,
             StatusCode::TOO_MANY_REQUESTS => ModelError::RateLimited {
@@ -841,7 +855,7 @@ async fn run_bedrock_response_stream(
         }
         let done_ev = StreamEvent::Done {
             stop_reason: StopReason::EndTurn,
-            tool_calls: vec![],
+            tool_calls: collect_tool_calls(&mut tool_builds, &mut finished_tools),
         };
         if let Some(obs) = observer.as_ref()
             && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
@@ -933,7 +947,7 @@ impl LlmProvider for BedrockBackend {
             cfg,
             tx,
         ));
-        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        Ok(self.inner.redactor.stream(rx))
     }
 }
 
@@ -1211,5 +1225,38 @@ mod tests {
                 + time::Duration::nanoseconds(999_999_999);
             assert_eq!(sigv4_dates(now), (amz_date.to_owned(), date.to_owned()));
         }
+    }
+
+    #[tokio::test]
+    async fn aws_credentials_in_an_error_body_are_redacted() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_status(400)
+            .with_body(
+                r#"{"message":"Credential=AKIACANARY/20270101 wJalr/CANARY+KEY tok%2FCANARY%3D"}"#,
+            )
+            .create_async()
+            .await;
+        let backend = BedrockBackend::new(
+            "us-east-1".into(),
+            "m".into(),
+            "AKIACANARY".into(),
+            "wJalr/CANARY+KEY".into(),
+            Some("tok/CANARY=".into()),
+        )
+        .with_endpoint_base(server.url());
+        let mut stream = backend
+            .complete(&[], &CompletionConfig::default())
+            .await
+            .expect("complete");
+        let error = stream
+            .next()
+            .await
+            .expect("item")
+            .expect_err("HTTP 400")
+            .to_string();
+        assert!(error.contains("Credential=[REDACTED]/20270101"), "{error}");
+        assert!(!error.contains("CANARY"), "{error}");
     }
 }
