@@ -1,5 +1,8 @@
 //! Bounded, escaped copies of attacker-controlled JSON for reports.
 
+use std::fmt;
+
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
@@ -16,6 +19,78 @@ const MAX_TOTAL_BYTES: usize = 1 << 20;
 
 /// Longest object key kept, in characters.
 const MAX_KEY_CHARS: usize = 200;
+
+/// The object key that `serde_json` reserves for [`RawValue`].
+const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Checks untrusted JSON before it is parsed into a [`Value`].
+///
+/// With the `raw_value` feature, `serde_json` before 1.0.157 parses the string under
+/// [`RESERVED_KEY`] as JSON again, with a fresh depth limit, so nesting that key overflows the stack
+/// (RUSTSEC-2026-0650). This walk never does that and stays within the normal limit.
+///
+/// # Errors
+///
+/// Fails when the input is not JSON, is nested too deeply, or has an object with the reserved key.
+pub(crate) fn refuse_reserved_key(json: &[u8]) -> Result<(), serde_json::Error> {
+    serde_json::from_slice::<NoReservedKey>(json).map(|_| ())
+}
+
+/// Any JSON value without [`RESERVED_KEY`]; keeps nothing.
+struct NoReservedKey;
+
+impl<'de> Deserialize<'de> for NoReservedKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for NoReservedKey {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == RESERVED_KEY {
+                return Err(A::Error::custom("reserved JSON key"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+}
 
 /// How much free-form JSON may still be copied from one config object into the report.
 pub(crate) struct JsonBudget {
@@ -37,6 +112,7 @@ impl JsonBudget {
         let size = raw.get().len();
         if size <= MAX_VALUE_BYTES
             && size <= self.remaining
+            && refuse_reserved_key(raw.get().as_bytes()).is_ok()
             && let Ok(value) = serde_json::from_str(raw.get())
         {
             self.remaining -= size;
@@ -61,5 +137,27 @@ fn escape(value: Value) -> Value {
                 .collect(),
         ),
         scalar => scalar,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_reserved_key_is_refused_at_any_position() {
+        let ok = r#"{"a":[null,true,-1,2,1.5,"$serde_json::private::RawValue"],"b":{}}"#;
+        assert!(refuse_reserved_key(ok.as_bytes()).is_ok());
+        for bad in [
+            r#"{"$serde_json::private::RawValue":"1"}"#,
+            r#"[{"a":1,"b":{"\u0024serde_json::private::RawValue":"1"}}]"#,
+        ] {
+            assert!(refuse_reserved_key(bad.as_bytes()).is_err(), "{bad}");
+            let raw = RawValue::from_string(bad.to_owned()).expect("raw");
+            let admitted = JsonBudget::default().admit(&raw);
+            assert_eq!(admitted["akmon_omitted_bytes"], bad.len());
+        }
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        assert!(refuse_reserved_key(deep.as_bytes()).is_err());
     }
 }

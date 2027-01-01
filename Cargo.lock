@@ -13,8 +13,10 @@ dependencies = [
  "hex",
  "ring",
  "serde_json",
+ "tar",
  "tempfile",
  "time",
+ "zstd",
 ]
 
 [[package]]

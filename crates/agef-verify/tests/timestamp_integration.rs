@@ -72,6 +72,52 @@ fn write_stamped_bundle(path: &Path, signer: &Identity) {
     .expect("write");
 }
 
+/// RUSTSEC-2026-0650: nested `$serde_json::private::RawValue` objects escape the JSON depth limit, so
+/// one manifest field could overflow the verifier's stack.
+#[test]
+fn t_deeply_nested_manifest_json_is_refused_not_a_crash() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("b.akmon");
+    // The key is found however it is spelled in JSON.
+    for key in [
+        "$serde_json::private::RawValue",
+        "\\u0024serde_json::private::RawValue",
+    ] {
+        let mut nested = "1".to_owned();
+        for _ in 0..150 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"{key}":"{text}"}}"#);
+        }
+        write_raw_manifest(&path, format!(r#"{{"timestamps":{nested}}}"#).as_bytes());
+        let out = Command::new(env!("CARGO_BIN_EXE_agef-verify"))
+            .arg(&path)
+            .output()
+            .expect("run agef-verify");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("reserved JSON key"), "{text}");
+    }
+}
+
+/// Writes an archive with this `manifest.json` and an empty `events.bin`.
+fn write_raw_manifest(path: &Path, manifest: &[u8]) {
+    let file = std::fs::File::create(path).expect("create");
+    let mut archive = tar::Builder::new(zstd::Encoder::new(file, 1).expect("zstd"));
+    for (name, bytes) in [("manifest.json", manifest), ("events.bin", &[])] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, name, bytes)
+            .expect("append");
+    }
+    let encoder = archive.into_inner().expect("finish tar");
+    encoder.finish().expect("finish zstd");
+}
+
 #[test]
 fn t_timestamp_flags() {
     let dir = tempdir().expect("tempdir");
