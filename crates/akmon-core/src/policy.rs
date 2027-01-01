@@ -408,20 +408,15 @@ pub fn shell_prefix_matches(command: &str, prefix: &str) -> bool {
     prefix_tokens.all(|token| command_tokens.next() == Some(token))
 }
 
-/// Deny-side prefix match: everything [`shell_prefix_matches`] matches, plus a partial last token
-/// when `prefix` does not end in whitespace.
+/// Deny-side prefix match: whether `command` starts with the text of `prefix`, both with runs of
+/// whitespace collapsed.
 ///
-/// A deny rule `git push --force` has always covered `git push --force-with-lease`; requiring whole
-/// tokens here would silently allow commands that existing policies deny. Ending the prefix with a
-/// space (`rm `) asks for whole tokens only, so `rmdir` is not caught.
+/// Deliberately wider than [`shell_prefix_matches`]: a rule `git push --force` also covers
+/// `git push --force-with-lease`, and `rm -rf ` covers `rm -rfv x`. Whitespace at the end of a
+/// prefix is ignored, so it never narrows a deny rule.
 fn shell_deny_prefix_matches(command: &str, prefix: &str) -> bool {
-    if shell_prefix_matches(command, prefix) {
-        return true;
-    }
     let normalized = collapse_whitespace(prefix);
-    !normalized.is_empty()
-        && !prefix.ends_with(char::is_whitespace)
-        && collapse_whitespace(command).starts_with(&normalized)
+    !normalized.is_empty() && collapse_whitespace(command).starts_with(&normalized)
 }
 
 fn pattern_specificity(pattern: &str) -> usize {
@@ -1718,11 +1713,14 @@ mod tests {
 
     #[test]
     fn shell_deny_prefix_still_covers_longer_flags() {
-        let engine = shell_engine(&["git", "rm", "rmdir"], &["git push --force", "rm "]);
+        let engine = shell_engine(&["git", "rm"], &["git push --force", "rm -rf "]);
         assert!(!shell_allowed(&engine, "git push --force-with-lease"));
         assert!(!shell_allowed(&engine, "git  push  --force=x"));
-        assert!(!shell_allowed(&engine, "rm x"));
-        assert!(shell_allowed(&engine, "rmdir x"));
+        assert!(!shell_allowed(&engine, "rm  -rf x"));
+        assert!(!shell_allowed(&engine, "rm -rfv x"));
+        assert!(!shell_allowed(&engine, "rm -rf/ x"));
+        assert!(!shell_allowed(&engine, "rm -rf"));
+        assert!(shell_allowed(&engine, "rm x"));
     }
 
     #[test]
