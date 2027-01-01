@@ -21,6 +21,7 @@ use crate::config::CompletionConfig;
 use crate::error::ModelError;
 use crate::message::{Message, MessageRole};
 use crate::stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent};
+use crate::stream_record::{ResponseRecord, StreamChunkRecord};
 use crate::tool_def::ToolDefinition;
 use crate::{AttemptObserver, LlmProvider};
 use crate::{infer_ollama_capability_hint, probe_ollama};
@@ -314,31 +315,6 @@ fn map_reqwest_stream_error(e: reqwest::Error) -> ModelError {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
-struct OllamaSynthesizedResponse {
-    text: String,
-    tool_calls: Vec<ModelToolCall>,
-    stop_reason: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct OllamaStreamEventChunk {
-    #[serde(rename = "kind")]
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ModelToolCall>>,
-}
-
 fn canonical_cbor_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, ModelError> {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(value, &mut bytes).map_err(|err| {
@@ -353,14 +329,6 @@ fn sentinel_hash() -> Hash {
     Hash::from_bytes(HashAlgorithm::Sha256, [0_u8; 32])
 }
 
-fn stop_reason_label(reason: &StopReason) -> &'static str {
-    match reason {
-        StopReason::EndTurn => "end_turn",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::ToolUse => "tool_use",
-    }
-}
-
 fn map_model_error_to_attempt_status(err: &ModelError) -> AttemptStatus {
     match err {
         ModelError::RateLimited { .. } => AttemptStatus::RateLimited,
@@ -371,82 +339,6 @@ fn map_model_error_to_attempt_status(err: &ModelError) -> AttemptStatus {
         ModelError::AuthError
         | ModelError::ContextWindowExceeded
         | ModelError::ModelNotFound { .. } => AttemptStatus::ClientError,
-    }
-}
-
-fn stream_event_chunk(event: &StreamEvent) -> OllamaStreamEventChunk {
-    match event {
-        StreamEvent::ProviderReady { provider, model } => OllamaStreamEventChunk {
-            kind: "provider_ready",
-            provider: Some(provider.clone()),
-            model: Some(model.clone()),
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::StatusHint { message } => OllamaStreamEventChunk {
-            kind: "status_hint",
-            provider: None,
-            model: None,
-            message: Some(message.clone()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::TextDelta { text } => OllamaStreamEventChunk {
-            kind: "text_delta",
-            provider: None,
-            model: None,
-            message: None,
-            text: Some(text.clone()),
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => OllamaStreamEventChunk {
-            kind: "done",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: Some(stop_reason_label(stop_reason).to_owned()),
-            tool_calls: Some(tool_calls.clone()),
-        },
-        StreamEvent::UsageReport(_) => OllamaStreamEventChunk {
-            kind: "usage_report",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::Error { error } => OllamaStreamEventChunk {
-            kind: "error",
-            provider: None,
-            model: None,
-            message: Some(error.to_string()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-    }
-}
-
-fn accumulate_response(event: &StreamEvent, response: &mut OllamaSynthesizedResponse) {
-    match event {
-        StreamEvent::TextDelta { text } => response.text.push_str(text),
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => {
-            response.stop_reason = Some(stop_reason_label(stop_reason).to_owned());
-            response.tool_calls = tool_calls.clone();
-        }
-        _ => {}
     }
 }
 
@@ -589,21 +481,21 @@ where
     }
 }
 
-async fn process_json_line(
+/// Parses one NDJSON line into the stream events it carries, in order.
+fn process_json_line(
     line: &str,
-    tx: &mpsc::Sender<Result<StreamEvent, ModelError>>,
-    done_sent: &mut bool,
     pending_tool_calls: &mut Vec<ModelToolCall>,
     received_content: &mut bool,
     received_tool_calls: &mut bool,
     first_token: Option<&Arc<AtomicBool>>,
-) -> Result<(), ModelError> {
+) -> Result<Vec<StreamEvent>, ModelError> {
+    let mut events = Vec::new();
     let v: JsonValue = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => {
             let peek: String = line.chars().take(100).collect();
             tracing::debug!("Ollama: skipping unparseable line: {peek:?}");
-            return Ok(());
+            return Ok(events);
         }
     };
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
@@ -620,7 +512,7 @@ async fn process_json_line(
         Err(_) => {
             let peek: String = line.chars().take(100).collect();
             tracing::debug!("Ollama: skipping line that is not a chat chunk: {peek:?}");
-            return Ok(());
+            return Ok(events);
         }
     };
 
@@ -628,11 +520,9 @@ async fn process_json_line(
         && !msg.content.is_empty()
     {
         *received_content = true;
-        let _ = tx
-            .send(Ok(StreamEvent::TextDelta {
-                text: msg.content.clone(),
-            }))
-            .await;
+        events.push(StreamEvent::TextDelta {
+            text: msg.content.clone(),
+        });
     }
 
     let from_line = extract_tool_calls_from_line(&parsed);
@@ -643,18 +533,15 @@ async fn process_json_line(
     }
 
     if parsed.done {
-        *done_sent = true;
         let mut tool_calls = extract_tool_calls_from_line(&parsed);
         if tool_calls.is_empty() {
             tool_calls = pending_tool_calls.clone();
         }
         let reason = finalize_stop_reason(&parsed, &tool_calls);
-        let _ = tx
-            .send(Ok(StreamEvent::Done {
-                stop_reason: reason,
-                tool_calls,
-            }))
-            .await;
+        events.push(StreamEvent::Done {
+            stop_reason: reason,
+            tool_calls,
+        });
     }
 
     let content_hit = parsed
@@ -667,7 +554,7 @@ async fn process_json_line(
         f.store(true, Ordering::SeqCst);
     }
 
-    Ok(())
+    Ok(events)
 }
 
 async fn ollama_model_missing_error(base_url: &str, model_name: &str) -> ModelError {
@@ -967,12 +854,14 @@ async fn run_streaming(
         }
     };
 
-    let mut done_sent = false;
+    // Sent only after the attempt is recorded: the journaling wrapper closes the provider call as
+    // soon as it sees `Done`, and an attempt recorded later would be lost.
+    let mut final_done: Option<StreamEvent> = None;
     let mut pending_tool_calls: Vec<ModelToolCall> = Vec::new();
     let mut received_content = false;
     let mut received_tool_calls = false;
     let mut chunk_hashes: Vec<Hash> = Vec::new();
-    let mut response_synth = OllamaSynthesizedResponse::default();
+    let mut response_synth = ResponseRecord::default();
     let mut first = true;
     loop {
         let line = if first {
@@ -1044,76 +933,58 @@ async fn run_streaming(
             }
         };
 
-        if let Err(e) = process_json_line(
+        let events = match process_json_line(
             &line,
-            &tx,
-            &mut done_sent,
             &mut pending_tool_calls,
             &mut received_content,
             &mut received_tool_calls,
             Some(&first_token_received),
-        )
-        .await
-        {
-            if let Some(request_hash) = request_hash.clone()
-                && let Some(obs) = observer.as_ref()
-            {
-                let ended_at = time::OffsetDateTime::now_utc();
-                let response_hash = canonical_cbor_bytes(&response_synth)
-                    .ok()
-                    .and_then(|bytes| obs.put_object(&bytes).ok());
-                let stream_hash = canonical_cbor_bytes(&chunk_hashes)
-                    .ok()
-                    .and_then(|bytes| obs.put_object(&bytes).ok());
-                backend.emit_attempt(AttemptRecord {
-                    attempt_number: 1,
-                    started_at,
-                    ended_at,
-                    status: map_model_error_to_attempt_status(&e),
-                    request_hash,
-                    response_hash,
-                    stream_hash,
-                    error_message: Some(e.to_string()),
-                });
+        ) {
+            Ok(events) => events,
+            Err(e) => {
+                if let Some(request_hash) = request_hash.clone()
+                    && let Some(obs) = observer.as_ref()
+                {
+                    let ended_at = time::OffsetDateTime::now_utc();
+                    let response_hash = canonical_cbor_bytes(&response_synth)
+                        .ok()
+                        .and_then(|bytes| obs.put_object(&bytes).ok());
+                    let stream_hash = canonical_cbor_bytes(&chunk_hashes)
+                        .ok()
+                        .and_then(|bytes| obs.put_object(&bytes).ok());
+                    backend.emit_attempt(AttemptRecord {
+                        attempt_number: 1,
+                        started_at,
+                        ended_at,
+                        status: map_model_error_to_attempt_status(&e),
+                        request_hash,
+                        response_hash,
+                        stream_hash,
+                        error_message: Some(e.to_string()),
+                    });
+                }
+                let _ = tx.send(Err(e)).await;
+                return;
             }
-            let _ = tx.send(Err(e)).await;
-            return;
-        }
+        };
 
-        if let Ok(v) = serde_json::from_str::<JsonValue>(&line)
-            && let Ok(parsed) = serde_json::from_value::<OllamaChatLine>(v)
-        {
-            if let Some(msg) = &parsed.message
-                && !msg.content.is_empty()
+        for ev in events {
+            if let Some(obs) = observer.as_ref()
+                && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&ev))
+                && let Ok(hash) = obs.put_object(&bytes)
             {
-                let ev = StreamEvent::TextDelta {
-                    text: msg.content.clone(),
-                };
-                if let Some(obs) = observer.as_ref()
-                    && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&ev))
-                    && let Ok(hash) = obs.put_object(&bytes)
-                {
-                    chunk_hashes.push(hash);
-                }
-                accumulate_response(&ev, &mut response_synth);
+                chunk_hashes.push(hash);
             }
-            if parsed.done {
-                let tool_calls = extract_tool_calls_from_line(&parsed);
-                let reason = finalize_stop_reason(&parsed, &tool_calls);
-                let done_ev = StreamEvent::Done {
-                    stop_reason: reason,
-                    tool_calls,
-                };
-                if let Some(obs) = observer.as_ref()
-                    && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&done_ev))
-                    && let Ok(hash) = obs.put_object(&bytes)
-                {
-                    chunk_hashes.push(hash);
-                }
-                accumulate_response(&done_ev, &mut response_synth);
+            response_synth.accumulate(&ev);
+            if matches!(ev, StreamEvent::Done { .. }) {
+                final_done = Some(ev);
+                break;
+            }
+            if tx.send(Ok(ev)).await.is_err() {
+                return;
             }
         }
-        if done_sent {
+        if final_done.is_some() {
             break;
         }
     }
@@ -1144,26 +1015,21 @@ async fn run_streaming(
         return;
     }
 
-    if !done_sent {
+    let done_ev = final_done.unwrap_or_else(|| {
+        let done_ev = StreamEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            tool_calls: vec![],
+        };
         if let Some(obs) = observer.as_ref() {
-            let done_ev = StreamEvent::Done {
-                stop_reason: StopReason::EndTurn,
-                tool_calls: vec![],
-            };
-            if let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&done_ev))
+            if let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
                 && let Ok(hash) = obs.put_object(&bytes)
             {
                 chunk_hashes.push(hash);
             }
-            accumulate_response(&done_ev, &mut response_synth);
+            response_synth.accumulate(&done_ev);
         }
-        let _ = tx
-            .send(Ok(StreamEvent::Done {
-                stop_reason: StopReason::EndTurn,
-                tool_calls: vec![],
-            }))
-            .await;
-    }
+        done_ev
+    });
 
     if let Some(request_hash) = request_hash
         && let Some(obs) = observer.as_ref()
@@ -1193,6 +1059,7 @@ async fn run_streaming(
                         stream_hash: None,
                         error_message: Some(err.to_string()),
                     });
+                    let _ = tx.send(Ok(done_ev)).await;
                     return;
                 }
             }
@@ -1218,6 +1085,7 @@ async fn run_streaming(
                         stream_hash: None,
                         error_message: Some(err.to_string()),
                     });
+                    let _ = tx.send(Ok(done_ev)).await;
                     return;
                 }
             }
@@ -1233,6 +1101,7 @@ async fn run_streaming(
             error_message: None,
         });
     }
+    let _ = tx.send(Ok(done_ev)).await;
 }
 
 async fn run_buffered(
@@ -1536,7 +1405,7 @@ async fn run_buffered(
         return;
     }
     let mut chunk_hashes: Vec<Hash> = Vec::new();
-    let mut synth = OllamaSynthesizedResponse::default();
+    let mut synth = ResponseRecord::default();
     if let Some(msg) = parsed.message.as_ref()
         && !msg.content.is_empty()
     {
@@ -1544,30 +1413,24 @@ async fn run_buffered(
             text: msg.content.clone(),
         };
         if let Some(obs) = observer.as_ref()
-            && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&ev))
+            && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&ev))
             && let Ok(hash) = obs.put_object(&bytes)
         {
             chunk_hashes.push(hash);
         }
-        accumulate_response(&ev, &mut synth);
+        synth.accumulate(&ev);
     }
     let done_ev = StreamEvent::Done {
-        stop_reason: reason.clone(),
-        tool_calls: tool_calls.clone(),
+        stop_reason: reason,
+        tool_calls,
     };
     if let Some(obs) = observer.as_ref()
-        && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&done_ev))
+        && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
         && let Ok(hash) = obs.put_object(&bytes)
     {
         chunk_hashes.push(hash);
     }
-    accumulate_response(&done_ev, &mut synth);
-    let _ = tx
-        .send(Ok(StreamEvent::Done {
-            stop_reason: reason,
-            tool_calls,
-        }))
-        .await;
+    synth.accumulate(&done_ev);
 
     if let Some(request_hash) = request_hash
         && let Some(obs) = observer.as_ref()
@@ -1601,6 +1464,7 @@ async fn run_buffered(
             error_message: None,
         });
     }
+    let _ = tx.send(Ok(done_ev)).await;
 }
 
 #[async_trait]

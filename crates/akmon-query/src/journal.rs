@@ -353,9 +353,7 @@ mod journal_contains_session_tests {
     #[test]
     fn journal_left_half_created_by_an_earlier_release_is_usable() {
         let tmp = tempdir().unwrap();
-        drop(
-            RedbObjectStore::create(&journal_db_path(tmp.path()), HashAlgorithm::Sha256).unwrap(),
-        );
+        drop(RedbObjectStore::create(&journal_db_path(tmp.path()), HashAlgorithm::Sha256).unwrap());
         open_or_resume_journal_in(tmp.path(), Uuid::new_v4(), false).expect("open");
     }
 

@@ -24,8 +24,8 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
 use crate::{
-    CompletionConfig, CompletionStream, LlmProvider, Message, ModelError, ModelToolCall,
-    StopReason, StreamEvent, UsageReport,
+    CompletionConfig, CompletionStream, LlmProvider, Message, ModelError, StreamEvent,
+    stream_record::{ResponseRecord, StreamChunkRecord},
 };
 
 /// Receives one [`AttemptRecord`] per HTTP attempt within a logical
@@ -189,7 +189,7 @@ pin_project! {
         started_at: time::OffsetDateTime,
         collector: Arc<AttemptCollector<S>>,
         chunk_hashes: Vec<Hash>,
-        response: SynthesizedResponse,
+        response: ResponseRecord,
         last_error: Option<ModelError>,
         done_seen: bool,
         finalized: bool,
@@ -219,7 +219,7 @@ where
             started_at,
             collector,
             chunk_hashes: Vec::new(),
-            response: SynthesizedResponse::default(),
+            response: ResponseRecord::default(),
             last_error: None,
             done_seen: false,
             finalized: false,
@@ -317,7 +317,7 @@ where
                                 return Poll::Ready(Some(Err(err)));
                             }
                         }
-                        accumulate_response(event, &mut this.response);
+                        this.response.accumulate(event);
                         // Finalize before yielding `Done` so consumers that stop polling after the
                         // terminal event still persist [`EventKind::ProviderCall`] in this poll.
                         if matches!(event, StreamEvent::Done { .. }) {
@@ -375,33 +375,6 @@ impl Serialize for ConfigPayload<'_> {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
-struct SynthesizedResponse {
-    text: String,
-    tool_calls: Vec<ModelToolCall>,
-    stop_reason: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct StreamEventChunk {
-    #[serde(rename = "kind")]
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ModelToolCall>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    usage: Option<UsageReport>,
-}
-
 fn canonical_cbor_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, ModelError> {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(value, &mut bytes).map_err(|err| ModelError::StreamInterrupted {
@@ -422,103 +395,13 @@ fn store_stream_event_chunk<S: ObjectStore>(
     store: &S,
     event: &StreamEvent,
 ) -> Result<Hash, ModelError> {
-    let chunk = stream_event_chunk(event);
+    let chunk = StreamChunkRecord::from(event);
     let bytes = canonical_cbor_bytes(&chunk)?;
     put_bytes(store, &bytes)
 }
 
-fn stream_event_chunk(event: &StreamEvent) -> StreamEventChunk {
-    match event {
-        StreamEvent::ProviderReady { provider, model } => StreamEventChunk {
-            kind: "provider_ready",
-            provider: Some(provider.clone()),
-            model: Some(model.clone()),
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-        StreamEvent::StatusHint { message } => StreamEventChunk {
-            kind: "status_hint",
-            provider: None,
-            model: None,
-            message: Some(message.clone()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-        StreamEvent::TextDelta { text } => StreamEventChunk {
-            kind: "text_delta",
-            provider: None,
-            model: None,
-            message: None,
-            text: Some(text.clone()),
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => StreamEventChunk {
-            kind: "done",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: Some(stop_reason_label(stop_reason).to_owned()),
-            tool_calls: Some(tool_calls.clone()),
-            usage: None,
-        },
-        StreamEvent::UsageReport(usage) => StreamEventChunk {
-            kind: "usage_report",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: Some(usage.clone()),
-        },
-        StreamEvent::Error { error } => StreamEventChunk {
-            kind: "error",
-            provider: None,
-            model: None,
-            message: Some(error.to_string()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-    }
-}
-
-fn stop_reason_label(reason: &StopReason) -> &'static str {
-    match reason {
-        StopReason::EndTurn => "end_turn",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::ToolUse => "tool_use",
-    }
-}
-
-fn accumulate_response(event: &StreamEvent, response: &mut SynthesizedResponse) {
-    match event {
-        StreamEvent::TextDelta { text } => response.text.push_str(text),
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => {
-            response.stop_reason = Some(stop_reason_label(stop_reason).to_owned());
-            response.tool_calls = tool_calls.clone();
-        }
-        _ => {}
-    }
-}
-
 fn response_hash_for_final<S: ObjectStore>(
-    response: &SynthesizedResponse,
+    response: &ResponseRecord,
     store: &S,
 ) -> Result<Option<Hash>, ModelError> {
     let has_response = !response.text.is_empty()
@@ -671,7 +554,7 @@ mod tests {
     use async_trait::async_trait;
     use futures::StreamExt;
 
-    use super::{AttemptCollector, AttemptObserver, JournalingProvider};
+    use super::{AttemptCollector, AttemptObserver, JournalingProvider, StreamChunkRecord};
     use crate::{
         CompletionConfig, CompletionStream, LlmProvider, Message, ModelError, StreamEvent,
     };
@@ -1132,7 +1015,7 @@ mod tests {
             .iter()
             .map(|evt| match evt {
                 Ok(ev) => {
-                    let bytes = super::canonical_cbor_bytes(&super::stream_event_chunk(ev))
+                    let bytes = super::canonical_cbor_bytes(&StreamChunkRecord::from(ev))
                         .expect("chunk bytes");
                     digest_bytes(store.algorithm(), &bytes)
                 }

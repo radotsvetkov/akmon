@@ -1,0 +1,143 @@
+//! What the real adapters record about a successful stream, against a local mock server.
+
+use std::sync::{Arc, Mutex};
+
+use akmon_core::Secret;
+use akmon_journal::{
+    AttemptRecord, AttemptStatus, EventKind, Hash, HashAlgorithm, MemoryObjectStore,
+    MemorySessionGraph, ObjectStore, SessionGraph,
+};
+use akmon_models::stream_record::StreamChunkRecord;
+use akmon_models::{
+    AnthropicBackend, CompletionConfig, JournalingProvider, LlmProvider, Message, MessageRole,
+    OllamaBackend, OpenAiCompatBackend, StreamEvent, UsageReport,
+};
+use futures::StreamExt;
+
+/// Completes once through the journaling wrapper, stopping at `Done` as the agent loop does.
+/// Returns the recorded attempts and the recorded stream chunks of the provider call.
+async fn record(
+    provider: Arc<dyn LlmProvider + Send + Sync>,
+) -> (Vec<AttemptRecord>, Vec<StreamChunkRecord>) {
+    let store = Arc::new(MemoryObjectStore::new(HashAlgorithm::Sha256));
+    let mut graph = MemorySessionGraph::open_new(Arc::clone(&store), uuid::Uuid::new_v4());
+    let blob = store.put(b"x").unwrap();
+    graph
+        .append(EventKind::SessionStart {
+            cwd_hash: blob.clone(),
+            config_hash: blob,
+        })
+        .unwrap();
+    let graph = Arc::new(Mutex::new(graph));
+    let wrapped =
+        JournalingProvider::new(provider, "p".into(), Arc::clone(&store), Arc::clone(&graph));
+    let messages = [Message {
+        role: MessageRole::User,
+        content: "hello".into(),
+    }];
+    let mut stream = wrapped
+        .complete(&messages, &CompletionConfig::default())
+        .await
+        .unwrap();
+    while let Some(item) = stream.next().await {
+        if matches!(item.unwrap(), StreamEvent::Done { .. }) {
+            break;
+        }
+    }
+    drop(stream);
+    let history = graph.lock().unwrap().history().unwrap();
+    let Some(EventKind::ProviderCall {
+        attempts,
+        stream_hash,
+        ..
+    }) = history.last().map(|(_, e)| e.kind.clone())
+    else {
+        panic!("no provider call recorded");
+    };
+    let list = store.get(&stream_hash.unwrap()).unwrap().unwrap();
+    let hashes: Vec<Hash> = ciborium::de::from_reader(list.as_ref()).unwrap();
+    let chunks = hashes
+        .iter()
+        .map(|h| ciborium::de::from_reader(store.get(h).unwrap().unwrap().as_ref()).unwrap())
+        .collect();
+    // The attempt must be the adapter's own (its request object is the HTTP body it sent), not one
+    // the wrapper synthesized because the adapter reported too late.
+    for attempt in &attempts {
+        let body = store.get(&attempt.request_hash).unwrap().unwrap();
+        let body: serde_json::Value = ciborium::de::from_reader(body.as_ref()).unwrap();
+        assert!(body.get("model").is_some(), "{body}");
+    }
+    (attempts, chunks)
+}
+
+async fn server_with(path: &str, body: &str) -> (mockito::ServerGuard, mockito::Mock) {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", path)
+        .with_status(200)
+        .with_body(body)
+        .expect_at_least(1)
+        .create_async()
+        .await;
+    (server, mock)
+}
+
+fn recorded_usage(chunks: &[StreamChunkRecord]) -> Option<UsageReport> {
+    chunks
+        .iter()
+        .find(|c| c.kind == "usage_report")
+        .and_then(|c| c.usage.clone())
+}
+
+const OPENAI_BODY: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+    "\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openai_usage_is_recorded_with_its_value_and_the_attempt_is_never_lost() {
+    let (server, _mock) = server_with("/chat/completions", OPENAI_BODY).await;
+    // Repeated because the attempt used to race with the consumer seeing `Done`.
+    for _ in 0..25 {
+        let backend = OpenAiCompatBackend::custom(server.url(), "k".into(), "gpt-4o".into());
+        let (attempts, chunks) = record(Arc::new(backend)).await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, AttemptStatus::Success);
+        let usage = recorded_usage(&chunks).expect("usage value");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+    }
+}
+
+#[tokio::test]
+async fn anthropic_usage_is_recorded_with_its_value() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+    );
+    let (server, _mock) = server_with("/v1/messages", body).await;
+    let backend =
+        AnthropicBackend::with_base_url(Secret::new("k".into()), "claude-x", server.url());
+    let (_, chunks) = record(Arc::new(backend)).await;
+    let usage = recorded_usage(&chunks).expect("usage value");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+}
+
+/// Ollama sends tool calls on a line before `done: true`; the record used to drop them.
+#[tokio::test]
+async fn ollama_tool_calls_from_an_earlier_line_are_recorded() {
+    let body = concat!(
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"hi\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}}]},\"done\":false}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+    );
+    let (server, _mock) = server_with("/api/chat", body).await;
+    let backend = OllamaBackend::new(server.url(), "qwen");
+    let (attempts, chunks) = record(Arc::new(backend)).await;
+    assert_eq!(attempts.len(), 1);
+    let done = chunks.last().unwrap();
+    assert_eq!(done.kind, "done");
+    assert_eq!(done.stop_reason.as_deref(), Some("tool_use"));
+    assert_eq!(done.tool_calls.as_ref().unwrap()[0].name, "read_file");
+}

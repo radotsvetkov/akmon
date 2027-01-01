@@ -20,6 +20,7 @@ use crate::error::ModelError;
 use crate::max_tokens::max_tokens_for_openai_style_model;
 use crate::message::{Message, MessageRole};
 use crate::stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent, UsageReport};
+use crate::stream_record::{ResponseRecord, StreamChunkRecord};
 use crate::tool_def::ToolDefinition;
 use crate::{AttemptObserver, LlmProvider};
 use akmon_journal::{AttemptRecord, AttemptStatus, Hash, HashAlgorithm};
@@ -473,31 +474,6 @@ fn map_stream_err(e: reqwest::Error) -> ModelError {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
-struct OpenAiSynthesizedResponse {
-    text: String,
-    tool_calls: Vec<ModelToolCall>,
-    stop_reason: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct OpenAiStreamEventChunk {
-    #[serde(rename = "kind")]
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ModelToolCall>>,
-}
-
 fn canonical_cbor_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, ModelError> {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(value, &mut bytes).map_err(|err| {
@@ -510,14 +486,6 @@ fn canonical_cbor_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Mod
 
 fn sentinel_hash() -> Hash {
     Hash::from_bytes(HashAlgorithm::Sha256, [0_u8; 32])
-}
-
-fn stop_reason_label(reason: &StopReason) -> &'static str {
-    match reason {
-        StopReason::EndTurn => "end_turn",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::ToolUse => "tool_use",
-    }
 }
 
 fn map_model_error_to_attempt_status(err: &ModelError) -> AttemptStatus {
@@ -540,82 +508,6 @@ fn map_http_status_to_attempt_status(status: StatusCode) -> AttemptStatus {
         500..=599 => AttemptStatus::ServerError,
         400..=499 => AttemptStatus::ClientError,
         _ => AttemptStatus::Other(format!("unexpected HTTP status {status}")),
-    }
-}
-
-fn stream_event_chunk(event: &StreamEvent) -> OpenAiStreamEventChunk {
-    match event {
-        StreamEvent::ProviderReady { provider, model } => OpenAiStreamEventChunk {
-            kind: "provider_ready",
-            provider: Some(provider.clone()),
-            model: Some(model.clone()),
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::StatusHint { message } => OpenAiStreamEventChunk {
-            kind: "status_hint",
-            provider: None,
-            model: None,
-            message: Some(message.clone()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::TextDelta { text } => OpenAiStreamEventChunk {
-            kind: "text_delta",
-            provider: None,
-            model: None,
-            message: None,
-            text: Some(text.clone()),
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => OpenAiStreamEventChunk {
-            kind: "done",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: Some(stop_reason_label(stop_reason).to_owned()),
-            tool_calls: Some(tool_calls.clone()),
-        },
-        StreamEvent::UsageReport(_) => OpenAiStreamEventChunk {
-            kind: "usage_report",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::Error { error } => OpenAiStreamEventChunk {
-            kind: "error",
-            provider: None,
-            model: None,
-            message: Some(error.to_string()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-    }
-}
-
-fn accumulate_response(event: &StreamEvent, response: &mut OpenAiSynthesizedResponse) {
-    match event {
-        StreamEvent::TextDelta { text } => response.text.push_str(text),
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => {
-            response.stop_reason = Some(stop_reason_label(stop_reason).to_owned());
-            response.tool_calls = tool_calls.clone();
-        }
-        _ => {}
     }
 }
 
@@ -1100,7 +992,7 @@ async fn run_openai_stream(
             model: inner.model.clone(),
         };
         if let Some(obs) = observer.as_ref()
-            && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&provider_ready))
+            && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&provider_ready))
         {
             let _ = obs.put_object(&bytes);
         }
@@ -1109,7 +1001,7 @@ async fn run_openai_stream(
         let mut byte_stream = resp.bytes_stream();
         let mut buf = String::new();
         let mut chunk_hashes: Vec<Hash> = Vec::new();
-        let mut response_synth = OpenAiSynthesizedResponse::default();
+        let mut response_synth = ResponseRecord::default();
         let deadline = Duration::from_millis(config.first_token_deadline_ms);
         let first =
             match tokio::time::timeout(deadline, read_next_sse_event(&mut buf, &mut byte_stream))
@@ -1181,7 +1073,9 @@ async fn run_openai_stream(
 
         let mut tools: BTreeMap<u32, ToolPart> = BTreeMap::new();
         let mut usage_acc: Option<UsageReport> = None;
-        let mut done_sent = false;
+        // Sent only after the attempt is recorded: the journaling wrapper closes the provider call
+        // as soon as it sees `Done`, and an attempt recorded later would be lost.
+        let mut final_done: Option<StreamEvent> = None;
         let mut pending = Some(first);
         loop {
             let block = match pending.take() {
@@ -1220,12 +1114,12 @@ async fn run_openai_stream(
             let v = match sse_block_to_json(&block) {
                 Ok(Some(x)) => x,
                 Ok(None) => {
-                    if !done_sent {
+                    if final_done.is_none() {
                         if let Some(snap) = usage_acc.clone() {
                             let usage_ev = StreamEvent::UsageReport(snap);
                             if let Some(obs) = observer.as_ref()
                                 && let Ok(bytes) =
-                                    canonical_cbor_bytes(&stream_event_chunk(&usage_ev))
+                                    canonical_cbor_bytes(&StreamChunkRecord::from(&usage_ev))
                                 && let Ok(hash) = obs.put_object(&bytes)
                             {
                                 chunk_hashes.push(hash);
@@ -1237,14 +1131,14 @@ async fn run_openai_stream(
                             tool_calls: vec![],
                         };
                         if let Some(obs) = observer.as_ref()
-                            && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&done_ev))
+                            && let Ok(bytes) =
+                                canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
                             && let Ok(hash) = obs.put_object(&bytes)
                         {
                             chunk_hashes.push(hash);
                         }
-                        accumulate_response(&done_ev, &mut response_synth);
-                        let _ = tx.send(Ok(done_ev)).await;
-                        done_sent = true;
+                        response_synth.accumulate(&done_ev);
+                        final_done = Some(done_ev);
                     }
                     break;
                 }
@@ -1306,29 +1200,30 @@ async fn run_openai_stream(
 
             for ev in events {
                 if let Some(obs) = observer.as_ref()
-                    && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&ev))
+                    && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&ev))
                     && let Ok(hash) = obs.put_object(&bytes)
                 {
                     chunk_hashes.push(hash);
                 }
-                accumulate_response(&ev, &mut response_synth);
+                response_synth.accumulate(&ev);
                 if matches!(ev, StreamEvent::Done { .. }) {
-                    done_sent = true;
+                    final_done = Some(ev);
+                    break;
                 }
                 if tx.send(Ok(ev)).await.is_err() {
                     return;
                 }
             }
-            if done_sent {
+            if final_done.is_some() {
                 break;
             }
         }
 
-        if !done_sent {
+        if final_done.is_none() {
             if let Some(snap) = usage_acc {
                 let usage_ev = StreamEvent::UsageReport(snap);
                 if let Some(obs) = observer.as_ref()
-                    && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&usage_ev))
+                    && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&usage_ev))
                     && let Ok(hash) = obs.put_object(&bytes)
                 {
                     chunk_hashes.push(hash);
@@ -1340,13 +1235,13 @@ async fn run_openai_stream(
                 tool_calls: vec![],
             };
             if let Some(obs) = observer.as_ref()
-                && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&done_ev))
+                && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
                 && let Ok(hash) = obs.put_object(&bytes)
             {
                 chunk_hashes.push(hash);
             }
-            accumulate_response(&done_ev, &mut response_synth);
-            let _ = tx.send(Ok(done_ev)).await;
+            response_synth.accumulate(&done_ev);
+            final_done = Some(done_ev);
         }
 
         if let Some(request_hash) = request_hash
@@ -1380,6 +1275,9 @@ async fn run_openai_stream(
                 stream_hash,
                 error_message: None,
             });
+        }
+        if let Some(done_ev) = final_done {
+            let _ = tx.send(Ok(done_ev)).await;
         }
         return;
     }

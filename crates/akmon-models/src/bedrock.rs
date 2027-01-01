@@ -24,6 +24,7 @@ use crate::error::ModelError;
 use crate::message::Message;
 use crate::openai_compat::infer_context_window_tokens;
 use crate::stream::{CompletionStream, ModelToolCall, StopReason, StreamEvent, UsageReport};
+use crate::stream_record::{ResponseRecord, StreamChunkRecord};
 use crate::{AttemptObserver, LlmProvider};
 use akmon_journal::{AttemptRecord, AttemptStatus, Hash, HashAlgorithm};
 
@@ -301,31 +302,6 @@ impl BedrockBackend {
     }
 }
 
-#[derive(Debug, Default, serde::Serialize)]
-struct BedrockSynthesizedResponse {
-    text: String,
-    tool_calls: Vec<ModelToolCall>,
-    stop_reason: Option<String>,
-}
-
-#[derive(Debug, serde::Serialize)]
-struct BedrockStreamEventChunk {
-    #[serde(rename = "kind")]
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ModelToolCall>>,
-}
-
 fn canonical_cbor_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, ModelError> {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(value, &mut bytes).map_err(|err| {
@@ -340,14 +316,6 @@ fn sentinel_hash() -> Hash {
     Hash::from_bytes(HashAlgorithm::Sha256, [0_u8; 32])
 }
 
-fn stop_reason_label(reason: &StopReason) -> &'static str {
-    match reason {
-        StopReason::EndTurn => "end_turn",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::ToolUse => "tool_use",
-    }
-}
-
 fn map_model_error_to_attempt_status(err: &ModelError) -> AttemptStatus {
     match err {
         ModelError::RateLimited { .. } => AttemptStatus::RateLimited,
@@ -358,82 +326,6 @@ fn map_model_error_to_attempt_status(err: &ModelError) -> AttemptStatus {
         ModelError::AuthError
         | ModelError::ContextWindowExceeded
         | ModelError::ModelNotFound { .. } => AttemptStatus::ClientError,
-    }
-}
-
-fn stream_event_chunk(event: &StreamEvent) -> BedrockStreamEventChunk {
-    match event {
-        StreamEvent::ProviderReady { provider, model } => BedrockStreamEventChunk {
-            kind: "provider_ready",
-            provider: Some(provider.clone()),
-            model: Some(model.clone()),
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::StatusHint { message } => BedrockStreamEventChunk {
-            kind: "status_hint",
-            provider: None,
-            model: None,
-            message: Some(message.clone()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::TextDelta { text } => BedrockStreamEventChunk {
-            kind: "text_delta",
-            provider: None,
-            model: None,
-            message: None,
-            text: Some(text.clone()),
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => BedrockStreamEventChunk {
-            kind: "done",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: Some(stop_reason_label(stop_reason).to_owned()),
-            tool_calls: Some(tool_calls.clone()),
-        },
-        StreamEvent::UsageReport(_) => BedrockStreamEventChunk {
-            kind: "usage_report",
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-        StreamEvent::Error { error } => BedrockStreamEventChunk {
-            kind: "error",
-            provider: None,
-            model: None,
-            message: Some(error.to_string()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-        },
-    }
-}
-
-fn accumulate_response(event: &StreamEvent, response: &mut BedrockSynthesizedResponse) {
-    match event {
-        StreamEvent::TextDelta { text } => response.text.push_str(text),
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => {
-            response.stop_reason = Some(stop_reason_label(stop_reason).to_owned());
-            response.tool_calls = tool_calls.clone();
-        }
-        _ => {}
     }
 }
 
@@ -685,7 +577,7 @@ async fn run_bedrock_response_stream(
         model: inner.model_id.clone(),
     };
     if let Some(obs) = observer.as_ref()
-        && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&provider_ready))
+        && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&provider_ready))
     {
         let _ = obs.put_object(&bytes);
     }
@@ -696,9 +588,11 @@ async fn run_bedrock_response_stream(
     let mut tool_builds: BTreeMap<usize, ToolAccum> = BTreeMap::new();
     let mut finished_tools: BTreeMap<usize, ModelToolCall> = BTreeMap::new();
     let mut usage_acc: Option<UsageReport> = None;
-    let mut done_sent = false;
+    // Sent only after the attempt is recorded: the journaling wrapper closes the provider call
+    // as soon as it sees `Done`, and an attempt recorded later would be lost.
+    let mut final_done: Option<StreamEvent> = None;
     let mut chunk_hashes: Vec<Hash> = Vec::new();
-    let mut response_synth = BedrockSynthesizedResponse::default();
+    let mut response_synth = ResponseRecord::default();
 
     let deadline = Duration::from_millis(config.first_token_deadline_ms);
     let first =
@@ -901,29 +795,30 @@ async fn run_bedrock_response_stream(
 
         for ev in events {
             if let Some(obs) = observer.as_ref()
-                && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&ev))
+                && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&ev))
                 && let Ok(hash) = obs.put_object(&bytes)
             {
                 chunk_hashes.push(hash);
             }
-            accumulate_response(&ev, &mut response_synth);
+            response_synth.accumulate(&ev);
             if matches!(ev, StreamEvent::Done { .. }) {
-                done_sent = true;
+                final_done = Some(ev);
+                break;
             }
             if tx.send(Ok(ev)).await.is_err() {
                 return;
             }
         }
-        if done_sent {
+        if final_done.is_some() {
             break;
         }
     }
 
-    if !done_sent {
+    if final_done.is_none() {
         if let Some(ref snap) = usage_acc {
             let usage_ev = StreamEvent::UsageReport(snap.clone());
             if let Some(obs) = observer.as_ref()
-                && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&usage_ev))
+                && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&usage_ev))
                 && let Ok(hash) = obs.put_object(&bytes)
             {
                 chunk_hashes.push(hash);
@@ -935,13 +830,13 @@ async fn run_bedrock_response_stream(
             tool_calls: vec![],
         };
         if let Some(obs) = observer.as_ref()
-            && let Ok(bytes) = canonical_cbor_bytes(&stream_event_chunk(&done_ev))
+            && let Ok(bytes) = canonical_cbor_bytes(&StreamChunkRecord::from(&done_ev))
             && let Ok(hash) = obs.put_object(&bytes)
         {
             chunk_hashes.push(hash);
         }
-        accumulate_response(&done_ev, &mut response_synth);
-        let _ = tx.send(Ok(done_ev)).await;
+        response_synth.accumulate(&done_ev);
+        final_done = Some(done_ev);
     }
 
     if let Some(request_hash) = request_hash
@@ -975,6 +870,9 @@ async fn run_bedrock_response_stream(
             stream_hash,
             error_message: None,
         });
+    }
+    if let Some(done_ev) = final_done {
+        let _ = tx.send(Ok(done_ev)).await;
     }
 }
 
@@ -1173,12 +1071,19 @@ mod tests {
         });
         let done = serde_json::json!({
             "type": "message_delta",
-            "delta": { "stop_reason": "end_turn" }
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "input_tokens": 11, "output_tokens": 7 }
         });
         let outer1 = serde_json::json!({ "bytes": base64::engine::general_purpose::STANDARD.encode(text1.to_string().as_bytes()) });
         let outer2 = serde_json::json!({ "bytes": base64::engine::general_purpose::STANDARD.encode(text2.to_string().as_bytes()) });
         let outer3 = serde_json::json!({ "bytes": base64::engine::general_purpose::STANDARD.encode(done.to_string().as_bytes()) });
+        let start = serde_json::json!({
+            "type": "message_start",
+            "message": { "usage": { "input_tokens": 11, "output_tokens": 0 } }
+        });
+        let outer0 = serde_json::json!({ "bytes": base64::engine::general_purpose::STANDARD.encode(start.to_string().as_bytes()) });
         let mut body = Vec::new();
+        body.extend_from_slice(&bedrock_event_frame(outer0.to_string().as_bytes()));
         body.extend_from_slice(&bedrock_event_frame(outer1.to_string().as_bytes()));
         body.extend_from_slice(&bedrock_event_frame(outer2.to_string().as_bytes()));
         body.extend_from_slice(&bedrock_event_frame(outer3.to_string().as_bytes()));
@@ -1264,5 +1169,18 @@ mod tests {
                 .expect("stream in store")
         );
         assert_eq!(provider_call.2, attempt.stream_hash);
+        let list = store
+            .get(attempt.stream_hash.as_ref().expect("stream hash"))
+            .expect("get")
+            .expect("stream list");
+        let hashes: Vec<Hash> = ciborium::de::from_reader(list.as_ref()).expect("list");
+        let usage = hashes.iter().find_map(|h| {
+            let bytes = store.get(h).expect("get").expect("chunk");
+            let chunk: StreamChunkRecord =
+                ciborium::de::from_reader(bytes.as_ref()).expect("chunk");
+            chunk.usage
+        });
+        let usage = usage.expect("usage recorded with its value");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
     }
 }
