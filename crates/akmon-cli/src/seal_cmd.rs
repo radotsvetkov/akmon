@@ -53,7 +53,9 @@ use crate::bundle_keygen::write_public_key_file;
 use crate::bundle_prove::{plan_openssl_artifacts, proof_file_names};
 use crate::bundle_timestamp::{AddedTimestamp, add_timestamp, describe};
 use crate::input_files::load_signing_key;
-use crate::journal_errors::describe_open_failure;
+use crate::journal_errors::{
+    JOURNAL_NOT_FOUND, describe_open_failure, journal_access_category, with_journal_lock_hint,
+};
 use crate::otel_cmd::{OtelImportFailure, import_trace_into_journal, shell_quote};
 use crate::timestamp_proof::{TIMESTAMP_COMMAND_NOTE, TSA_CERTIFICATE_NOTE};
 use crate::tsa_client::{TSA_FAILURE_EXIT, parse_tsa_url, request_token};
@@ -550,21 +552,22 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
                 })?,
             };
             let present = journal_contains_session(&journal_dir, sid).map_err(|e| {
+                let message = format!("cannot read journal {}: {e}", journal_dir.display());
                 err(
-                    "journal_access",
-                    format!("cannot read journal {}: {e}", journal_dir.display()),
+                    journal_access_category(&message),
+                    with_journal_lock_hint(message),
                     3,
                 )
             })?;
             if !present {
                 // `journal_contains_session` does not tell a missing journal from a missing session.
-                let cause = if akmon_query::journal_db_path(&journal_dir).is_file() {
-                    "session not found"
+                let (category, cause) = if akmon_query::journal_db_path(&journal_dir).is_file() {
+                    ("session_not_found", "session not found")
                 } else {
-                    "no journal"
+                    (JOURNAL_NOT_FOUND, "no journal")
                 };
                 return Err(err(
-                    "session_not_found",
+                    category,
                     describe_open_failure(&journal_dir, sid, cause),
                     2,
                 ));

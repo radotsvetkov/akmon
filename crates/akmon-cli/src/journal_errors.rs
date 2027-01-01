@@ -75,6 +75,7 @@ pub(crate) fn is_session_missing(msg: &str) -> bool {
 /// Appends an operator hint to `error` when it is a journal lock conflict.
 pub(crate) fn with_journal_lock_hint(error: String) -> String {
     if is_journal_locked(&error) {
+        let error = error.trim_end_matches('.');
         format!(
             "{error}. The journal is single-writer and another Akmon process (the TUI or a \
 running agent) has it open; wait for it to finish, then retry."
@@ -116,7 +117,16 @@ failed: redb open failed: Database already open. Cannot acquire lock.";
 
     #[test]
     fn lock_hint_only_added_for_lock_conflicts() {
-        assert!(with_journal_lock_hint(format!("journal: {LOCKED}")).contains("single-writer"));
+        let hint = "The journal is single-writer and another Akmon process (the TUI or a running \
+agent) has it open; wait for it to finish, then retry.";
+        assert_eq!(
+            with_journal_lock_hint(LOCKED.into()),
+            format!("{LOCKED} {hint}")
+        );
+        assert_eq!(
+            with_journal_lock_hint("Database already open".into()),
+            format!("Database already open. {hint}")
+        );
         assert_eq!(
             with_journal_lock_hint("journal: other".into()),
             "journal: other"

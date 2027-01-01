@@ -293,6 +293,33 @@ fn export_redact_diff_and_seal_explain_a_wrong_session() {
             stderr.contains("cannot open journal nowhere"),
             "{args:?}: {stderr}"
         );
+        let (_, stdout, _) = run(&[args, vec!["--format".into(), "json".into()]].concat());
+        assert!(stdout.contains("\"journal_not_found\""), "{stdout}");
+    }
+}
+
+#[test]
+fn a_locked_journal_is_explained_by_seal_and_export() {
+    let tmp = sealed_dir();
+    let id = Uuid::new_v4();
+    let journal = tmp.path().join("locked");
+    create_clean_session(&journal, id);
+    // Holds redb's exclusive lock, as a running agent does.
+    let _lock = akmon_query::open_journal_read_only(&journal, id).expect("open journal");
+    let id = id.to_string();
+    for command in [
+        &["seal", &id, "--key", "a.pk8"][..],
+        &["bundle", "export", &id],
+    ] {
+        let args = [command, &["--journal", "locked"]].concat();
+        let (code, _, stderr) = akmon(tmp.path(), &args);
+        assert_eq!(code, Some(3), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("Cannot acquire lock. The journal is single-writer"),
+            "{args:?}: {stderr}"
+        );
+        let (_, stdout, _) = akmon(tmp.path(), &[&args[..], &["--format", "json"]].concat());
+        assert!(stdout.contains("\"journal_locked\""), "{args:?}: {stdout}");
     }
 }
 
