@@ -131,12 +131,15 @@ fn normalize_log(record: LogRecord) -> Option<NormalizedLog> {
 /// Merges a log body into the event attributes. A map body (or a string holding a
 /// JSON object) supplies fields by name without overriding attributes; any other
 /// body is the message content of a legacy event, or is kept under `body`.
+///
+/// The content of a legacy event may itself be a JSON object (a tool result, for
+/// example). Such a body is the content as a whole unless it is an event body.
 fn merge_body(attributes: &mut BTreeMap<String, AnyValue>, body: AnyValue, name: &str) {
     let fields: Vec<(String, AnyValue)> = match body {
         AnyValue::Empty => return,
-        AnyValue::Kvlist(entries) => entries,
+        AnyValue::Kvlist(entries) if is_event_body(name, entries.iter().map(|(k, _)| k)) => entries,
         AnyValue::String(raw) => match parse_lenient(&raw) {
-            Some(Value::Object(object)) => object
+            Some(Value::Object(object)) if is_event_body(name, object.keys()) => object
                 .into_iter()
                 .map(|(k, v)| (k, AnyValue::from_json(v)))
                 .collect(),
@@ -147,6 +150,32 @@ fn merge_body(attributes: &mut BTreeMap<String, AnyValue>, body: AnyValue, name:
     for (key, value) in fields {
         attributes.entry(key).or_insert(value);
     }
+}
+
+/// True when an object with these keys is the body of the event `name`, rather than
+/// message content that happens to be an object. A legacy body either has one of the
+/// fields that carry its content or nothing but the other fields the conventions
+/// define for it.
+fn is_event_body<'a>(name: &str, mut keys: impl Iterator<Item = &'a String> + Clone) -> bool {
+    if classify_event(name) != GenAiEventClass::SupportedLegacy {
+        return true;
+    }
+    let content_fields: &[&str] = match name {
+        semconv::EVENT_CHOICE => &[
+            semconv::BODY_MESSAGE,
+            semconv::BODY_CONTENT,
+            semconv::BODY_TOOL_CALLS,
+        ],
+        semconv::EVENT_ASSISTANT_MESSAGE => &[semconv::BODY_CONTENT, semconv::BODY_TOOL_CALLS],
+        _ => &[semconv::BODY_CONTENT],
+    };
+    let other_fields: &[&str] = match name {
+        semconv::EVENT_CHOICE => &[semconv::BODY_INDEX, semconv::BODY_FINISH_REASON],
+        semconv::EVENT_TOOL_MESSAGE => &[semconv::BODY_ROLE, semconv::BODY_ID],
+        _ => &[semconv::BODY_ROLE],
+    };
+    keys.clone().any(|k| content_fields.contains(&k.as_str()))
+        || keys.all(|k| other_fields.contains(&k.as_str()))
 }
 
 fn body_key(name: &str) -> &'static str {

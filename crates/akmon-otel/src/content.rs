@@ -135,6 +135,7 @@ pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
         return Slot::default();
     }
     let state = match json.as_array() {
+        _ if value.is_some_and(AnyValue::has_invalid) => SlotState::Unparseable,
         Some(messages) if messages.iter().all(Value::is_object) => {
             if messages.iter().any(message_has_content) {
                 SlotState::Captured
@@ -152,8 +153,12 @@ pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
 
 /// Reads a `gen_ai.system_instructions` value: an array of parts, or plain text.
 fn read_system(value: Option<&AnyValue>) -> Slot {
-    let cut_off = value.and_then(AnyValue::as_str).is_some_and(looks_cut_off);
+    let cut_off = value.is_some_and(|v| v.has_invalid() || v.as_str().is_some_and(looks_cut_off));
     match json_or_text(value) {
+        None if cut_off => Slot {
+            state: SlotState::Unparseable,
+            value: None,
+        },
         None => Slot::default(),
         Some(json) => Slot {
             state: if cut_off {
@@ -166,11 +171,14 @@ fn read_system(value: Option<&AnyValue>) -> Slot {
     }
 }
 
-/// Converts an attribute into JSON: a string is parsed when it is JSON and kept
-/// verbatim otherwise. Values without content are `None`.
+/// Converts an attribute into JSON: a string is parsed when it is a JSON structure and
+/// kept verbatim otherwise, so that the text `1.10` stays `1.10`. Values without
+/// content are `None`.
 pub(crate) fn json_or_text(value: Option<&AnyValue>) -> Option<Value> {
     let json = match value? {
-        AnyValue::String(raw) => parse_lenient(raw).unwrap_or_else(|| Value::String(raw.clone())),
+        AnyValue::String(raw) => parse_lenient(raw)
+            .filter(|json| !json.is_number() && !json.is_boolean())
+            .unwrap_or_else(|| Value::String(raw.clone())),
         other => other.to_json(),
     };
     (!is_blank(&json)).then_some(json)
@@ -238,12 +246,15 @@ pub(crate) fn message_has_content(message: &Value) -> bool {
 }
 
 /// True when a message part carries content rather than only describing its type.
-fn part_has_content(part: &Value) -> bool {
+pub(crate) fn part_has_content(part: &Value) -> bool {
     let Some(object) = part.as_object() else {
         return !is_blank(part);
     };
     match object.get("type").and_then(Value::as_str) {
-        Some("tool_call_response") => true,
+        // An empty response is a response; a part without one only names the call.
+        Some("tool_call_response") => ["response", "result", "content"]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(|v| !v.is_null())),
         None | Some("text" | "reasoning" | "transcription" | "compaction" | "blob") => {
             ["content", "text"]
                 .iter()

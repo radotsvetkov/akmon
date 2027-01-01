@@ -20,7 +20,7 @@
 //!   `gen_ai.choice`, did not fail, and ends with that assistant message is it the
 //!   response of this call -> output.
 
-use crate::content::{Slot, SlotState, exact_or_text, is_blank, message_has_content};
+use crate::content::{Slot, SlotState, exact_or_text, is_blank, part_has_content};
 use crate::json_text::{looks_cut_off, parse_lenient};
 use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv;
@@ -134,21 +134,25 @@ fn reduce_events(events: &[&NormalizedEvent], trailing_is_output: bool) -> Legac
     }
     LegacyMessages {
         system: system.into_slot(|_| true),
-        input: input.into_slot(message_has_content),
-        output: output.into_slot(response_has_content),
+        input: input.into_slot(has_content),
+        output: output.into_slot(has_content),
     }
 }
 
-/// True when a reduced response holds real content. The legacy conventions always
+/// True when a reduced message holds real content. The legacy conventions always
 /// record a tool call's name and id but make its arguments opt-in, so a tool call
-/// without arguments is what content capture *off* looks like.
-fn response_has_content(message: &Value) -> bool {
+/// without arguments is what content capture *off* looks like, in the response as
+/// well as in the history.
+fn has_content(message: &Value) -> bool {
     let parts = message.get("parts").and_then(Value::as_array);
     parts.is_some_and(|parts| {
         parts.iter().any(|part| {
-            part.get("type").and_then(Value::as_str) != Some("tool_call")
-                || part.get("arguments").is_some()
-                || part.get("raw").is_some()
+            if part.get("type").and_then(Value::as_str) == Some("tool_call") {
+                let recorded = |v: &Value| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty());
+                part.get("arguments").is_some_and(recorded) || part.get("raw").is_some()
+            } else {
+                part_has_content(part)
+            }
         })
     })
 }
@@ -168,36 +172,43 @@ fn message(role: &str, parts: Reduced) -> Reduced {
     }
 }
 
-/// Reduces a `gen_ai.tool.message` event to a tool message object.
+/// Reduces a `gen_ai.tool.message` event to a tool message object. Without content the
+/// message still says which call was answered, but has no `response`.
 fn tool_message(event: &NormalizedEvent) -> Reduced {
-    let response = match event.attributes.get(semconv::BODY_CONTENT) {
-        None | Some(AnyValue::Empty) => return Reduced::default(),
-        Some(AnyValue::Invalid) => {
-            return Reduced {
-                damaged: true,
-                ..Reduced::default()
-            };
-        }
-        Some(AnyValue::String(raw)) if raw.trim().is_empty() => return Reduced::default(),
-        Some(AnyValue::String(raw)) => exact_or_text(raw),
-        Some(other) => other.to_json(),
-    };
+    let content = event.attributes.get(semconv::BODY_CONTENT);
     let mut part = Map::new();
-    part.insert(
-        "type".to_owned(),
-        Value::String("tool_call_response".to_owned()),
-    );
-    if let Some(id) = event.attr_str(semconv::BODY_ID) {
-        part.insert("id".to_owned(), Value::String(id.to_owned()));
+    if let Some(id) = event
+        .attributes
+        .get(semconv::BODY_ID)
+        .map(AnyValue::to_json)
+    {
+        if !is_blank(&id) {
+            part.insert("id".to_owned(), id);
+        }
     }
-    part.insert("response".to_owned(), response);
-    message(
-        "tool",
-        Reduced {
-            items: vec![Value::Object(part)],
-            damaged: false,
-        },
-    )
+    let mut damaged = content.is_some_and(AnyValue::has_invalid);
+    let response = match content {
+        None | Some(AnyValue::Empty | AnyValue::Invalid) => None,
+        Some(AnyValue::String(raw)) if raw.trim().is_empty() => None,
+        Some(AnyValue::String(raw)) => {
+            damaged |= looks_cut_off(raw);
+            Some(exact_or_text(raw))
+        }
+        Some(other) => Some(other.to_json()),
+    };
+    if let Some(response) = response {
+        part.insert("response".to_owned(), response);
+    }
+    let mut parts = Reduced {
+        items: Vec::new(),
+        damaged,
+    };
+    if !part.is_empty() {
+        let kind = Value::String("tool_call_response".to_owned());
+        part.insert("type".to_owned(), kind);
+        parts.items.push(Value::Object(part));
+    }
+    message("tool", parts)
 }
 
 /// Reduces a `gen_ai.choice` event to an assistant message object matching the
@@ -206,47 +217,37 @@ fn tool_message(event: &NormalizedEvent) -> Reduced {
 /// The body is either flat (`content` / `tool_calls`) or nested under `message`,
 /// as an object, as its JSON text, or as the plain answer text.
 fn choice_message(event: &NormalizedEvent) -> Reduced {
-    let mut parts = Reduced::default();
-    let nested = match event.attributes.get(semconv::BODY_MESSAGE) {
-        Some(AnyValue::String(raw)) => match parse_lenient(raw) {
-            Some(Value::Object(object)) => Some(Value::Object(object)),
-            _ => {
-                parts.append(value_parts(&Value::String(raw.clone())));
-                parts.damaged |= looks_cut_off(raw);
-                None
-            }
+    let mut parts = match event.attributes.get(semconv::BODY_MESSAGE) {
+        None | Some(AnyValue::Empty) => Reduced::default(),
+        Some(AnyValue::Invalid) => Reduced {
+            damaged: true,
+            ..Reduced::default()
         },
-        Some(AnyValue::Invalid) => {
-            parts.damaged = true;
-            None
+        Some(AnyValue::String(raw)) => match parse_lenient(raw) {
+            // Any other JSON object is an answer that happens to be JSON.
+            Some(Value::Object(object)) if MESSAGE_KEYS.iter().any(|k| object.contains_key(*k)) => {
+                let text = Value::String(raw.clone());
+                nested_message(&object).unwrap_or_else(|| value_parts(&text))
+            }
+            _ => value_parts(&Value::String(raw.clone())),
+        },
+        Some(other) => {
+            let json = other.to_json();
+            let nested = json.as_object().and_then(nested_message);
+            let mut parts = nested.unwrap_or_else(|| Reduced {
+                // An object that is not a message is kept whole, but not understood.
+                damaged: json.is_object() && !is_blank(&json),
+                ..value_parts(&json)
+            });
+            parts.damaged |= other.has_invalid();
+            parts
         }
-        Some(other) => Some(other.to_json()),
-        None => None,
     };
-    match nested {
-        Some(Value::Object(object)) => {
-            match object.get(semconv::BODY_CONTENT) {
-                Some(content) => parts.append(value_parts(content)),
-                None => parts.append(body_parts(event, semconv::BODY_CONTENT)),
-            }
-            match object.get(semconv::BODY_TOOL_CALLS) {
-                Some(calls) => parts.append(tool_calls_value_parts(calls)),
-                None => {
-                    parts.append(tool_call_parts(
-                        event.attributes.get(semconv::BODY_TOOL_CALLS),
-                    ));
-                }
-            }
-        }
-        other => {
-            if let Some(value) = other {
-                parts.append(value_parts(&value));
-            }
-            parts.append(body_parts(event, semconv::BODY_CONTENT));
-            parts.append(tool_call_parts(
-                event.attributes.get(semconv::BODY_TOOL_CALLS),
-            ));
-        }
+    if parts.items.is_empty() {
+        parts.append(body_parts(event, semconv::BODY_CONTENT));
+        parts.append(tool_call_parts(
+            event.attributes.get(semconv::BODY_TOOL_CALLS),
+        ));
     }
     let mut reduced = message("assistant", parts);
     if let (Some(Value::Object(obj)), Some(finish)) = (
@@ -258,6 +259,42 @@ fn choice_message(event: &NormalizedEvent) -> Reduced {
     reduced
 }
 
+/// The keys by which a JSON object is recognised as a chat message.
+const MESSAGE_KEYS: [&str; 4] = [
+    semconv::BODY_ROLE,
+    semconv::BODY_CONTENT,
+    semconv::BODY_TOOL_CALLS,
+    PARTS,
+];
+/// The parts of a message in the structured form.
+const PARTS: &str = "parts";
+
+/// Reads the parts of a message object: provider style (`content` / `tool_calls`) or
+/// structured (`parts`). `None` when it has none of them, but does hold something
+/// other than its role, index and finish reason.
+fn nested_message(object: &Map<String, Value>) -> Option<Reduced> {
+    let mut parts = Reduced::default();
+    for key in [PARTS, semconv::BODY_CONTENT] {
+        if let Some(value) = object.get(key) {
+            parts.append(value_parts(value));
+        }
+    }
+    if let Some(calls) = object.get(semconv::BODY_TOOL_CALLS) {
+        parts.append(tool_calls_value_parts(calls));
+    }
+    let metadata = [
+        semconv::BODY_ROLE,
+        semconv::BODY_INDEX,
+        semconv::BODY_FINISH_REASON,
+    ];
+    let has_more = || {
+        object
+            .iter()
+            .any(|(key, value)| !metadata.contains(&key.as_str()) && !is_blank(value))
+    };
+    (!parts.items.is_empty() || !has_more()).then_some(parts)
+}
+
 /// Reads a body attribute as message parts, whatever OTLP type carries it.
 fn body_parts(event: &NormalizedEvent, key: &str) -> Reduced {
     match event.attributes.get(key) {
@@ -266,13 +303,18 @@ fn body_parts(event: &NormalizedEvent, key: &str) -> Reduced {
             damaged: true,
             ..Reduced::default()
         },
-        Some(value) => value_parts(&value.to_json()),
+        Some(value) => {
+            let mut parts = value_parts(&value.to_json());
+            parts.damaged |= value.has_invalid();
+            parts
+        }
     }
 }
 
 /// Converts a message body into structured parts. Text becomes a `text` part; an
 /// array of typed parts (also as JSON text) is used as it is; any other value is
-/// kept whole as the content of one text part.
+/// kept whole as the content of one text part. JSON text that was cut off is kept, but
+/// damaged.
 fn value_parts(value: &Value) -> Reduced {
     if is_blank(value) {
         return Reduced::default();
@@ -300,7 +342,7 @@ fn value_parts(value: &Value) -> Reduced {
     };
     Reduced {
         items,
-        damaged: false,
+        damaged: value.as_str().is_some_and(looks_cut_off),
     }
 }
 
@@ -341,7 +383,11 @@ fn tool_call_parts(value: Option<&AnyValue>) -> Reduced {
             damaged: true,
             ..Reduced::default()
         },
-        Some(value) => tool_calls_value_parts(&value.to_json()),
+        Some(value) => {
+            let mut parts = tool_calls_value_parts(&value.to_json());
+            parts.damaged |= value.has_invalid();
+            parts
+        }
     }
 }
 
@@ -390,9 +436,9 @@ fn tool_call_part(call: &Value) -> Value {
         part.insert("id".to_owned(), Value::String(id.to_owned()));
     }
     // Some emitters put name and arguments directly on the call.
-    let function = call.get("function").unwrap_or(call);
-    let name = function.get("name").and_then(Value::as_str);
-    if let Some(name) = name {
+    let function = call.get("function").filter(|f| f.is_object());
+    let function = function.unwrap_or(call);
+    if let Some(name) = function.get("name").and_then(Value::as_str) {
         part.insert("name".to_owned(), Value::String(name.to_owned()));
     }
     if let Some(arguments) = function.get("arguments") {
@@ -402,9 +448,31 @@ fn tool_call_part(call: &Value) -> Value {
         };
         part.insert("arguments".to_owned(), arguments);
     }
-    if name.is_none() && !part.contains_key("arguments") {
-        // An unknown call shape is kept whole rather than reduced to its id.
+    if !is_standard_call(call) {
+        // Whatever an unknown call shape says is kept next to what was understood.
         part.insert("raw".to_owned(), call.clone());
     }
     Value::Object(part)
+}
+
+/// True when a call holds nothing but the fields [`tool_call_part`] reads.
+fn is_standard_call(call: &Value) -> bool {
+    let known = |key: &str, value: &Value| match key {
+        "id" | "name" => value.is_string(),
+        "type" => matches!(value.as_str(), Some("function" | "tool_call")),
+        "arguments" => true,
+        "index" => value.is_number(),
+        _ => false,
+    };
+    let only_known = |object: &Map<String, Value>| {
+        object.iter().all(|(key, value)| {
+            is_blank(value) || known(key, value) || (key == "function" && value.is_object())
+        })
+    };
+    let function = call.get("function").and_then(Value::as_object);
+    // Next to a `function` object, a name or arguments on the call itself are not read.
+    let unread = function.is_some() && ["name", "arguments"].iter().any(|k| call.get(k).is_some());
+    call.as_object().is_some_and(only_known)
+        && function.is_none_or(|f| !f.contains_key("function") && only_known(f))
+        && !unread
 }
