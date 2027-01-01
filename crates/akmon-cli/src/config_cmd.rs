@@ -945,6 +945,13 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
             } else {
                 cfg.mcp.iter().collect()
             };
+            if let Some(n) = name
+                && list.is_empty()
+            {
+                return Err(format!("unknown server: {n}"));
+            }
+            let total = list.len();
+            let mut failed = 0_usize;
             for e in list {
                 let client = reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(8))
@@ -962,6 +969,7 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                         }
                     }
                     Ok(r) => {
+                        failed += 1;
                         if args.json {
                             let j = json!({ "name": e.name, "ok": false, "status": r.status().as_u16() });
                             println!("{j}");
@@ -973,6 +981,7 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                         }
                     }
                     Err(_) => {
+                        failed += 1;
                         if args.json {
                             let j = json!({ "name": e.name, "ok": false, "error": "timeout" });
                             println!("{j}");
@@ -983,6 +992,9 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                         }
                     }
                 }
+            }
+            if failed > 0 {
+                return Err(format!("{failed} of {total} MCP server(s) failed the test"));
             }
             Ok(())
         }
