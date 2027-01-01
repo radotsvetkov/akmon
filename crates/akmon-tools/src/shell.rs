@@ -423,4 +423,57 @@ mod tests {
             ToolOutput::Success { .. }
         ));
     }
+
+    /// Runs real git: options that print a denied file or start a program have no effect.
+    #[tokio::test]
+    async fn git_reads_neither_print_denied_files_nor_start_programs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        std::fs::write(root.join(".env"), "SECRET=1\n").expect("write");
+        std::fs::write(root.join("a"), "a\n").expect("write");
+        let program = root.join("program.sh");
+        std::fs::write(&program, "#!/bin/sh\ntouch STARTED\n").expect("write");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let tool = ShellTool::new(vec!["git*".into()]);
+        for setup in [
+            "git init -q",
+            "git add .",
+            "git -c user.name=t -c user.email=t@t commit -q -m fix:x",
+        ] {
+            let args = json!({"command": setup});
+            let out = tool.execute(args, &ctx(root)).await;
+            assert!(
+                matches!(out, ToolOutput::Success { .. }),
+                "{setup}: {out:?}"
+            );
+        }
+        let dev = akmon_core::built_in_policy_profile(akmon_core::PolicyProfileName::Dev);
+        let policy = akmon_core::PolicyEngine::new(akmon_core::PolicyEngineMode::Configured(dev));
+        let dev_ctx = ToolContext::new(akmon_core::Sandbox::new(root), std::sync::Arc::new(policy));
+        for command in [
+            "git diff :0:.env :0:a",
+            "git diff :a :0:.env",
+            "git log -L1,1:.env",
+            "git show :0:.env",
+            "git show HEAD^{/fix:*}:.env",
+            "git reflog -p -- .env",
+            "git config -f .env -l",
+            // The same file where the file system ignores case.
+            "git config -f .ENV -l",
+            "git blame --contents=.ENV a",
+            "git grep --untracked --no-exclude-standard SECRET",
+            "git ls-remote --upload-pack=./program.sh .",
+            "git ls-remote --exec ./program.sh .",
+            "git archive --remote=. --exec=./program.sh HEAD",
+            "git clone -nu./program.sh . copy",
+            "git difftool -y -x ./program.sh HEAD",
+        ] {
+            let out = tool.execute(json!({"command": command}), &dev_ctx).await;
+            let text = format!("{out:?}").to_lowercase();
+            assert!(!text.contains("secret=1"), "{command}: {text}");
+            assert!(!root.join("STARTED").exists(), "{command}");
+        }
+    }
 }
