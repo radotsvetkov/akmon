@@ -181,15 +181,27 @@ pub fn compare_user_turn(
     Ok(out)
 }
 
-/// Compares the per-attempt request hash, status and error message of two attempts at `index`.
+/// Compares two attempts at `index`: number, request hash, status, error message, response hash and
+/// stream hash. `skip` names content hashes that the caller reports itself.
 fn compare_attempt_pair(
     out: &mut Vec<DiffDivergence>,
     position: u64,
     index: usize,
     a: &AttemptRecord,
     b: &AttemptRecord,
+    skip: SkipContent,
     resolve: Option<ResolveContext<'_>>,
 ) -> Result<(), DiffError> {
+    if a.attempt_number != b.attempt_number {
+        let div = divergence(
+            position,
+            DiffDivergenceKind::ContentReferenceDifference,
+            &format!("attempts[{index}].attempt_number"),
+            a.attempt_number.to_string(),
+            b.attempt_number.to_string(),
+        );
+        push_scalar_field(out, div, resolve);
+    }
     if a.request_hash != b.request_hash {
         let div = divergence(
             position,
@@ -226,14 +238,48 @@ fn compare_attempt_pair(
         );
         push_scalar_field(out, div, resolve);
     }
+    let (a_response, b_response) = (a.response_hash.as_ref(), b.response_hash.as_ref());
+    if !skip.response && a_response != b_response {
+        let div = divergence(
+            position,
+            DiffDivergenceKind::ProviderCallResponseDifference,
+            &format!("attempts[{index}].response_hash"),
+            opt_hash_hex(a_response),
+            opt_hash_hex(b_response),
+        );
+        push_hash_field(out, div, resolve, a_response, b_response)?;
+    }
+    let (a_stream, b_stream) = (a.stream_hash.as_ref(), b.stream_hash.as_ref());
+    if !skip.stream && a_stream != b_stream {
+        let div = divergence(
+            position,
+            DiffDivergenceKind::ContentReferenceDifference,
+            &format!("attempts[{index}].stream_hash"),
+            opt_hash_hex(a_stream),
+            opt_hash_hex(b_stream),
+        );
+        push_hash_field(out, div, resolve, a_stream, b_stream)?;
+    }
     Ok(())
+}
+
+/// Content hashes of an attempt pair that are already reported under another field name.
+#[derive(Debug, Clone, Copy)]
+struct SkipContent {
+    /// Reported as `attempts[-1].response_hash`.
+    response: bool,
+    /// Reported as the event-level `stream_hash`.
+    stream: bool,
 }
 
 /// Compares `ProviderCall` events at one lockstep position.
 ///
 /// Compared fields, in emitted order: `provider_id`, attempt count, then for every attempt index
-/// present in both events its `request_hash`, `status` and `error_message`, then the final
-/// attempt's `response_hash` and the event-level `stream_hash`.
+/// present in both events its `attempt_number`, `request_hash`, `status`, `error_message`,
+/// `response_hash` and `stream_hash`, then the final attempt's `response_hash` and the event-level
+/// `stream_hash`. A difference in the final response or stream is reported once, under
+/// `attempts[-1].response_hash` or `stream_hash`. Attempt timestamps (`started_at`, `ended_at`) are
+/// not compared.
 pub fn compare_provider_call(
     a: &Event,
     b: &Event,
@@ -275,7 +321,18 @@ pub fn compare_provider_call(
         }
         for (index, (attempt_a, attempt_b)) in a_attempts.iter().zip(b_attempts.iter()).enumerate()
         {
-            compare_attempt_pair(&mut out, a.sequence, index, attempt_a, attempt_b, resolve)?;
+            let both_final = index + 1 == a_attempts.len() && index + 1 == b_attempts.len();
+            let skip = SkipContent {
+                // With unequal counts one side's final response has no counterpart at this index;
+                // the count difference is already reported.
+                response: index + 1 == a_attempts.len() || index + 1 == b_attempts.len(),
+                stream: both_final
+                    && attempt_a.stream_hash == *a_stream
+                    && attempt_b.stream_hash == *b_stream,
+            };
+            compare_attempt_pair(
+                &mut out, a.sequence, index, attempt_a, attempt_b, skip, resolve,
+            )?;
         }
         let a_final = a_attempts
             .last()
@@ -1281,6 +1338,55 @@ mod tests {
         assert!(kinds.contains(&DiffDivergenceKind::ProviderCallAttemptStatusDifference));
         assert!(kinds.contains(&DiffDivergenceKind::ProviderCallAttemptErrorDifference));
         assert!(!kinds.contains(&DiffDivergenceKind::ProviderCallResponseDifference));
+    }
+
+    fn fields(diffs: &[DiffDivergence]) -> Vec<&str> {
+        diffs.iter().filter_map(|d| d.field.as_deref()).collect()
+    }
+
+    #[test]
+    fn t_provider_call_compares_content_of_every_attempt() {
+        let with = |n, response, stream| {
+            let mut at = attempt(n, Some(hash(response)));
+            at.stream_hash = Some(hash(stream));
+            at
+        };
+        let a = provider_event(vec![with(1, 1, 2), with(2, 3, 4)]);
+        let b = provider_event(vec![with(1, 5, 6), with(2, 3, 7)]);
+        let diffs = compare_provider_call(&a, &b, None).expect("compare");
+        assert_eq!(
+            fields(&diffs),
+            [
+                "attempts[0].response_hash",
+                "attempts[0].stream_hash",
+                "attempts[1].stream_hash"
+            ]
+        );
+
+        let mut renumbered = with(2, 3, 4);
+        renumbered.attempt_number = 3;
+        let b = provider_event(vec![with(1, 1, 2), renumbered]);
+        let diffs = compare_provider_call(&a, &b, None).expect("compare");
+        assert_eq!(fields(&diffs), ["attempts[1].attempt_number"]);
+        assert_eq!((&*diffs[0].expected, &*diffs[0].actual), ("2", "3"));
+    }
+
+    #[test]
+    fn t_provider_call_reports_final_response_and_stream_once() {
+        let call = |response, stream| {
+            let mut only = attempt(1, Some(hash(response)));
+            only.stream_hash = Some(hash(stream));
+            let mut ev = provider_event(vec![only]);
+            if let EventKind::ProviderCall { stream_hash, .. } = &mut ev.kind {
+                *stream_hash = Some(hash(stream));
+            }
+            ev
+        };
+        let diffs = compare_provider_call(&call(1, 2), &call(3, 4), None).expect("compare");
+        assert_eq!(
+            fields(&diffs),
+            ["attempts[-1].response_hash", "stream_hash"]
+        );
     }
 
     #[test]
