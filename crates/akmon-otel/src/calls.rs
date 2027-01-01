@@ -280,6 +280,28 @@ fn is_cache_write_key(key: &str) -> bool {
     )
 }
 
+/// Adds the metadata of message events that the call does not have.
+pub(crate) fn add_differing(
+    metadata: &mut Map<String, Value>,
+    entries: Vec<Map<String, Value>>,
+    budget: &mut Budget,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let list = metadata
+        .entry("differing_attributes".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(list) = list {
+        list.extend(entries.into_iter().map(|mut entry| {
+            if let Some(value) = entry.get_mut("value") {
+                *value = budget.admit(value.take());
+            }
+            Value::Object(entry)
+        }));
+    }
+}
+
 /// True for a metadata attribute with a name of its own in a `calls` entry.
 pub(crate) fn is_named_metadata(key: &str) -> bool {
     NAMED.iter().any(|(k, _)| *k == key)

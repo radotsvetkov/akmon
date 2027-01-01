@@ -2,8 +2,8 @@
 //! recording the metadata of every call.
 
 use crate::calls::{
-    Budget, attr_str, call_metadata, content_ref, failure, insert_str, request_envelope,
-    response_envelope, tool_definitions, tool_value,
+    Budget, add_differing, attr_str, call_metadata, content_ref, failure, insert_str,
+    request_envelope, response_envelope, tool_definitions, tool_value,
 };
 use crate::content::{self, ContentSources, Slot, SpanContent, assistant_contents};
 use crate::coverage::{Sealed, missing_content, unrecorded_items};
@@ -141,6 +141,13 @@ impl Builder {
                 self.incomplete = true;
             }
             self.incomplete |= content.sources.legacy_events && legacy_events_dropped(span);
+            self.incomplete |= [
+                &content.system_instructions,
+                &content.input_messages,
+                &content.output_messages,
+            ]
+            .iter()
+            .any(|slot| slot.content_missing);
         }
         let request = content
             .request()
@@ -153,6 +160,7 @@ impl Builder {
         let mut metadata = call_metadata(&[span], &mut self.budget);
         let definitions = tool_definitions(span);
         let mut sealed = Sealed::default();
+        sealed.failed = failed.is_some();
         for (key, value) in [
             (
                 semconv::SYSTEM_INSTRUCTIONS,
@@ -164,8 +172,8 @@ impl Builder {
         ] {
             sealed.slot(key, value.as_ref());
         }
-        sealed.text(failed.as_ref().and_then(|f| f.message.as_deref()));
-        self.keep_missing_content(&[span], &sealed);
+        let differing = self.keep_missing_content(&[span], &sealed);
+        add_differing(&mut metadata, differing, &mut self.budget);
         if let Some(index) = definitions.and_then(|d| self.definition_index(d)) {
             metadata.insert("tool_definitions_index".to_owned(), Value::from(index));
         }
@@ -278,7 +286,6 @@ impl Builder {
         let (result, result_source) = tool_value(&spans, semconv::TOOL_CALL_RESULT);
         let failed = spans.iter().find_map(|s| failure(s));
         let mut sealed = Sealed::default();
-        sealed.text(failed.as_ref().and_then(|f| f.message.as_deref()));
         for (slot, source, key) in [
             (&args, args_source, semconv::TOOL_CALL_ARGUMENTS),
             (&result, result_source, semconv::TOOL_CALL_RESULT),
@@ -290,7 +297,7 @@ impl Builder {
                 self.sources.merge(source);
             }
         }
-        self.keep_missing_content(&spans, &sealed);
+        let differing = self.keep_missing_content(&spans, &sealed);
 
         let input = args.value.as_ref().map_or_else(
             || {
@@ -332,6 +339,7 @@ impl Builder {
         };
 
         let mut metadata = call_metadata(&spans, &mut self.budget);
+        add_differing(&mut metadata, differing, &mut self.budget);
         if let Some(merged) = spans.get(1..).filter(|rest| !rest.is_empty()) {
             let count = u64::try_from(merged.len()).unwrap_or(u64::MAX);
             self.stats.tool_spans_merged += count;
@@ -356,11 +364,19 @@ impl Builder {
 
     /// Records the content of the spans that is missing from the objects of the call
     /// whose event is pushed next. Content that cannot be recorded lowers the level.
-    fn keep_missing_content(&mut self, spans: &[&NormalizedSpan], sealed: &Sealed<'_>) {
+    /// Returns the missing metadata, which belongs to the `calls` entry.
+    fn keep_missing_content(
+        &mut self,
+        spans: &[&NormalizedSpan],
+        sealed: &Sealed<'_>,
+    ) -> Vec<Map<String, Value>> {
+        let mut metadata = Vec::new();
         let sequence = self.events.len() + 1;
         for span in spans {
             self.stats.unrecorded_items += unrecorded_items(span);
-            for variant in missing_content(span, sealed) {
+            let missing = missing_content(span, sealed);
+            metadata.extend(missing.metadata);
+            for variant in missing.variants {
                 let omitted = (self.variants.omitted, self.budget.omitted);
                 let budget = &mut self.budget;
                 self.variants.push(MAX_VARIANTS, || {
@@ -370,11 +386,16 @@ impl Builder {
                     insert_str(&mut entry, "source", Some(&variant.source));
                     insert_str(&mut entry, "key", Some(&variant.key));
                     entry.insert("value".to_owned(), budget.admit_content(variant.value));
+                    if !variant.event_attributes.is_empty() {
+                        let attributes = budget.admit_all(variant.event_attributes);
+                        entry.insert("event_attributes".to_owned(), Value::Object(attributes));
+                    }
                     entry
                 });
                 self.incomplete |= omitted != (self.variants.omitted, self.budget.omitted);
             }
         }
+        metadata
     }
 
     /// Records the metadata of the call whose event is pushed next.

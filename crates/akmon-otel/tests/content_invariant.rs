@@ -92,6 +92,21 @@ fn shapes() -> Vec<(String, Value)> {
             json!([{"function": {"name": "MARK0"}, "name": "MARK1", "arguments": "MARK2"}]),
         ),
         ("scalar calls", json!(["MARK0"])),
+        ("only keys", json!({"MARK0": {}, "MARK1": null})),
+        (
+            "keys of an argument",
+            json!([{"id": "1", "type": "function", "function": {"name": "t", "arguments": {"MARK0": null, "MARK1": []}}}]),
+        ),
+        (
+            "empty field of a call",
+            json!([{"id": "1", "name": "t", "MARK0": null}]),
+        ),
+        (
+            "content and an empty field",
+            json!({"content": "MARK0", "MARK1": null}),
+        ),
+        ("id only", json!({"id": "MARK0"})),
+        ("role of a message", json!([message("MARK0", "MARK1")])),
     ];
     let mut out: Vec<(String, Value)> = Vec::new();
     for (name, value) in values {
@@ -313,6 +328,112 @@ fn check_operation(op: &str) {
     if op != "embeddings" {
         assert!(full > 100, "only {full} of {cases} cases reach full");
     }
+}
+
+/// True when `wanted` is somewhere in the value, also inside of JSON text.
+fn holds(value: &Value, wanted: &Value) -> bool {
+    value == wanted
+        || match value {
+            Value::String(text) => serde_json::from_str::<Value>(text)
+                .is_ok_and(|json| (json.is_object() || json.is_array()) && holds(&json, wanted)),
+            Value::Array(items) => items.iter().any(|item| holds(item, wanted)),
+            Value::Object(object) => object.values().any(|field| holds(field, wanted)),
+            _ => false,
+        }
+}
+
+/// The markers above are unique. Here the second record of a call uses the values of
+/// the first one again, so only a comparison of whole values finds the difference.
+#[test]
+fn a_second_record_with_the_same_values_in_other_places_does_not_disappear() {
+    let sealed = json!({"from": "A", "to": "B", "n": {"x": "C"}});
+    let others = [
+        json!({"from": "B", "to": "A", "n": {"x": "C"}}),
+        json!({"payer": "A", "payee": "B", "n": {"x": "C"}}),
+        json!({"from": "A", "to": "B", "x": "C", "n": {}}),
+        json!({"from": "A", "to": "B", "n": {"x": "C"}, "force": null}),
+        json!({"from": "A", "to": "B", "n": ["x", "C"]}),
+        json!({"from": "A", "to": "B"}),
+        json!({"from": "A"}),
+        json!({"to": {}}),
+        json!({"id": "A"}),
+        json!({"role": "B"}),
+    ];
+    let call = json!({"type": "tool_call", "id": "1", "name": "t", "arguments": sealed});
+    let answered = json!({"type": "tool_call_response", "id": "1", "response": sealed});
+    let chat = vec![
+        a(
+            "gen_ai.system_instructions",
+            &json!([{"type": "text", "content": sealed.to_string()}]),
+        ),
+        a(
+            "gen_ai.input.messages",
+            &json!([message("user", &sealed.to_string()), {"role": "tool", "parts": [answered]}]),
+        ),
+        a(
+            "gen_ai.output.messages",
+            &json!([{"role": "assistant", "parts": [
+                {"type": "text", "content": sealed.to_string()}, call]}]),
+        ),
+        a(
+            "gen_ai.tool.definitions",
+            &json!([{"name": "t", "parameters": sealed}]),
+        ),
+    ];
+    let tool = vec![
+        a("gen_ai.tool.call.arguments", &sealed),
+        a("gen_ai.tool.call.result", &sealed),
+    ];
+    let mut cases = 0;
+    for other in &others {
+        let calls =
+            json!([{"id": "1", "type": "function", "function": {"name": "t", "arguments": other}}]);
+        let parts = json!([{"type": "tool_call", "id": "1", "name": "t", "arguments": other}]);
+        let values = [
+            other.clone(),
+            calls.clone(),
+            json!({"role": "assistant", "content": null, "tool_calls": calls}),
+            json!([{"role": "assistant", "parts": parts}]),
+            json!([{"role": "tool", "tool_call_id": "1", "content": other.to_string()}]),
+            json!([message("user", &other.to_string())]),
+            json!([message("assistant", &other.to_string())]),
+        ];
+        for value in &values {
+            for form in [any(value), any(&json!(value.to_string()))] {
+                for (op, attributes) in [("chat", &chat), ("execute_tool", &tool)] {
+                    let call = || span("c1", op, (0, 1), attributes.clone());
+                    let mut inputs = Vec::new();
+                    for key in CONTENT_KEYS {
+                        let second = details(vec![attr(key, &form)]);
+                        inputs.push((key, with_events(call(), vec![second]), vec![]));
+                    }
+                    for name in LEGACY {
+                        for key in ["content", "message", "tool_calls", "gen_ai.event.content"] {
+                            let second = event(name, vec![attr(key, &form)]);
+                            inputs.push((name, with_events(call(), vec![second]), vec![]));
+                        }
+                        let mut second = record(name, vec![s("id", "1")]);
+                        second["body"] = form.clone();
+                        inputs.push((name, call(), vec![second]));
+                    }
+                    for (place, span, records) in inputs {
+                        cases += 1;
+                        let got = import(&format!("{}\n{}", trace(&[span]), logs(&records)));
+                        let objects = std::iter::once(got.config())
+                            .chain(got.provider_objects().into_iter().flat_map(|(a, b)| [a, b]))
+                            .chain(got.tool_objects().into_iter().flat_map(|(a, b)| [a, b]));
+                        assert!(
+                            objects.into_iter().any(|object| holds(&object, other)),
+                            "{op} {place}: {form} is gone under {:?}: {}",
+                            got.report.capture_level,
+                            got.config()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 8000, "{cases}");
 }
 
 #[test]

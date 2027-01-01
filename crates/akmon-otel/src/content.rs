@@ -59,6 +59,8 @@ pub(crate) enum SlotState {
 pub(crate) struct Slot {
     pub(crate) state: SlotState,
     pub(crate) value: Option<Value>,
+    /// A message of the slot was recorded without the content it is about.
+    pub(crate) content_missing: bool,
 }
 
 impl Slot {
@@ -117,7 +119,7 @@ pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
         Some(AnyValue::Invalid) => {
             return Slot {
                 state: SlotState::Unparseable,
-                value: None,
+                ..Slot::default()
             };
         }
         Some(AnyValue::String(raw)) if raw.trim().is_empty() => return Slot::default(),
@@ -127,6 +129,7 @@ pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
                 return Slot {
                     state: SlotState::Unparseable,
                     value: Some(Value::String(raw.clone())),
+                    ..Slot::default()
                 };
             }
         },
@@ -149,6 +152,7 @@ pub(crate) fn read_messages(value: Option<&AnyValue>) -> Slot {
     Slot {
         state,
         value: Some(json),
+        ..Slot::default()
     }
 }
 
@@ -158,7 +162,7 @@ fn read_system(value: Option<&AnyValue>) -> Slot {
     match json_or_text(value) {
         None if cut_off => Slot {
             state: SlotState::Unparseable,
-            value: None,
+            ..Slot::default()
         },
         None => Slot::default(),
         Some(json) => Slot {
@@ -168,6 +172,7 @@ fn read_system(value: Option<&AnyValue>) -> Slot {
                 SlotState::Captured
             },
             value: Some(json),
+            ..Slot::default()
         },
     }
 }
@@ -206,7 +211,11 @@ pub(crate) fn read_tool_value(value: Option<&AnyValue>) -> Slot {
         Some(AnyValue::String(raw)) => (SlotState::Captured, Some(exact_or_text(raw))),
         Some(other) => (readable(other), Some(other.to_json())),
     };
-    Slot { state, value }
+    Slot {
+        state,
+        value,
+        ..Slot::default()
+    }
 }
 
 /// A structured value counts as captured unless part of it could not be read.
@@ -284,6 +293,8 @@ pub(crate) fn span_content(span: &NormalizedSpan, failed: bool) -> SpanContent {
         let mut offer = |slot: Slot, source: ContentSources| {
             if slot.state > best.0.state {
                 best = (slot, source);
+            } else if best.0.state == SlotState::Absent {
+                best.0.content_missing |= slot.content_missing;
             }
         };
         for event in span.events_named(semconv::EVENT_INFERENCE_DETAILS) {

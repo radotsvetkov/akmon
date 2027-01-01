@@ -38,15 +38,18 @@ pub(crate) struct LegacyMessages {
 /// Messages or parts collected from event bodies, and whether any present,
 /// non-empty body could not be fully reduced.
 #[derive(Debug, Default)]
-struct Reduced {
-    items: Vec<Value>,
+pub(crate) struct Reduced {
+    pub(crate) items: Vec<Value>,
     damaged: bool,
+    /// An event was recorded without the content it is about.
+    content_missing: bool,
 }
 
 impl Reduced {
     fn append(&mut self, other: Self) {
         self.items.extend(other.items);
         self.damaged |= other.damaged;
+        self.content_missing |= other.content_missing;
     }
 
     fn into_slot(self, has_content: fn(&Value) -> bool) -> Slot {
@@ -61,82 +64,135 @@ impl Reduced {
         };
         Slot {
             state,
+            content_missing: self.content_missing,
             value: (!self.items.is_empty()).then_some(Value::Array(self.items)),
         }
     }
 }
 
-/// Reduces the legacy events of a span: those on the span itself, then those
-/// joined from log records.
-pub(crate) fn reduce(span: &NormalizedSpan, failed: bool) -> [LegacyMessages; 2] {
-    let has_choice = span.events_named(semconv::EVENT_CHOICE).next().is_some();
-    [false, true].map(|from_log| {
-        let events: Vec<&NormalizedEvent> = span
-            .events
-            .iter()
-            .filter(|e| {
-                e.from_log == from_log
-                    && semconv::SUPPORTED_LEGACY_EVENTS.contains(&e.name.as_str())
-            })
-            .collect();
-        reduce_events(&events, !has_choice && !failed)
-    })
+/// A message event with the slot it belongs to.
+pub(crate) struct Routed<'a> {
+    pub(crate) event: &'a NormalizedEvent,
+    /// True for the response of the call, false for its request.
+    pub(crate) is_output: bool,
+    /// The position among the choices of the call.
+    pub(crate) rank: usize,
 }
 
-/// Reduces one source's legacy events. `trailing_is_output` allows a final
-/// assistant message to be the response.
-fn reduce_events(events: &[&NormalizedEvent], trailing_is_output: bool) -> LegacyMessages {
-    let response = events
+/// The message events of one source (the span, or the log records joined to it), in
+/// the order of the sealed messages: history first, then the choices by index.
+pub(crate) fn routed_events(
+    span: &NormalizedSpan,
+    failed: bool,
+    from_log: bool,
+) -> Vec<Routed<'_>> {
+    let (mut choices, history): (Vec<&NormalizedEvent>, Vec<&NormalizedEvent>) = span
+        .events
+        .iter()
+        .filter(|e| {
+            e.from_log == from_log && semconv::SUPPORTED_LEGACY_EVENTS.contains(&e.name.as_str())
+        })
+        .partition(|e| e.name == semconv::EVENT_CHOICE);
+    choices.sort_by_key(|e| e.attr_i64(semconv::BODY_INDEX).unwrap_or(0));
+    let has_choice = span.events_named(semconv::EVENT_CHOICE).next().is_some();
+    let response = history
         .iter()
         .rposition(|e| e.name != semconv::EVENT_SYSTEM_MESSAGE)
         .filter(|&last| {
-            trailing_is_output
-                && events
+            !has_choice
+                && !failed
+                && history
                     .get(last)
                     .is_some_and(|e| e.name == semconv::EVENT_ASSISTANT_MESSAGE)
         });
+    let history = history.into_iter().enumerate().map(|(i, event)| Routed {
+        event,
+        is_output: response == Some(i),
+        rank: 0,
+    });
+    let choices = choices.into_iter().enumerate().map(|(rank, event)| Routed {
+        event,
+        is_output: true,
+        rank,
+    });
+    history.chain(choices).collect()
+}
+
+/// Reduces the legacy events of a span: those on the span itself, then those
+/// joined from log records.
+pub(crate) fn reduce(span: &NormalizedSpan, failed: bool) -> [LegacyMessages; 2] {
+    [false, true].map(|from_log| reduce_events(&routed_events(span, failed, from_log)))
+}
+
+/// Reduces one source's legacy events.
+fn reduce_events(events: &[Routed<'_>]) -> LegacyMessages {
     let mut system = Reduced::default();
     let mut input = Reduced::default();
     let mut output = Reduced::default();
-    let mut choices: Vec<(i64, Reduced)> = Vec::new();
-    for (position, event) in events.iter().enumerate() {
-        match event.name.as_str() {
-            semconv::EVENT_SYSTEM_MESSAGE => {
-                system.append(body_parts(event, semconv::BODY_CONTENT));
-            }
+    for Routed {
+        event, is_output, ..
+    } in events
+    {
+        let mut reduced = match event.name.as_str() {
+            semconv::EVENT_SYSTEM_MESSAGE => body_parts(event, semconv::BODY_CONTENT),
             semconv::EVENT_USER_MESSAGE => {
                 let role = event.attr_str(semconv::BODY_ROLE).unwrap_or("user");
-                input.append(message(role, body_parts(event, semconv::BODY_CONTENT)));
+                message(role, body_parts(event, semconv::BODY_CONTENT))
             }
-            semconv::EVENT_TOOL_MESSAGE => input.append(tool_message(event)),
+            semconv::EVENT_TOOL_MESSAGE => tool_message(event),
             semconv::EVENT_ASSISTANT_MESSAGE => {
                 let mut parts = body_parts(event, semconv::BODY_CONTENT);
                 parts.append(tool_call_parts(
                     event.attributes.get(semconv::BODY_TOOL_CALLS),
                 ));
-                let reduced = message("assistant", parts);
-                if response == Some(position) {
-                    output.append(reduced);
-                } else {
-                    input.append(reduced);
-                }
+                message("assistant", parts)
             }
-            semconv::EVENT_CHOICE => {
-                let index = event.attr_i64(semconv::BODY_INDEX).unwrap_or(0);
-                choices.push((index, choice_message(event)));
-            }
-            _ => {}
+            _ => choice_message(event),
+        };
+        reduced.content_missing = lacks_content(event);
+        if event.name == semconv::EVENT_SYSTEM_MESSAGE {
+            system.append(reduced);
+        } else if *is_output {
+            output.append(reduced);
+        } else {
+            input.append(reduced);
         }
-    }
-    choices.sort_by_key(|(index, _)| *index);
-    for (_, choice) in choices {
-        output.append(choice);
     }
     LegacyMessages {
         system: system.into_slot(|_| true),
         input: input.into_slot(has_content),
         output: output.into_slot(has_content),
     }
+}
+
+/// True when an event has none of the fields that carry the content of a message. An
+/// empty text is content that was recorded.
+fn lacks_content(event: &NormalizedEvent) -> bool {
+    let recorded = |key: &str| event.attributes.contains_key(key);
+    let in_message = event
+        .attributes
+        .get(semconv::BODY_MESSAGE)
+        .is_some_and(|message| {
+            let json = message.to_json();
+            let parsed = json.as_str().and_then(parse_lenient);
+            let json = parsed.unwrap_or(json);
+            let Some(object) = json.as_object() else {
+                return true;
+            };
+            object
+                .keys()
+                .any(|key| !MESSAGE_METADATA.contains(&key.as_str()))
+                || nested_message(object).is_none()
+        });
+    !recorded(semconv::BODY_CONTENT) && !recorded(semconv::BODY_TOOL_CALLS) && !in_message
+}
+
+/// The id of the call that a `gen_ai.tool.message` event answers.
+pub(crate) fn answered_call(event: &NormalizedEvent) -> Option<&AnyValue> {
+    [semconv::BODY_ID, semconv::TOOL_CALL_ID]
+        .iter()
+        .filter_map(|key| event.attributes.get(*key))
+        .find(|id| !is_blank(&id.to_json()))
 }
 
 /// True when a reduced message holds real content. The legacy conventions always
@@ -169,6 +225,7 @@ fn message(role: &str, parts: Reduced) -> Reduced {
     Reduced {
         items,
         damaged: parts.damaged,
+        ..Reduced::default()
     }
 }
 
@@ -177,14 +234,8 @@ fn message(role: &str, parts: Reduced) -> Reduced {
 fn tool_message(event: &NormalizedEvent) -> Reduced {
     let content = event.attributes.get(semconv::BODY_CONTENT);
     let mut part = Map::new();
-    if let Some(id) = event
-        .attributes
-        .get(semconv::BODY_ID)
-        .map(AnyValue::to_json)
-    {
-        if !is_blank(&id) {
-            part.insert("id".to_owned(), id);
-        }
+    if let Some(id) = answered_call(event) {
+        part.insert("id".to_owned(), id.to_json());
     }
     let mut damaged = content.is_some_and(AnyValue::has_invalid);
     let response = match content {
@@ -200,8 +251,8 @@ fn tool_message(event: &NormalizedEvent) -> Reduced {
         part.insert("response".to_owned(), response);
     }
     let mut parts = Reduced {
-        items: Vec::new(),
         damaged,
+        ..Reduced::default()
     };
     if !part.is_empty() {
         let kind = Value::String("tool_call_response".to_owned());
@@ -225,7 +276,7 @@ fn choice_message(event: &NormalizedEvent) -> Reduced {
         },
         Some(AnyValue::String(raw)) => match parse_lenient(raw) {
             // Any other JSON object is an answer that happens to be JSON.
-            Some(Value::Object(object)) if MESSAGE_KEYS.iter().any(|k| object.contains_key(*k)) => {
+            Some(Value::Object(object)) if is_message(&object) => {
                 let text = Value::String(raw.clone());
                 nested_message(&object).unwrap_or_else(|| value_parts(&text))
             }
@@ -266,12 +317,24 @@ const MESSAGE_KEYS: [&str; 4] = [
     semconv::BODY_TOOL_CALLS,
     PARTS,
 ];
+/// The fields of a message that say nothing about its content.
+const MESSAGE_METADATA: [&str; 3] = [
+    semconv::BODY_ROLE,
+    semconv::BODY_INDEX,
+    semconv::BODY_FINISH_REASON,
+];
 /// The parts of a message in the structured form.
 const PARTS: &str = "parts";
 
+/// True when a JSON object looks like a chat message.
+pub(crate) fn is_message(object: &Map<String, Value>) -> bool {
+    MESSAGE_KEYS.iter().any(|key| object.contains_key(*key))
+}
+
 /// Reads the parts of a message object: provider style (`content` / `tool_calls`) or
 /// structured (`parts`). `None` when it has none of them, but does hold something
-/// other than its role, index and finish reason.
+/// other than its role, index and finish reason, or a role that no answer has: then it
+/// is an answer that happens to have such a field.
 fn nested_message(object: &Map<String, Value>) -> Option<Reduced> {
     let mut parts = Reduced::default();
     for key in [PARTS, semconv::BODY_CONTENT] {
@@ -282,15 +345,13 @@ fn nested_message(object: &Map<String, Value>) -> Option<Reduced> {
     if let Some(calls) = object.get(semconv::BODY_TOOL_CALLS) {
         parts.append(tool_calls_value_parts(calls));
     }
-    let metadata = [
-        semconv::BODY_ROLE,
-        semconv::BODY_INDEX,
-        semconv::BODY_FINISH_REASON,
-    ];
     let has_more = || {
-        object
-            .iter()
-            .any(|(key, value)| !metadata.contains(&key.as_str()) && !is_blank(value))
+        object.iter().any(|(key, value)| match key.as_str() {
+            semconv::BODY_ROLE => {
+                !value.is_null() && !matches!(value.as_str(), Some("assistant" | "model"))
+            }
+            key => !MESSAGE_METADATA.contains(&key) && !is_blank(value),
+        })
     };
     (!parts.items.is_empty() || !has_more()).then_some(parts)
 }
@@ -315,7 +376,7 @@ fn body_parts(event: &NormalizedEvent, key: &str) -> Reduced {
 /// array of typed parts (also as JSON text) is used as it is; any other value is
 /// kept whole as the content of one text part. JSON text that was cut off is kept, but
 /// damaged.
-fn value_parts(value: &Value) -> Reduced {
+pub(crate) fn value_parts(value: &Value) -> Reduced {
     if is_blank(value) {
         return Reduced::default();
     }
@@ -343,6 +404,7 @@ fn value_parts(value: &Value) -> Reduced {
     Reduced {
         items,
         damaged: value.as_str().is_some_and(looks_cut_off),
+        ..Reduced::default()
     }
 }
 
@@ -394,7 +456,7 @@ fn tool_call_parts(value: Option<&AnyValue>) -> Reduced {
 /// Converts an OpenAI-style `tool_calls` value into structured `tool_call` parts
 /// (`{"type":"tool_call","id":..,"name":..,"arguments":..}`). A value that is not
 /// a list of calls is kept verbatim and marks the slot as damaged.
-fn tool_calls_value_parts(value: &Value) -> Reduced {
+pub(crate) fn tool_calls_value_parts(value: &Value) -> Reduced {
     if is_blank(value) {
         return Reduced::default();
     }
@@ -421,11 +483,12 @@ fn tool_calls_value_parts(value: &Value) -> Reduced {
         return Reduced {
             items: vec![Value::Object(part)],
             damaged: true,
+            ..Reduced::default()
         };
     }
     Reduced {
         items: calls.iter().map(tool_call_part).collect(),
-        damaged: false,
+        ..Reduced::default()
     }
 }
 
@@ -466,7 +529,10 @@ fn is_standard_call(call: &Value) -> bool {
     };
     let only_known = |object: &Map<String, Value>| {
         object.iter().all(|(key, value)| {
-            is_blank(value) || known(key, value) || (key == "function" && value.is_object())
+            let optional = matches!(key.as_str(), "id" | "name" | "type" | "index" | "function");
+            (optional && is_blank(value))
+                || known(key, value)
+                || (key == "function" && value.is_object())
         })
     };
     let function = call.get("function").and_then(Value::as_object);

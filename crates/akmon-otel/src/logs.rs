@@ -144,28 +144,41 @@ fn merge_body(
     body: AnyValue,
     name: &str,
 ) {
-    let fields: Vec<(String, AnyValue)> = match body {
+    let (fields, is_text) = match &body {
         AnyValue::Empty => return,
-        AnyValue::Kvlist(entries) if is_event_body(name, entries.iter().map(|(k, _)| k)) => entries,
-        AnyValue::String(raw) => match parse_lenient(&raw) {
-            Some(Value::Object(object)) if is_event_body(name, object.keys()) => object
-                .into_iter()
-                .map(|(k, v)| (k, AnyValue::from_json(v)))
-                .collect(),
-            _ => vec![(body_key(name).to_owned(), AnyValue::String(raw))],
+        AnyValue::Kvlist(entries) => (Some(entries.clone()), false),
+        AnyValue::String(raw) => match parse_lenient(raw) {
+            Some(Value::Object(object)) => {
+                let fields = object.into_iter();
+                let fields = fields.map(|(k, v)| (k, AnyValue::from_json(v)));
+                (Some(fields.collect()), true)
+            }
+            _ => (None, true),
         },
-        other => vec![(body_key(name).to_owned(), other)],
+        _ => (None, false),
     };
+    let fields = fields
+        .filter(|fields| is_event_body(name, attributes, fields, is_text))
+        .unwrap_or_else(|| vec![(body_key(name).to_owned(), body)]);
     for (key, value) in fields {
         add_attribute(attributes, shadowed, key, value, false);
     }
 }
 
-/// True when an object with these keys is the body of the event `name`, rather than
-/// message content that happens to be an object. A legacy body either has one of the
-/// fields that carry its content or nothing but the other fields the conventions
-/// define for it.
-fn is_event_body<'a>(name: &str, mut keys: impl Iterator<Item = &'a String> + Clone) -> bool {
+/// True when an object with these fields is the body of the event `name`, rather than
+/// message content that happens to be an object.
+///
+/// A legacy body has one of the fields that carry its content. Without one it may be a
+/// body whose content was not captured, or the content itself: `{"id":"ord_1"}` is what
+/// a tool that created something returns. It is a body if the role or the finish
+/// reason in it shows that. Otherwise text is content, and so is an object that
+/// repeats an attribute of the event.
+fn is_event_body(
+    name: &str,
+    attributes: &BTreeMap<String, AnyValue>,
+    fields: &[(String, AnyValue)],
+    is_text: bool,
+) -> bool {
     if classify_event(name) != GenAiEventClass::SupportedLegacy {
         return true;
     }
@@ -178,13 +191,39 @@ fn is_event_body<'a>(name: &str, mut keys: impl Iterator<Item = &'a String> + Cl
         semconv::EVENT_ASSISTANT_MESSAGE => &[semconv::BODY_CONTENT, semconv::BODY_TOOL_CALLS],
         _ => &[semconv::BODY_CONTENT],
     };
-    let other_fields: &[&str] = match name {
-        semconv::EVENT_CHOICE => &[semconv::BODY_INDEX, semconv::BODY_FINISH_REASON],
-        semconv::EVENT_TOOL_MESSAGE => &[semconv::BODY_ROLE, semconv::BODY_ID],
-        _ => &[semconv::BODY_ROLE],
+    if fields
+        .iter()
+        .any(|(key, _)| content_fields.contains(&key.as_str()))
+    {
+        return true;
+    }
+    let roles: &[&str] = match name {
+        semconv::EVENT_SYSTEM_MESSAGE => &["system", "developer"],
+        semconv::EVENT_USER_MESSAGE => &["user"],
+        semconv::EVENT_TOOL_MESSAGE => &["tool"],
+        _ => &["assistant", "model"],
     };
-    keys.clone().any(|k| content_fields.contains(&k.as_str()))
-        || keys.all(|k| other_fields.contains(&k.as_str()))
+    let mut shown = false;
+    for (key, value) in fields {
+        let describes = match (key.as_str(), name) {
+            (semconv::BODY_ROLE, _) => {
+                let own = value.as_str().is_some_and(|role| roles.contains(&role));
+                shown |= own;
+                own
+            }
+            (semconv::BODY_FINISH_REASON, semconv::EVENT_CHOICE) => {
+                shown |= value.as_str().is_some();
+                true
+            }
+            (semconv::BODY_INDEX, semconv::EVENT_CHOICE)
+            | (semconv::BODY_ID, semconv::EVENT_TOOL_MESSAGE) => true,
+            _ => false,
+        };
+        if !describes {
+            return false;
+        }
+    }
+    shown || (!is_text && fields.iter().all(|(key, _)| !attributes.contains_key(key)))
 }
 
 fn body_key(name: &str) -> &'static str {

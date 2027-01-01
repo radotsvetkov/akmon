@@ -47,6 +47,7 @@ mod error;
 mod json_text;
 mod legacy;
 mod logs;
+mod messages;
 mod objects;
 mod otlp;
 mod plan;
