@@ -221,6 +221,12 @@ where
     S: ObjectStore + Send + Sync + 'static,
     G: SessionGraph + Send + 'static,
 {
+    /// Takes the notice that this session continues an ended one, so that [`Self::run`] does not
+    /// send it: for callers that show it themselves, or whose session the user did not ask for.
+    pub fn take_continuation_notice(&mut self) -> Option<String> {
+        self.continuation_notice.take()
+    }
+
     /// Creates a session in [`AgentState::Idle`]. When [`JournalHandle::continues`] is set, the
     /// session id is that of the journal graph and not `config.session_id`; see [`Self::session_id`].
     ///

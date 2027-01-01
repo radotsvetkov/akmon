@@ -575,7 +575,11 @@ fn a_resumed_run_records_the_session_it_continues_and_says_so_once() {
         Reply::Text("plan", 5, 1),
         Reply::Text("three", 5, 1),
         Reply::Text("four", 5, 1),
+        Reply::Text("plan", 5, 1),
+        Reply::Text("five", 5, 1),
     ]);
+    let stderr_of = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let notices = |stderr: &str| stderr.matches("Continuing session").count();
     let id = |report: &Value, key: &str| -> Uuid {
         report[key].as_str().expect("id").parse().expect("uuid")
     };
@@ -584,7 +588,14 @@ fn a_resumed_run_records_the_session_it_continues_and_says_so_once() {
     assert_eq!(continued_session(&env, first), None);
 
     let second = ["--continue", "--output", "json", "--task", "b"];
-    let second = id(&stdout_report(&env.run(&url, &second)), "session_id");
+    let out = env.run(&url, &second);
+    let second = id(&stdout_report(&out), "session_id");
+    let stderr = stderr_of(&out);
+    assert_eq!(notices(&stderr), 1, "{stderr}");
+    assert!(
+        stderr.contains(&first.to_string()) && stderr.contains(&second.to_string()),
+        "{stderr}"
+    );
     assert_eq!(continued_session(&env, second), Some(first));
 
     // Both sessions of --architect start from the resumed conversation.
@@ -610,4 +621,38 @@ fn a_resumed_run_records_the_session_it_continues_and_says_so_once() {
         1,
         "{stderr}"
     );
+    assert_eq!(notices(&stderr), 1, "{stderr}");
+
+    // The planning session of --architect is not announced, only the one with the implementation.
+    let out = env.run(&url, &["--architect", "--continue", "--task", "e"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(notices(&stderr), 1, "{stderr}");
+    let after = |text: &str| -> String {
+        let (_, rest) = stderr.split_once(text).expect("announced");
+        rest.chars().take(36).collect()
+    };
+    assert_eq!(
+        after("new session: "),
+        after("recorded session "),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_headless_run_stores_its_start_time_with_a_numeric_offset() {
+    let env = Env::new();
+    let url = mock_provider(vec![Reply::Text("one", 5, 1)]);
+    let report = stdout_report(&env.run(&url, &["--output", "json", "--task", "a"]));
+    let id = report["session_id"].as_str().expect("id");
+    let akmon = env.home.path().join(".akmon");
+    for file in [
+        akmon.join("sessions").join(format!("{id}.json")),
+        akmon.join("last_session.json"),
+    ] {
+        let text = std::fs::read_to_string(&file).expect("read");
+        let (_, rest) = text.split_once("\"started_at\"").expect("started_at");
+        let value = rest.split('"').nth(1).expect("string");
+        assert!(value.ends_with("+00:00"), "{file:?}: {value}");
+    }
 }

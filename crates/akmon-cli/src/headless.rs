@@ -57,6 +57,8 @@ struct SessionSpec {
     model: String,
     /// Read-only tools, no MCP servers, no auto-commit.
     plan_mode: bool,
+    /// The `--architect` planning session: the implementation session announces the resume.
+    architect_planner: bool,
     /// Transcript restored into the model context before the run.
     context: Vec<Message>,
     task: String,
@@ -103,7 +105,6 @@ impl HeadlessContext<'_> {
         };
         let journal = match open_default_journal_handle(config.session_id) {
             Ok(mut journal) => {
-                // Recorded in the evidence; the session also tells the user.
                 journal.continues = self.resumed_session_id;
                 journal
             }
@@ -122,6 +123,12 @@ impl HeadlessContext<'_> {
             Ok(s) => s,
             Err(e) => exit_early_config_error(cli, format!("session: {e}"), 2),
         };
+        // Printed here because the event printer shows no status lines with `--output json`.
+        if let Some(notice) = session.take_continuation_notice()
+            && !spec.architect_planner
+        {
+            eprintln!("{notice}");
+        }
         if !spec.context.is_empty() {
             session.restore_context_from_messages(spec.context);
         }
@@ -291,6 +298,7 @@ impl HeadlessContext<'_> {
                 },
                 model: planner_model.clone(),
                 plan_mode: true,
+                architect_planner: true,
                 context: spec.context.clone(),
                 task: spec.task,
             })
@@ -340,6 +348,7 @@ impl HeadlessContext<'_> {
                 },
                 model: spec.model,
                 plan_mode: false,
+                architect_planner: false,
             })
             .await;
         let result = finished.session.result_text().to_string();
@@ -405,6 +414,7 @@ pub(crate) async fn run_headless(
         },
         model: merged_cli_model(cli, &global),
         plan_mode: false,
+        architect_planner: false,
         context,
         task: task.to_string(),
     };

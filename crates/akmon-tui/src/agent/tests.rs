@@ -266,6 +266,12 @@ fn slash_commands_that_replace_the_session_record_every_turn() {
             ui.slash("/model mock-b");
             let other_model = ui.turn("second", false).await;
             let architect = ui.turn("third", true).await;
+            // The planner goes on from `other_model` too, but only the main session says so.
+            let notices = ui.app.messages.iter().filter(|m| {
+                matches!(m, TuiMessage::SystemInfo { content }
+                    if content.contains(&format!("Continuing session {other_model}")))
+            });
+            assert_eq!(notices.count(), 1, "{:?}", ui.app.messages);
             ui.slash("/reset");
             let reset = ui.turn("fourth", false).await;
 
@@ -375,6 +381,9 @@ fn a_continued_conversation_becomes_the_last_one_for_the_next_continue() {
             let continued = ui.turn("now remember GIRAFFE", false).await;
             assert_ne!(continued, headless);
             assert_eq!(last_session(project), continued);
+            let index = crate::SessionIndex::load();
+            let entry = index.get_for_project(project).expect("entry");
+            assert!(entry.started_at.ends_with("+00:00"), "{}", entry.started_at);
             let saved = crate::session_file_path_for(continued).expect("home");
             let saved = std::fs::read_to_string(saved).expect("transcript");
             assert!(

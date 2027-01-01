@@ -376,7 +376,10 @@ impl SessionHost {
             plan_mode: true,
             context: self.context.clone(),
         };
-        open_session(config, &self.policy_tx_slot, spec).await
+        let mut planner = open_session(config, &self.policy_tx_slot, spec).await?;
+        // The main session that follows tells the user where the conversation is recorded.
+        planner.session.take_continuation_notice();
+        Ok(planner)
     }
 
     async fn open_configured(&mut self) -> Result<OpenSession, String> {
