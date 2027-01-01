@@ -1,24 +1,24 @@
 class Akmon < Formula
   desc "Tamper-evident evidence and verification layer for AI agents"
   homepage "https://github.com/radotsvetkov/akmon"
-  version "3.0.0"
+  version "3.1.0"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/radotsvetkov/akmon/releases/download/v3.0.0/akmon-darwin-arm64"
-      sha256 "320f5c542bba637655fac8ef51f960d4dfa2280d51ae6ee8abf76588b05cef38"
+      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.0/akmon-darwin-arm64"
+      sha256 "56cb0665a6fc94484c2580b36c50fdf8a5612b15c2e28a5548664de87ddb056f"
     end
     on_intel do
-      url "https://github.com/radotsvetkov/akmon/releases/download/v3.0.0/akmon-darwin-x86_64"
-      sha256 "e16e7014ca743e745978d065e896e3f016855da4fdb0abf0ff1139cbd8b22ebb"
+      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.0/akmon-darwin-x86_64"
+      sha256 "f2dbf85c49e6ab74d5711cc380a8fa01261574d10533551d6efa361fd8ad3aff"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/radotsvetkov/akmon/releases/download/v3.0.0/akmon-linux-x86_64"
-      sha256 "2a4c0c1c503447257d09e23e55631e1d15d25db6038e54b6b3b2556c47fe3af2"
+      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.0/akmon-linux-x86_64"
+      sha256 "ab0ca0f9b7248251f588f9c0583237f9c7f1c2c2184ab8d03f87fef320ea5463"
     end
   end
 
@@ -27,6 +27,6 @@ class Akmon < Formula
   end
 
   test do
-    assert_match "3.0.0", shell_output("#{bin}/akmon --version")
+    assert_match "3.1.0", shell_output("#{bin}/akmon --version")
   end
 end
