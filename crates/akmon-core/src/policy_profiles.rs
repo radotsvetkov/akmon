@@ -163,7 +163,7 @@ pub fn built_in_policy_profile(profile: PolicyProfileName) -> PolicyConfig {
                 "ask_followup".into(),
                 "todo_write".into(),
             ];
-            cfg.tools.deny = vec!["web_fetch".into(), "git".into(), "spawn_subagent".into()];
+            cfg.tools.deny = vec!["web_fetch".into(), "git".into()];
             cfg
         }
         PolicyProfileName::Prod => {
@@ -198,7 +198,6 @@ pub fn built_in_policy_profile(profile: PolicyProfileName) -> PolicyConfig {
                 "shell".into(),
                 "web_fetch".into(),
                 "git".into(),
-                "spawn_subagent".into(),
                 "memory_write".into(),
             ];
             cfg
@@ -303,6 +302,26 @@ mod tests {
         assert!(!staging.shell.allow_prefixes.is_empty());
         assert!(prod.filesystem.write.allow.is_empty());
         assert!(!prod.filesystem.write.deny.is_empty());
+    }
+
+    #[test]
+    fn built_in_profiles_name_no_archived_tool() {
+        for name in [
+            PolicyProfileName::Dev,
+            PolicyProfileName::Staging,
+            PolicyProfileName::Prod,
+        ] {
+            let tools = built_in_policy_profile(name).tools;
+            for rule in tools.allow.iter().chain(&tools.deny) {
+                assert_ne!(rule, "spawn_subagent", "{name:?}");
+            }
+        }
+        // Writes outside the project, so a profile user opts in explicitly.
+        let dev = built_in_policy_profile(PolicyProfileName::Dev);
+        assert_eq!(
+            dev.evaluate_tool_name("memory_write").0,
+            crate::PolicyVerdict::Deny
+        );
     }
 
     #[test]
