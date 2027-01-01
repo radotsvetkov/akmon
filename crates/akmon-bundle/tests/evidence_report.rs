@@ -561,6 +561,7 @@ fn t_known_omissions_are_surfaced_in_every_format() {
         "content_variants": [{"key": "a", "value": "SECRET"}],
         "content_variants_omitted": 11,
         "oversized_values_omitted": 12,
+        "unrecorded_items": 13,
     });
     let report = evaluate(
         &bundle(otel_config("full", &extra), b"hi".to_vec()),
@@ -582,6 +583,7 @@ fn t_known_omissions_are_surfaced_in_every_format() {
             "1 content value(s) in the source telemetry differ",
             "11 content value(s) that differ",
             "12 metadata value(s) over the importer's size limit",
+            "13 attribute(s) or event(s) of the imported calls",
             "No tool can prove",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
@@ -592,6 +594,7 @@ fn t_known_omissions_are_surfaced_in_every_format() {
     assert_eq!(v["capture"]["content_variants_total"], 1);
     assert_eq!(v["capture"]["content_variants_omitted"], 11);
     assert_eq!(v["capture"]["oversized_values_omitted"], 12);
+    assert_eq!(v["capture"]["unrecorded_items"], 13);
     assert_eq!(v["capture"]["other_trace_log_records"], 10);
     assert_eq!(v["capture"]["level"], "full");
     assert_eq!(v["capture"]["skipped_operations"][0]["spans"], 3);

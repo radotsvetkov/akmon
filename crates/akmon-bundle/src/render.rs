@@ -413,6 +413,10 @@ pub fn omission_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             "metadata value(s) over the importer's size limit; only their size was recorded",
         ),
         (
+            facts.unrecorded_items,
+            "attribute(s) or event(s) of the imported calls outside the GenAI conventions or malformed; they were not recorded",
+        ),
+        (
             facts.metadata_entries_omitted(),
             "metadata record(s) left out of the import record because they exceeded the importer's limits",
         ),

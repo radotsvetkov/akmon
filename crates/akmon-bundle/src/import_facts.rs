@@ -126,6 +126,10 @@ pub struct ImportFacts {
     /// Metadata values over the importer's size limit, of which only the size was recorded.
     #[serde(skip_serializing_if = "is_zero")]
     pub oversized_values_omitted: u64,
+    /// Attributes and events of the imported calls that the importer did not record, because they are
+    /// outside the GenAI conventions (for example `http.*`) or malformed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unrecorded_items: u64,
     /// Number of per-call records in the config object, including any not kept in [`Self::calls`].
     #[serde(skip_serializing_if = "is_zero")]
     pub calls_total: u64,
@@ -181,6 +185,7 @@ impl ImportFacts {
             || self.other_trace_log_records > 0
             || self.content_variants_omitted > 0
             || self.oversized_values_omitted > 0
+            || self.unrecorded_items > 0
             || self.metadata_entries_omitted() > 0
     }
 
@@ -223,6 +228,8 @@ struct RawConfig<'a> {
     content_variants_omitted: Option<&'a RawValue>,
     #[serde(borrow, default)]
     oversized_values_omitted: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    unrecorded_items: Option<&'a RawValue>,
     #[serde(borrow, default)]
     activity_window: Option<&'a RawValue>,
     #[serde(borrow, default)]
@@ -455,6 +462,7 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
     let other_trace_log_records = count(raw.other_trace_log_records, "other_trace_log_records");
     let content_variants_omitted = count(raw.content_variants_omitted, "content_variants_omitted");
     let oversized_values_omitted = count(raw.oversized_values_omitted, "oversized_values_omitted");
+    let unrecorded_items = count(raw.unrecorded_items, "unrecorded_items");
     let calls_omitted = count(raw.calls_omitted, "calls_omitted");
     let structural_events_omitted =
         count(raw.structural_events_omitted, "structural_events_omitted");
@@ -544,6 +552,7 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
             content_variants_total,
             content_variants_omitted,
             oversized_values_omitted,
+            unrecorded_items,
             calls_total,
             calls,
             calls_omitted,
@@ -611,6 +620,7 @@ mod tests {
             "other_trace_log_records",
             "content_variants_omitted",
             "oversized_values_omitted",
+            "unrecorded_items",
         ] {
             let facts = parse(&json!({"akmon_otel_config": true, name: 3})).facts;
             assert!(facts.ignored_fields.is_empty(), "{facts:?}");
