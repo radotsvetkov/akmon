@@ -26,6 +26,8 @@ use akmon_query::{default_journal_dir, journal_contains_session, open_journal_re
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use crate::input_files::{SigningKey, load_signing_key, open_bundle};
+
 /// Required capture level for `akmon bundle verify --require-capture`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum RequireCapture {
@@ -320,7 +322,8 @@ Exit codes:\n\
 /// Arguments for `akmon bundle export`.
 #[derive(Args, Debug, Clone)]
 pub struct BundleExportArgs {
-    /// Session UUID assigned at AgentSession construction.
+    /// Session id (UUID), as printed by an agent run, `akmon seal` or `akmon otel import`.
+    #[arg(value_parser = crate::cli_args::parse_session_id)]
     pub(crate) session_id: uuid::Uuid,
     /// Path where the bundle file will be written.
     ///
@@ -515,12 +518,9 @@ pub(crate) fn assemble_session_bundle(
     journal_dir: &Path,
 ) -> Result<SessionBundle, BundleStepError> {
     let handle = open_journal_read_only(journal_dir, session_id).map_err(|err| {
-        let msg = format!(
-            "cannot open journal {} for session {}: {err}",
-            journal_dir.display(),
-            session_id
-        );
-        (bundle_export_error_category(&msg), msg, 3)
+        let cause = err.to_string();
+        let msg = crate::journal_errors::describe_open_failure(journal_dir, session_id, &cause);
+        (bundle_export_error_category(&cause), msg, 3)
     })?;
 
     let (history, head_hash) = {
@@ -957,13 +957,7 @@ pub(crate) fn read_and_evaluate_bundle(
     limits: &ReadBundleLimits,
     policy: &VerifyPolicy,
 ) -> Result<BundleVerifyReportV1, BundleStepError> {
-    let mut file = std::fs::File::open(bundle).map_err(|err| {
-        (
-            "io_error",
-            format!("cannot open bundle {}: {err}", bundle.display()),
-            3,
-        )
-    })?;
+    let mut file = open_bundle(bundle)?;
     let options = ReadBundleOptions {
         allow_extra_files,
         max_event_frame_len: DEFAULT_MAX_EVENT_FRAME_LEN,
@@ -1002,13 +996,8 @@ struct VerifyPolicyInputs {
 pub(crate) fn read_bundle_verified_for_signing(
     bundle: &Path,
 ) -> Result<BundleContents, (String, String, u8)> {
-    let mut file = std::fs::File::open(bundle).map_err(|err| {
-        (
-            "io_error".to_owned(),
-            format!("cannot open bundle {}: {err}", bundle.display()),
-            3,
-        )
-    })?;
+    let mut file =
+        open_bundle(bundle).map_err(|(category, msg, code)| (category.to_owned(), msg, code))?;
     let contents = read_bundle(&mut file, &ReadBundleOptions::default()).map_err(|err| {
         (
             bundle_read_error_category(&err).to_owned(),
@@ -1077,16 +1066,15 @@ fn run_bundle_import(
         },
     };
 
-    let mut file = match std::fs::File::open(&bundle) {
+    let mut file = match open_bundle(&bundle) {
         Ok(f) => f,
-        Err(err) => {
-            let msg = format!("cannot open bundle {}: {err}", bundle.display());
+        Err((category, msg, code)) => {
             if matches!(format, BundleImportFormat::Json) {
-                let _ = print_bundle_import_infra_json_error("io_error", msg.clone(), None);
+                let _ = print_bundle_import_infra_json_error(category, msg, None);
             } else {
                 eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
             }
-            return ExitCode::from(3);
+            return ExitCode::from(code);
         }
     };
 
@@ -1528,25 +1516,9 @@ fn run_bundle_sign(
         Err((category, msg, code)) => return fail(&category, msg, code),
     };
 
-    let pkcs8 = match std::fs::read(&key_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return fail(
-                "io_error",
-                format!("cannot read --key {}: {err}", key_path.display()),
-                3,
-            );
-        }
-    };
-    let public_key = match public_key_from_pkcs8(&pkcs8) {
-        Ok(pk) => pk,
-        Err(err) => {
-            return fail(
-                "invalid_key",
-                format!("--key {}: {err}", key_path.display()),
-                2,
-            );
-        }
+    let SigningKey { pkcs8, public_key } = match load_signing_key(&key_path, "--key") {
+        Ok(key) => key,
+        Err((category, msg, code)) => return fail(category, msg, code),
     };
 
     if let Err((category, msg, code)) = add_head_signature(&mut contents.manifest, &pkcs8) {

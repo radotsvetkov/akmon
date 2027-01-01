@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use akmon_bundle::report::ToolErrorV1;
 use akmon_bundle::{
     Manifest, OPERATOR_STATEMENT_VERSION, SCHEME_ED25519, SIG_STATEMENT_VERSION, ed25519_spki_pem,
-    key_id, operator_statement, parse_public_key_hex, sanitize_display, signing_statement,
+    key_id, load_public_key_file, operator_statement, sanitize_display, signing_statement,
     verify_statement,
 };
 use clap::Args;
@@ -267,15 +267,7 @@ fn plan_proof(out_dir: &Path, proof: PreparedProof, names: (&str, &str, &str)) -
 
 /// Reads and parses a public-key hex file; `category`/`flag` label the error.
 fn load_key(path: &Path, flag: &str, category: &str) -> Result<Vec<u8>, Refusal> {
-    let hex_str = std::fs::read_to_string(path).map_err(|err| {
-        refusal(
-            category,
-            format!("cannot read {flag} {}: {err}", path.display()),
-            3,
-        )
-    })?;
-    parse_public_key_hex(&hex_str)
-        .map_err(|err| refusal(category, format!("{flag} {}: {err}", path.display()), 3))
+    load_public_key_file(path, flag).map_err(|message| refusal(category, message, 3))
 }
 
 /// Decodes a 64-byte Ed25519 signature from hex.

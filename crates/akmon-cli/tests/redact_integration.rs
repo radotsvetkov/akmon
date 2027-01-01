@@ -130,6 +130,8 @@ struct RedactReportV1 {
     redacted_objects: Vec<RedactedObjectEntry>,
     output_path: String,
     bundle_size_bytes: u64,
+    carries_signatures_or_timestamps: bool,
+    note: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +210,11 @@ fn t_redact_writes_valid_derivative_bundle() {
         Some(0),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("carries no signatures, operator attestations or timestamps"),
+        "{stderr}"
     );
     let file = std::fs::File::open(&out_path).expect("open bundle");
     let parsed = read_bundle(file, &ReadBundleOptions::default()).expect("read_bundle");
@@ -499,6 +506,8 @@ fn t_redact_json_output() {
         dunce::canonicalize(out_path).expect("canonical output")
     );
     assert!(report.bundle_size_bytes > 0);
+    assert!(!report.carries_signatures_or_timestamps);
+    assert!(report.note.contains("timestamps"), "{}", report.note);
 }
 
 #[test]

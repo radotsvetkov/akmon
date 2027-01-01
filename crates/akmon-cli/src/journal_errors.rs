@@ -76,7 +76,7 @@ pub(crate) fn is_session_missing(msg: &str) -> bool {
 pub(crate) fn with_journal_lock_hint(error: String) -> String {
     if is_journal_locked(&error) {
         format!(
-            "{error}\nThe journal is single-writer and another Akmon process (the TUI or a \
+            "{error}. The journal is single-writer and another Akmon process (the TUI or a \
 running agent) has it open; wait for it to finish, then retry."
         )
     } else {

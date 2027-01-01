@@ -16,6 +16,7 @@ mod display;
 mod doctor_cmd;
 mod evidence_cmd;
 mod headless;
+mod input_files;
 mod inspect_cmd;
 mod inspect_format;
 mod inspect_report;

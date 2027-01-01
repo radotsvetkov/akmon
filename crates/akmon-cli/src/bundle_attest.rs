@@ -19,8 +19,7 @@ use std::process::ExitCode;
 
 use akmon_bundle::report::ToolErrorV1;
 use akmon_bundle::{
-    Manifest, OperatorIdentity, SigningError, build_operator_attestation, key_id,
-    public_key_from_pkcs8, sanitize_display,
+    Manifest, OperatorIdentity, SigningError, build_operator_attestation, key_id, sanitize_display,
 };
 use akmon_journal::AGEF_SPEC_VERSION;
 use clap::Args;
@@ -30,6 +29,7 @@ use crate::bundle_cmd::{
     BundleImportFormat, BundleStepError, bundle_export_output_display,
     manifest_unsigned_and_unattested, read_bundle_verified_for_signing, replace_bundle_file,
 };
+use crate::input_files::{SigningKey, load_signing_key};
 
 /// Arguments for `akmon bundle attest`.
 #[derive(Args, Debug, Clone)]
@@ -144,25 +144,9 @@ pub fn run_bundle_attest(args: &BundleAttestArgs) -> ExitCode {
     };
 
     // 2. Read the raw PKCS#8 key bytes (same error categories run_bundle_sign uses).
-    let pkcs8 = match std::fs::read(&args.key) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return fail(
-                "io_error",
-                format!("cannot read --key {}: {err}", args.key.display()),
-                3,
-            );
-        }
-    };
-    let public_key = match public_key_from_pkcs8(&pkcs8) {
-        Ok(pk) => pk,
-        Err(err) => {
-            return fail(
-                "invalid_key",
-                format!("--key {}: {err}", args.key.display()),
-                2,
-            );
-        }
+    let SigningKey { pkcs8, public_key } = match load_signing_key(&args.key, "--key") {
+        Ok(key) => key,
+        Err((category, msg, code)) => return fail(category, msg, code),
     };
 
     // 3. Build the signed operator attestation over the manifest's current head + identity and

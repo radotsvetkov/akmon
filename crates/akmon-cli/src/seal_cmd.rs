@@ -36,7 +36,7 @@ use akmon_bundle::policy::load_tsa_trust;
 use akmon_bundle::report::{ToolErrorV1, VerifyPolicy};
 use akmon_bundle::{
     Manifest, OperatorIdentity, ReadBundleLimits, TimestampTarget, TsaTrust, key_id,
-    omission_lines, public_key_from_pkcs8, sanitize_display, validate_operator_field,
+    looks_like_bundle, omission_lines, sanitize_display, validate_operator_field,
 };
 use akmon_otel::{CaptureLevel, DEFAULT_MAX_TRACE_BYTES, ImportOptions};
 use akmon_query::{default_journal_dir, journal_contains_session};
@@ -52,6 +52,8 @@ use crate::bundle_cmd::{
 use crate::bundle_keygen::write_public_key_file;
 use crate::bundle_prove::{plan_openssl_artifacts, proof_file_names};
 use crate::bundle_timestamp::{AddedTimestamp, add_timestamp, describe};
+use crate::input_files::load_signing_key;
+use crate::journal_errors::describe_open_failure;
 use crate::otel_cmd::{OtelImportFailure, import_trace_into_journal, shell_quote};
 use crate::timestamp_proof::{TIMESTAMP_COMMAND_NOTE, TSA_CERTIFICATE_NOTE};
 use crate::tsa_client::{TSA_FAILURE_EXIT, parse_tsa_url, request_token};
@@ -212,12 +214,6 @@ enum SealInput {
     Trace(PathBuf),
     /// An existing journal session.
     Session(uuid::Uuid),
-}
-
-/// A loaded Ed25519 key pair half: the private PKCS#8 bytes and the derived public key.
-struct LoadedKey {
-    pkcs8: Vec<u8>,
-    public_key: Vec<u8>,
 }
 
 /// Everything a successful seal produced, for rendering.
@@ -383,6 +379,16 @@ fn temp_path_for(final_path: &Path, tag: &str) -> PathBuf {
 fn classify_input(raw: &str) -> Result<SealInput, SealError> {
     let path = PathBuf::from(raw);
     if path.is_file() {
+        if std::fs::File::open(&path).is_ok_and(looks_like_bundle) {
+            return Err(err(
+                "invalid_input",
+                format!(
+                    "input {raw} is already a bundle; to check it: akmon bundle verify {shown}; to add a signature: akmon bundle sign {shown} --key <SIGNER_PK8>",
+                    shown = shell_quote(raw)
+                ),
+                2,
+            ));
+        }
         return Ok(SealInput::Trace(path));
     }
     if let Ok(sid) = uuid::Uuid::parse_str(raw.trim()) {
@@ -402,20 +408,6 @@ fn classify_input(raw: &str) -> Result<SealInput, SealError> {
         format!("input {raw} is neither an existing trace file nor a session id (UUID)"),
         2,
     ))
-}
-
-/// Reads a PKCS#8 v2 Ed25519 private key (I/O failure: exit 3; not a valid key: exit 2).
-fn load_private_key(path: &Path, flag: &str) -> Result<LoadedKey, SealError> {
-    let pkcs8 = std::fs::read(path).map_err(|e| {
-        err(
-            "io_error",
-            format!("cannot read {flag} {}: {e}", path.display()),
-            3,
-        )
-    })?;
-    let public_key = public_key_from_pkcs8(&pkcs8)
-        .map_err(|e| err("invalid_key", format!("{flag} {}: {e}", path.display()), 2))?;
-    Ok(LoadedKey { pkcs8, public_key })
 }
 
 /// The operator identity, validated before any work is done (same rules as `bundle attest`).
@@ -529,9 +521,9 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
         check_overwrite(&outs, args.force)?;
     }
     preflight_dirs(args.output.as_deref(), args.proof_dir.as_deref())?;
-    let signer = load_private_key(&args.key, "--key")?;
+    let signer = load_signing_key(&args.key, "--key")?;
     let operator = match &args.operator_key {
-        Some(path) => Some(load_private_key(path, "--operator-key")?),
+        Some(path) => Some(load_signing_key(path, "--operator-key")?),
         None => None,
     };
     let identity = operator_identity(args)?;
@@ -565,12 +557,15 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
                 )
             })?;
             if !present {
+                // `journal_contains_session` does not tell a missing journal from a missing session.
+                let cause = if akmon_query::journal_db_path(&journal_dir).is_file() {
+                    "session not found"
+                } else {
+                    "no journal"
+                };
                 return Err(err(
                     "session_not_found",
-                    format!(
-                        "session {sid} not found in journal {}",
-                        journal_dir.display()
-                    ),
+                    describe_open_failure(&journal_dir, sid, cause),
                     2,
                 ));
             }

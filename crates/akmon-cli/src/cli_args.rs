@@ -308,7 +308,7 @@ pub(crate) fn cli_command() -> clap::Command {
 }
 
 /// Parses a session id and says what to do when a bundle or other file is given instead.
-fn parse_session_id(value: &str) -> Result<uuid::Uuid, String> {
+pub(crate) fn parse_session_id(value: &str) -> Result<uuid::Uuid, String> {
     uuid::Uuid::parse_str(value).map_err(|_| {
         if std::path::Path::new(value).is_file() {
             format!(
@@ -484,6 +484,9 @@ verified, and imported like any other bundle.\n\n\
 Redaction is one-way: the sentinel objects do not contain the original content. \
 Original content remains in the source journal (treat as sensitive). If the source \
 journal is destroyed, the redacted content is unrecoverable.\n\n\
+The derivative has a new session head, so it is written without signatures, operator attestations \
+and timestamps: those made for a bundle of the original session cover the old head. Sign and \
+timestamp the derivative again with `akmon bundle sign` and `akmon bundle timestamp`.\n\n\
 All three of --output, --object, and --reason are required. --object can be \
 specified multiple times to redact multiple objects in one invocation.\n\n\
 Examples:\n\

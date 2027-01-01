@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{bundle_cmd, format_iso_utc, journal_errors, truncate_hash};
 
+/// Said after every redaction, so that nobody expects an earlier seal to cover the derivative.
+const UNSIGNED_DERIVATIVE_NOTE: &str = "the derivative has a new session head and carries no signatures, operator attestations or timestamps; those made for a bundle of the original session do not cover it and were dropped. To sign and timestamp it again: akmon bundle sign, akmon bundle timestamp";
+
 /// Output format for `akmon redact` status messages.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub(crate) enum RedactFormat {
@@ -54,6 +57,11 @@ struct RedactReportV1 {
     output_path: String,
     /// Written derivative bundle size in bytes.
     bundle_size_bytes: u64,
+    /// Always `false`: the derivative has a new head, which no earlier signature, operator
+    /// attestation or timestamp covers.
+    carries_signatures_or_timestamps: bool,
+    /// The same as a sentence, with what to do about it.
+    note: String,
 }
 
 /// One redacted object mapping entry in `RedactReportV1`.
@@ -87,7 +95,8 @@ struct RedactError {
 /// Arguments for `akmon redact`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct RedactArgs {
-    /// Session UUID assigned at AgentSession construction.
+    /// Session id (UUID), as printed by an agent run, `akmon seal` or `akmon otel import`.
+    #[arg(value_parser = crate::cli_args::parse_session_id)]
     pub(crate) session_id: uuid::Uuid,
     /// Path where the sanitized derivative bundle file will be written.
     ///
@@ -144,16 +153,13 @@ pub(crate) fn run_redact(
     let handle = match open_journal_read_only(journal_dir.as_path(), session_id) {
         Ok(h) => h,
         Err(err) => {
-            let msg = format!(
-                "cannot open journal {} for session {}: {err}",
-                journal_dir.display(),
-                session_id
-            );
-            let category = if msg.contains("session not found") {
+            let cause = err.to_string();
+            let category = if journal_errors::is_session_missing(&cause) {
                 "session_not_found"
             } else {
-                journal_errors::journal_open_category(&msg).unwrap_or("io_error")
+                journal_errors::journal_open_category(&cause).unwrap_or("io_error")
             };
+            let msg = journal_errors::describe_open_failure(&journal_dir, session_id, &cause);
             emit_redact_error(format, category, msg, None, None);
             return ExitCode::from(3);
         }
@@ -501,6 +507,7 @@ pub(crate) fn run_redact(
                 "  size: {}",
                 bundle_cmd::format_bundle_byte_size(size_bytes)
             );
+            eprintln!("  note: {UNSIGNED_DERIVATIVE_NOTE}");
         }
         RedactFormat::Json => {
             let report = RedactReportV1 {
@@ -515,6 +522,8 @@ pub(crate) fn run_redact(
                 redacted_objects: redacted_entries,
                 output_path: bundle_cmd::bundle_export_output_display(output.as_path()),
                 bundle_size_bytes: size_bytes,
+                carries_signatures_or_timestamps: false,
+                note: UNSIGNED_DERIVATIVE_NOTE.to_owned(),
             };
             if let Err(err) = print_redact_json_report(&report) {
                 eprintln!("akmon: redact: failed to render JSON output: {err}");

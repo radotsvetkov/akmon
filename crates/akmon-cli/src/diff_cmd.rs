@@ -26,10 +26,10 @@ pub enum DiffFormat {
 #[derive(Args, Debug, Clone)]
 pub struct DiffArgs {
     /// First session UUID.
-    #[arg(value_name = "SESSION_A")]
+    #[arg(value_name = "SESSION_A", value_parser = crate::cli_args::parse_session_id)]
     pub session_a: Uuid,
     /// Second session UUID.
-    #[arg(value_name = "SESSION_B")]
+    #[arg(value_name = "SESSION_B", value_parser = crate::cli_args::parse_session_id)]
     pub session_b: Uuid,
     /// Journal directory. Defaults to per-user journal (`$XDG_STATE_HOME/akmon/journal`).
     #[arg(long, value_name = "PATH")]
@@ -297,7 +297,13 @@ pub fn run_diff(args: DiffArgs) -> ExitCode {
             }
         }
         Err(err) => {
-            let message = err.to_string();
+            let message = match &err {
+                DiffError::SourceSessionMissing { session_id } => format!(
+                    "session {session_id} not found in journal {}",
+                    journal_dir.display()
+                ),
+                other => other.to_string(),
+            };
             let category = if crate::journal_errors::is_journal_locked(&message) {
                 crate::journal_errors::JOURNAL_LOCKED
             } else {
