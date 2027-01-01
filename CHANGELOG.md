@@ -17,6 +17,7 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 **Verifier and bundles** (`agef-verify`, `akmon bundle`, `akmon redact`)
 
 - **A report could name the wrong signer.** The `key_id` in a bundle is a label that no signature covers, and 3.0.0 printed it as the verified signer. Someone who edits the file could make a real signature appear under another name or key id. With several trusted operator keys, a relabelled attestation could also satisfy `--require-operator-key` for a person who never signed. The signature check itself was not broken. Now reports show, and requirements compare, only the key that verified. The label appears separately as `claimed_key_id`.
+- **A name could imitate a verified operator in the report.** Unsigned text from the bundle was printed with quotes inside it unescaped, so an operator name could end its own quotation and continue with words such as "key verified: YES". Text from a bundle is now quoted and escaped in one way in every format, and the result comes before the claim. Manifest fields that the verifier does not know now give a warning.
 - **Redacted bundles could be shown as full capture.** Reports did not mention redaction, and `--require-capture full` accepted bundles with content removed. Redacting the session's config object could even make a metadata-only import look like a full native recording. Now every report lists redacted objects and says so in the headline, `--require-capture full` rejects redacted content and unknown capture, and `akmon redact` refuses to remove the config object. The capture level still describes the original recording, so a redacted copy can still say `FULL`. Read the redaction line too, `redacted_objects` in JSON, or use `--require-capture full`.
 - **An archive could carry hidden data and still pass.** Strict mode ignored data after the end of the archive and in archive metadata, and accepted some malformed object names. The signed contents were not changed, but the file could hold something the report did not mention. Strict mode now refuses all of this.
 - **A small hostile bundle could use gigabytes of memory.** Event count, manifest size and the number of reported violations are now limited.
@@ -80,6 +81,8 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - Tool arguments and results were changed by number parsing, for example `"1.10"` became `1.1`. They are kept as sent.
 - Nested spans for one MCP tool call are counted once.
 - Some failed calls were recorded as successful.
+- A message that was recorded without its content, such as one with `"parts": []`, now lowers the capture level to `partial`.
+- A trace that repeats content many times can no longer keep the importer busy for minutes, and text of a refused trace can no longer control the terminal.
 - JSON texts nested inside other JSON texts are opened to a fixed depth and kept as text below it, so that a crafted trace cannot overflow the importer's stack.
 
 **Messages**
