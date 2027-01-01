@@ -6,6 +6,7 @@ mod bundle_attest;
 mod bundle_cmd;
 mod bundle_keygen;
 mod bundle_prove;
+mod bundle_timestamp;
 mod chat_cmd;
 mod cli_args;
 mod cli_project;
@@ -28,6 +29,8 @@ mod run_report;
 mod seal_cmd;
 mod session_index;
 mod session_transcript;
+mod timestamp_proof;
+mod tsa_client;
 mod verify_cmd;
 
 use std::process::ExitCode;

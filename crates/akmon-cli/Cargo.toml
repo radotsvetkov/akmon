@@ -46,4 +46,5 @@ time.workspace = true
 [dev-dependencies]
 akmon-journal = { path = "../akmon-journal", features = ["test-utils"] }
 async-trait = "0.1"
+ring = "0.17"
 tempfile = "3"

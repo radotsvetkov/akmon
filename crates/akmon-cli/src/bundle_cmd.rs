@@ -177,13 +177,14 @@ Examples:\n\
   akmon bundle verify audit.akmon\n\
   akmon bundle verify audit.akmon --verify-key signer.pub.hex --require-signature\n\
   akmon bundle verify audit.akmon --format json\n\
-  akmon bundle verify audit.akmon --verify-key signer.pub.hex --format markdown > report.md\n\n\
+  akmon bundle verify audit.akmon --verify-key signer.pub.hex --format markdown > report.md\n\
+  akmon bundle verify audit.akmon --verify-key signer.pub.hex --tsa-ca tsa-ca.pem --require-timestamp\n\n\
 Exit codes:\n\
   0 — verification passed (integrity, plus any --require-* requirements)\n\
   1 — verification failed (chain integrity, object closure, head, signature, etc.), including a \
 malformed, corrupt, truncated, or oversized archive\n\
   2 — usage error (invalid arguments)\n\
-  3 — I/O or environment error (bundle or key file not found/unreadable, invalid key file)"
+  3 — I/O or environment error (bundle, key, or CA file not found/unreadable, or not a key/certificate)"
     )]
     Verify(BundleVerifyArgs),
     /// Sign an AGEF bundle's session head with an Ed25519 key (AGEF v0.1.2).
@@ -286,6 +287,34 @@ Exit codes:\n\
   3 — I/O or environment error (bundle or key file not found/unreadable, write error)"
     )]
     Attest(crate::bundle_attest::BundleAttestArgs),
+    /// Add an RFC 3161 trusted timestamp to a bundle (AGEF v0.1.4).
+    #[command(
+        long_about = "Add an RFC 3161 trusted timestamp to an AGEF bundle (AGEF v0.1.4).\n\n\
+A time-stamping authority (TSA) signs a hash together with its own clock time. Stored in the bundle, \
+its token shows anyone who trusts that TSA's CA that the signature (or the session head) existed no \
+later than that time. It does not show when the recorded events happened, and revocation is not \
+checked.\n\n\
+Three ways to use it:\n\
+  --tsa-url <URL>      ask this TSA now. This is the only option that uses the network. It sends the \
+SHA-256 of a short statement, a random nonce, and a request for the TSA's certificate. There is no \
+default TSA.\n\
+  --query-out <TSQ>    write the request to a file, to be sent from another machine.\n\
+  --token <TSR>        store the answer (a TimeStampResp or a bare token, DER).\n\n\
+--target signature (default) stamps one head signature: it shows that the signature existed by then. \
+--target head-statement stamps the AGEF-SIG-v1 statement, which needs no signature. With --tsa-ca the \
+token must also verify under that CA, or nothing is stored. Existing signatures stay valid.\n\n\
+Examples:\n\
+  akmon bundle timestamp audit.akmon --tsa-url http://tsa.example/tsr --tsa-ca tsa-ca.pem\n\
+  akmon bundle timestamp audit.akmon --query-out request.tsq\n\
+  akmon bundle timestamp audit.akmon --token response.tsr --tsa-ca tsa-ca.pem\n\n\
+Exit codes:\n\
+  0 — timestamp stored (or request written)\n\
+  1 — refused: integrity failure, malformed archive, or a token that does not fit this bundle\n\
+  2 — usage error (no such signature, several signatures without --key-id, --query-out exists)\n\
+  3 — I/O or environment error (bundle, token, or CA file unreadable, write error)\n\
+  4 — the TSA could not be reached or did not grant a usable token; the bundle is unchanged"
+    )]
+    Timestamp(crate::bundle_timestamp::BundleTimestampArgs),
 }
 
 /// Arguments for `akmon bundle export`.
@@ -379,6 +408,18 @@ pub struct BundleVerifyArgs {
     /// recognized, and bundles with redacted content.
     #[arg(long, value_enum, value_name = "LEVEL")]
     require_capture: Option<RequireCapture>,
+    /// Trusted CA certificate (PEM) for RFC 3161 timestamps. Repeatable. There are no built-in
+    /// roots: without this option no timestamp is trusted. Revocation is not checked.
+    #[arg(long = "tsa-ca", value_name = "PEM")]
+    tsa_ca: Vec<PathBuf>,
+    /// Extra TSA certificate (PEM) for a timestamp token that does not carry its signer's
+    /// certificate. Repeatable. Not trusted by itself; it must chain to a `--tsa-ca`.
+    #[arg(long = "tsa-cert", value_name = "PEM")]
+    tsa_cert: Vec<PathBuf>,
+    /// Fail (exit 1) unless at least one timestamp is accepted: signed by a TSA under a `--tsa-ca`,
+    /// over this bundle's head or over a signature that a `--verify-key` verified.
+    #[arg(long)]
+    require_timestamp: bool,
     /// Maximum total decompressed size of the bundle in bytes (decompression-bomb guard).
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_BUNDLE_DECODED_BYTES)]
     max_decoded_bytes: u64,
@@ -868,7 +909,14 @@ fn run_bundle_verify(
         policy_inputs.require_operator,
         &policy_inputs.require_operator_keys,
         matches!(policy_inputs.require_capture, Some(RequireCapture::Full)),
-    ) {
+    )
+    .and_then(|policy| {
+        policy.with_timestamps(
+            &policy_inputs.tsa_ca,
+            &policy_inputs.tsa_cert,
+            policy_inputs.require_timestamp,
+        )
+    }) {
         Ok(p) => p,
         Err(err) => return fail(err.category, err.message, 3),
     };
@@ -943,6 +991,9 @@ struct VerifyPolicyInputs {
     require_operator: bool,
     require_operator_keys: Vec<PathBuf>,
     require_capture: Option<RequireCapture>,
+    tsa_ca: Vec<PathBuf>,
+    tsa_cert: Vec<PathBuf>,
+    require_timestamp: bool,
 }
 
 /// Reads a bundle for `sign`/`attest`/`prove-openssl` and refuses it unless it passes full AGEF
@@ -1403,22 +1454,23 @@ struct BundleSignReportV1 {
     signature_count: usize,
 }
 
-/// True when the manifest has no head signatures and no operator attestations, i.e. when
-/// re-stamping `agef_version` cannot invalidate anything already signed.
+/// True when the manifest has no head signatures, no operator attestations, and no timestamps, i.e.
+/// when re-stamping `agef_version` cannot invalidate anything already signed or stamped.
 pub(crate) fn manifest_unsigned_and_unattested(manifest: &Manifest) -> bool {
     manifest.signatures.as_ref().is_none_or(Vec::is_empty)
         && manifest
             .operator_attestations
             .as_ref()
             .is_none_or(Vec::is_empty)
+        && !manifest.has_timestamps()
 }
 
 /// Signs the manifest's session head (`AGEF-SIG-v1`) with the PKCS#8 Ed25519 key and appends the
 /// signature to `manifest.signatures[]`. Shared by `akmon bundle sign` and `akmon seal`.
 ///
 /// AGEF_VERSION rule (O9, shared with `attest`): stamp the current spec version ONLY on a bundle
-/// that carries neither head signatures nor operator attestations. Both statements include
-/// agef_version, so rewriting it would invalidate every existing signature and attestation; a
+/// that carries no head signatures, operator attestations, or timestamps. Their statements include
+/// agef_version, so rewriting it would invalidate every one of them; a
 /// co-signature is made over the bundle's existing agef_version instead.
 pub(crate) fn add_head_signature(
     manifest: &mut Manifest,
@@ -1584,6 +1636,9 @@ pub fn run_bundle(args: &BundleArgs) -> ExitCode {
                 require_operator: verify_args.require_operator,
                 require_operator_keys: verify_args.require_operator_keys.clone(),
                 require_capture: verify_args.require_capture,
+                tsa_ca: verify_args.tsa_ca.clone(),
+                tsa_cert: verify_args.tsa_cert.clone(),
+                require_timestamp: verify_args.require_timestamp,
             },
             "bundle verify",
         ),
@@ -1598,5 +1653,6 @@ pub fn run_bundle(args: &BundleArgs) -> ExitCode {
         }
         BundleCommands::Keygen(keygen_args) => crate::bundle_keygen::run_bundle_keygen(keygen_args),
         BundleCommands::Attest(attest_args) => crate::bundle_attest::run_bundle_attest(attest_args),
+        BundleCommands::Timestamp(args) => crate::bundle_timestamp::run_bundle_timestamp(args),
     }
 }

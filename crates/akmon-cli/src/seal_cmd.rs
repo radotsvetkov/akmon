@@ -14,6 +14,7 @@
 //! 6. self-verify with the derived public key file(s) —
 //!    [`crate::bundle_cmd::read_and_evaluate_bundle`] with the same [`VerifyPolicy`] that
 //!    `bundle verify --verify-key <pub> --require-signature [--require-operator-key <op.pub>]` builds;
+//!    An RFC 3161 timestamp over the signature (`--tsa-url`) is added just before that check;
 //! 7. optional `prove-openssl` artifacts — [`crate::bundle_prove::plan_openssl_artifacts`].
 //!
 //! Outputs are written atomically: everything (bundle, `.pub` files, proof artifacts) lands in
@@ -23,15 +24,19 @@
 //! behind, and nothing seal did not create itself is ever removed. The output and proof
 //! directories are checked BEFORE a trace is imported, so the common failures do not leave an
 //! orphan imported session in the journal (a successful import itself persists, by design).
+//!
+//! The network is used only with `--tsa-url`. A TSA that fails does not cost the user the seal: the
+//! signed bundle is written without a timestamp, and the command exits with its own code.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use akmon_bundle::policy::load_tsa_trust;
 use akmon_bundle::report::{ToolErrorV1, VerifyPolicy};
 use akmon_bundle::{
-    OperatorIdentity, ReadBundleLimits, key_id, omission_lines, public_key_from_pkcs8,
-    sanitize_display, validate_operator_field,
+    Manifest, OperatorIdentity, ReadBundleLimits, TimestampTarget, TsaTrust, key_id,
+    omission_lines, public_key_from_pkcs8, sanitize_display, validate_operator_field,
 };
 use akmon_otel::{CaptureLevel, DEFAULT_MAX_TRACE_BYTES, ImportOptions};
 use akmon_query::{default_journal_dir, journal_contains_session};
@@ -46,7 +51,9 @@ use crate::bundle_cmd::{
 };
 use crate::bundle_keygen::write_public_key_file;
 use crate::bundle_prove::{plan_openssl_artifacts, proof_file_names};
+use crate::bundle_timestamp::{AddedTimestamp, add_timestamp, describe};
 use crate::otel_cmd::{OtelImportFailure, import_trace_into_journal, shell_quote};
+use crate::tsa_client::{TSA_FAILURE_EXIT, parse_tsa_url, request_token};
 
 /// Tool name used in the JSON success object and in `ToolErrorV1`.
 const TOOL: &str = "akmon seal";
@@ -94,6 +101,15 @@ pub struct SealArgs {
     /// artifacts there are never replaced without --force.
     #[arg(long = "proof-dir", value_name = "DIR")]
     pub(crate) proof_dir: Option<PathBuf>,
+    /// Ask this TSA (http or https) for an RFC 3161 timestamp over the signature. This is the only
+    /// option that uses the network; it sends a hash, a random nonce, and certReq. If the TSA fails,
+    /// the signed bundle is still written and the exit code is 4.
+    #[arg(long = "tsa-url", value_name = "URL")]
+    pub(crate) tsa_url: Option<String>,
+    /// CA certificate (PEM) that the timestamp must verify under. Repeatable. Without it the
+    /// timestamp is stored but its time is not established.
+    #[arg(long = "tsa-ca", value_name = "PEM", requires = "tsa_url")]
+    pub(crate) tsa_ca: Vec<PathBuf>,
     /// Overwrite an existing output bundle, its `.pub` file(s), and existing --proof-dir
     /// artifacts. A stale `<OUTPUT>.operator.pub` from an earlier attested seal is removed when
     /// resealing without --operator-key.
@@ -138,6 +154,17 @@ pub struct SealReportV1 {
     /// (without an operator) removed, so it cannot be mistaken for the new bundle's key.
     #[serde(skip_serializing_if = "Option::is_none")]
     removed_stale_operator_pub: Option<String>,
+    /// The time stated by the timestamp token, with `--tsa-url`. Established only when
+    /// `timestamp_tsa_verified` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp_gen_time: Option<String>,
+    /// Whether the token verified under a `--tsa-ca` (revocation is not checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp_tsa_verified: Option<bool>,
+    /// Why no timestamp could be added although `--tsa-url` was given. The exit code is then 4; the
+    /// bundle is signed and valid, but carries no timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp_error: Option<String>,
 }
 
 /// A refusal: stable category, message, exit code (1 verify, 2 usage/input, 3 I/O/environment).
@@ -204,6 +231,9 @@ struct SealOutcome {
     openssl_commands: Vec<String>,
     imported: bool,
     removed_stale_operator_pub: Option<PathBuf>,
+    /// The timestamp, or why there is none; `None` when none was asked for.
+    timestamp: Option<Result<AddedTimestamp, String>>,
+    tsa_ca: Vec<PathBuf>,
 }
 
 /// Removes every registered path on drop unless disarmed: the "no partial output" guarantee.
@@ -320,8 +350,8 @@ fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The final proof artifact paths in `dir`.
-fn proof_targets(dir: &Path, attesting: bool) -> Vec<PathBuf> {
-    proof_file_names(attesting)
+fn proof_targets(dir: &Path, attesting: bool, stamping: bool) -> Vec<PathBuf> {
+    proof_file_names(attesting, stamping)
         .into_iter()
         .map(|name| dir.join(name))
         .collect()
@@ -456,14 +486,19 @@ fn output_paths(output: &Path, attesting: bool) -> (PathBuf, Option<PathBuf>) {
 
 /// Every path a seal to `output` would create, replace, or (for a stale `.operator.pub` when not
 /// attesting) remove: all of them are subject to the `--force` check.
-fn guarded_paths(output: &Path, attesting: bool, proof_dir: Option<&Path>) -> Vec<PathBuf> {
+fn guarded_paths(
+    output: &Path,
+    attesting: bool,
+    stamping: bool,
+    proof_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut paths = vec![
         output.to_path_buf(),
         with_suffix(output, ".pub"),
         with_suffix(output, ".operator.pub"),
     ];
     if let Some(dir) = proof_dir {
-        paths.extend(proof_targets(dir, attesting));
+        paths.extend(proof_targets(dir, attesting, stamping));
     }
     paths
 }
@@ -480,12 +515,15 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
         ));
     }
     let attesting = args.operator_key.is_some();
+    let stamping = args.tsa_url.is_some();
+    let tsa_url = args.tsa_url.as_deref().map(parse_tsa_url).transpose()?;
+    let tsa_trust = load_tsa_trust(&args.tsa_ca, &[]).map_err(|e| err(e.category, e.message, 3))?;
     if let Some(output) = &args.output {
-        let guarded = guarded_paths(output, attesting, args.proof_dir.as_deref());
+        let guarded = guarded_paths(output, attesting, stamping, args.proof_dir.as_deref());
         let outs: Vec<&Path> = guarded.iter().map(PathBuf::as_path).collect();
         check_overwrite(&outs, args.force)?;
     } else if let Some(dir) = &args.proof_dir {
-        let guarded = proof_targets(dir, attesting);
+        let guarded = proof_targets(dir, attesting, stamping);
         let outs: Vec<&Path> = guarded.iter().map(PathBuf::as_path).collect();
         check_overwrite(&outs, args.force)?;
     }
@@ -547,7 +585,7 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
         .unwrap_or_else(|| PathBuf::from(format!("{sid}.akmon")));
     let (pub_path, op_pub_path) = output_paths(&output, operator.is_some());
     {
-        let guarded = guarded_paths(&output, operator.is_some(), args.proof_dir.as_deref());
+        let guarded = guarded_paths(&output, attesting, stamping, args.proof_dir.as_deref());
         let outs: Vec<&Path> = guarded.iter().map(PathBuf::as_path).collect();
         check_overwrite(&outs, args.force)?;
     }
@@ -588,6 +626,15 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
             ),
         )?;
     }
+    // A TSA failure is reported at the end; it never stops the signed bundle from being written.
+    let timestamp = tsa_url.as_ref().map(|url| {
+        stamp_signature(
+            &mut sealed.manifest,
+            key_id(&signer.public_key),
+            url,
+            &tsa_trust,
+        )
+    });
     write_bundle_file(
         &tmp_bundle,
         &sealed.manifest,
@@ -625,7 +672,8 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
     // 7. Self-verify with the written public key file(s), using the policy code of
     //    `bundle verify --verify-key <pub> --require-signature [--require-operator-key <op.pub>]`.
     let required_operator_keys: Vec<PathBuf> = tmp_op_pub.iter().cloned().collect();
-    let policy = VerifyPolicy::load(
+    let timestamp_must_verify = !args.tsa_ca.is_empty() && matches!(timestamp, Some(Ok(_)));
+    let mut policy = VerifyPolicy::load(
         std::slice::from_ref(&tmp_pub),
         true,
         &[],
@@ -634,6 +682,8 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
         false,
     )
     .map_err(|e| err(e.category, e.message, 3))?;
+    policy.tsa_trust = tsa_trust;
+    policy.require_timestamp = timestamp_must_verify;
     let report =
         read_and_evaluate_bundle(&tmp_bundle, false, &ReadBundleLimits::default(), &policy)?;
     if !report.passed {
@@ -737,7 +787,25 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
         openssl_commands,
         imported,
         removed_stale_operator_pub,
+        timestamp,
+        tsa_ca: args.tsa_ca.clone(),
     })
+}
+
+/// Asks the TSA to stamp the signature made by `key_id` and stores the token in the manifest. The
+/// manifest is unchanged on failure.
+fn stamp_signature(
+    manifest: &mut Manifest,
+    key_id: String,
+    url: &reqwest::Url,
+    trust: &TsaTrust,
+) -> Result<AddedTimestamp, String> {
+    let target = TimestampTarget::Signature { key_id };
+    let statement = manifest
+        .stamped_statement(&target)
+        .ok_or("the signature to stamp is missing")?;
+    let token = request_token(url, statement.as_bytes(), trust).map_err(|(_, why, _)| why)?;
+    add_timestamp(manifest, &target, &token, trust).map_err(|(_, why, _)| why)
 }
 
 /// The exact `agef-verify` hand-over command for the sealed outputs.
@@ -754,6 +822,18 @@ fn verify_command(outcome: &SealOutcome) -> String {
             " --require-operator-key {}",
             shell_quote(&op.display().to_string())
         ));
+    }
+    if let Some(Ok(AddedTimestamp {
+        tsa_verified: true, ..
+    })) = &outcome.timestamp
+    {
+        for ca in &outcome.tsa_ca {
+            cmd.push_str(&format!(
+                " --tsa-ca {}",
+                shell_quote(&ca.display().to_string())
+            ));
+        }
+        cmd.push_str(" --require-timestamp");
     }
     cmd
 }
@@ -805,6 +885,12 @@ fn print_human(outcome: &SealOutcome, verify: &str) {
             bundle_export_output_display(op_path)
         );
     }
+    if let Some(Ok(added)) = &outcome.timestamp {
+        eprintln!(
+            "  signature timestamp: {}",
+            describe(&added.gen_time, added.tsa_verified)
+        );
+    }
     if let Some(stale) = &outcome.removed_stale_operator_pub {
         eprintln!(
             "  removed stale {} (left by an earlier attested seal; this bundle has no operator attestation)",
@@ -842,6 +928,11 @@ pub fn run_seal(args: &SealArgs) -> ExitCode {
         }
     };
     let verify = verify_command(&outcome);
+    let (added, timestamp_error) = match &outcome.timestamp {
+        Some(Ok(added)) => (Some(added), None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
     if json {
         let report = SealReportV1 {
             tool: TOOL.to_owned(),
@@ -863,6 +954,9 @@ pub fn run_seal(args: &SealArgs) -> ExitCode {
                 .removed_stale_operator_pub
                 .as_ref()
                 .map(|p| p.display().to_string()),
+            timestamp_gen_time: added.map(|a| a.gen_time.clone()),
+            timestamp_tsa_verified: added.map(|a| a.tsa_verified),
+            timestamp_error: timestamp_error.cloned(),
         };
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
@@ -878,6 +972,20 @@ pub fn run_seal(args: &SealArgs) -> ExitCode {
         }
     } else {
         print_human(&outcome, &verify);
+        if let Some(why) = timestamp_error {
+            eprintln!();
+            eprintln!("akmon: seal: NO TIMESTAMP: {}", sanitize_display(why));
+            eprintln!(
+                "the bundle above is complete, signed, and verified; to add a timestamp later, run:"
+            );
+            eprintln!(
+                "  akmon bundle timestamp {} --tsa-url <URL> --tsa-ca <CA.pem>",
+                shell_quote(&outcome.output.display().to_string())
+            );
+        }
+    }
+    if timestamp_error.is_some() {
+        return ExitCode::from(TSA_FAILURE_EXIT);
     }
     ExitCode::SUCCESS
 }

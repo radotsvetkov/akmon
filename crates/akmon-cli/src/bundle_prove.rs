@@ -29,6 +29,10 @@ use crate::bundle_cmd::{
     BundleImportFormat, bundle_export_output_display, read_bundle_verified_for_signing,
 };
 use crate::otel_cmd::shell_quote;
+use crate::timestamp_proof::{
+    PlannedTimestamp, TIMESTAMP_COMMAND_NOTE, TimestampProveFields, plan_timestamps,
+    timestamp_file_names,
+};
 
 /// File names of the three head-signature artifacts written into `--out-dir`.
 const STATEMENT_FILE: &str = "statement.bin";
@@ -110,6 +114,12 @@ pub struct BundleProveReportV1 {
     /// What the openssl command proves, and what ties H to the bundle contents.
     #[serde(default)]
     openssl_proves: String,
+    /// RFC 3161 tokens exported for `openssl ts -verify`. Omitted when the bundle has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    timestamps: Vec<TimestampProveFields>,
+    /// Stored timestamps that were not exported, and why. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    timestamps_skipped: Vec<String>,
 }
 
 /// The operator-attestation block of [`BundleProveReportV1`], emitted only with `--operator-key`.
@@ -185,6 +195,10 @@ pub(crate) struct PlannedProofs {
     pub(crate) head: PlannedProof,
     /// The operator-attestation proof, when requested.
     pub(crate) operator: Option<PlannedOperatorProof>,
+    /// Every stored timestamp that covers this bundle.
+    timestamps: Vec<PlannedTimestamp>,
+    /// Why other stored timestamps were left out.
+    timestamps_skipped: Vec<String>,
 }
 
 impl PlannedProofs {
@@ -194,6 +208,7 @@ impl PlannedProofs {
             .files
             .iter()
             .chain(self.operator.iter().flat_map(|op| op.proof.files.iter()))
+            .chain(self.timestamps.iter().flat_map(|t| t.files.iter()))
     }
 
     /// The openssl commands, head proof first.
@@ -202,6 +217,7 @@ impl PlannedProofs {
         if let Some(op) = &self.operator {
             cmds.push(op.proof.openssl_command.clone());
         }
+        cmds.extend(self.timestamps.iter().map(|t| t.openssl_command.clone()));
         cmds
     }
 }
@@ -209,7 +225,7 @@ impl PlannedProofs {
 /// `<out_dir>/<name>` as it should appear in a printed command: the bare name when `out_dir` is
 /// the current directory, otherwise the path as the user gave it (not canonicalized, so the
 /// command stays meaningful on the auditor's machine relative to the handed-over directory).
-fn command_path(out_dir: &Path, name: &str) -> String {
+pub(crate) fn command_path(out_dir: &Path, name: &str) -> String {
     if out_dir.as_os_str().is_empty() || out_dir == Path::new(".") {
         name.to_owned()
     } else {
@@ -424,8 +440,9 @@ fn prepare_operator_proof(
     ))
 }
 
-/// File names [`plan_openssl_artifacts`] lays out in its output directory.
-pub(crate) fn proof_file_names(with_operator: bool) -> Vec<&'static str> {
+/// File names [`plan_openssl_artifacts`] lays out in its output directory for a bundle with one head
+/// signature, an operator attestation if `with_operator`, and one timestamp if `with_timestamp`.
+pub(crate) fn proof_file_names(with_operator: bool, with_timestamp: bool) -> Vec<String> {
     let mut names = vec![STATEMENT_FILE, SIGNATURE_FILE, PUBKEY_PEM_FILE];
     if with_operator {
         names.extend([
@@ -433,6 +450,10 @@ pub(crate) fn proof_file_names(with_operator: bool) -> Vec<&'static str> {
             OPERATOR_SIGNATURE_FILE,
             OPERATOR_PUBKEY_PEM_FILE,
         ]);
+    }
+    let mut names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+    if with_timestamp {
+        names.extend(timestamp_file_names(1));
     }
     names
 }
@@ -452,16 +473,25 @@ pub(crate) fn plan_openssl_artifacts(
         Some(key) => Some(prepare_operator_proof(manifest, key)?),
         None => None,
     };
-    Ok(plan_verified_proofs(out_dir, head_proof, operator_proof))
+    Ok(plan_verified_proofs(
+        manifest,
+        out_dir,
+        head_proof,
+        operator_proof,
+    ))
 }
 
-/// Lays already-verified proofs out in `out_dir`.
+/// Lays already-verified proofs out in `out_dir`, with the timestamps stored in `manifest`.
 fn plan_verified_proofs(
+    manifest: &Manifest,
     out_dir: &Path,
     head_proof: PreparedProof,
     operator_proof: Option<(PreparedProof, String, String)>,
 ) -> PlannedProofs {
+    let (timestamps, timestamps_skipped) = plan_timestamps(manifest, out_dir);
     PlannedProofs {
+        timestamps,
+        timestamps_skipped,
         head: plan_proof(
             out_dir,
             head_proof,
@@ -540,9 +570,14 @@ fn prove(args: &BundleProveArgs) -> Result<(), Refusal> {
     };
 
     // 3. Everything verified: write the artifacts into --out-dir.
-    let planned = plan_verified_proofs(&args.out_dir, head_proof, operator_proof);
+    let planned = plan_verified_proofs(manifest, &args.out_dir, head_proof, operator_proof);
     write_planned_proofs(&args.out_dir, &planned, "--out-dir")?;
-    let PlannedProofs { head, operator } = planned;
+    let PlannedProofs {
+        head,
+        operator,
+        timestamps,
+        timestamps_skipped,
+    } = planned;
     let [statement, signature, pubkey_pem] = &head.files;
     let operator = operator.map(|op| {
         let [op_statement, op_signature, op_pubkey_pem] = &op.proof.files;
@@ -573,6 +608,8 @@ fn prove(args: &BundleProveArgs) -> Result<(), Refusal> {
         signature_verified: true,
         head: manifest.session.head.clone(),
         openssl_proves: OPENSSL_PROVES.to_owned(),
+        timestamps: timestamps.iter().map(PlannedTimestamp::fields).collect(),
+        timestamps_skipped,
     };
     match args.format {
         BundleImportFormat::Json => {
@@ -624,6 +661,19 @@ fn print_human(report: &BundleProveReportV1) {
         eprintln!("  operator public key (PEM): {}", op.pubkey_pem_path);
         eprintln!("  verify the operator attestation offline with OpenSSL 3.x:");
         eprintln!("    {}", op.openssl_command);
+    }
+    for timestamp in &report.timestamps {
+        eprintln!("timestamp artifacts ({}):", timestamp.target);
+        eprintln!("  stamped bytes: {}", timestamp.statement_path);
+        eprintln!("  token: {}", timestamp.token_path);
+        eprintln!("  check the TSA's signature with OpenSSL 3.x:");
+        eprintln!("    {}", timestamp.openssl_command);
+    }
+    if !report.timestamps.is_empty() {
+        eprintln!("  {TIMESTAMP_COMMAND_NOTE}");
+    }
+    for skipped in &report.timestamps_skipped {
+        eprintln!("not exported: {}", sanitize_display(skipped));
     }
 }
 

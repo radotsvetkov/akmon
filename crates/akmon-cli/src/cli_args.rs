@@ -344,20 +344,22 @@ Example:\n\
   agef-verify audit.akmon --verify-key signer.pub --require-signature --format markdown > report.md\n\n\
 Send the public key to the auditor over a separate trusted channel. An existing output (bundle, \
 .pub files, or --proof-dir artifacts) is never overwritten without --force; a --force reseal \
-without --operator-key removes a stale <OUTPUT>.operator.pub. AGEF signatures do not cover a trusted time; see the handbook for \
-an RFC 3161 timestamp recipe over the --proof-dir statement.\n\n\
+without --operator-key removes a stale <OUTPUT>.operator.pub. A signature \
+proves no trusted time. --tsa-url adds an RFC 3161 timestamp over it and is the only option that \
+uses the network; with --tsa-ca the timestamp must verify under that CA.\n\n\
 Exit codes:\n\
   0 - sealed and self-verified\n\
   1 - integrity or verification failure\n\
   2 - usage error or bad input (unknown input, unparseable trace, invalid key, output exists)\n\
-  3 - I/O or environment error"
+  3 - I/O or environment error\n\
+  4 - sealed, but --tsa-url gave no usable timestamp; the signed bundle was written without one"
     )]
     Seal(seal_cmd::SealArgs),
     /// Seal, sign, attest, and verify AGEF evidence bundles.
     #[command(
         long_about = "Seal, sign, attest, and verify AGEF evidence bundles.\n\n\
 Bundles are portable artifacts containing a complete session graph plus all referenced objects. \
-Operations: export, import, verify, sign, prove-openssl, keygen, attest. \
+Operations: export, import, verify, sign, prove-openssl, keygen, attest, timestamp. \
 The bundle format is AGEF-compliant (see github.com/radotsvetkov/agef)."
     )]
     Bundle(bundle_cmd::BundleArgs),
