@@ -15,6 +15,7 @@ use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::config::CompletionConfig;
@@ -393,8 +394,14 @@ fn parse_arguments_field(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Parses one wire tool call. Not every Ollama version sends an id; a missing one is
+/// left empty until [`fill_missing_call_ids`].
 fn parse_one_tool_call(v: &serde_json::Value) -> Option<ModelToolCall> {
-    let id = v.get("id").and_then(|x| x.as_str())?.to_string();
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
     let func = v.get("function")?;
     let name = func.get("name").and_then(|x| x.as_str())?.to_string();
     let arguments = func
@@ -426,6 +433,46 @@ fn extract_tool_calls_from_line(line: &OllamaChatLine) -> Vec<ModelToolCall> {
         push_list(list);
     }
     out
+}
+
+/// Adds the tool calls of one stream line to those of the lines before it.
+///
+/// Ollama may send each call of a reply on a line of its own. A call with a known id replaces the
+/// earlier one, and a final line that repeats all earlier calls adds only what is new.
+fn merge_tool_calls(pending: &mut Vec<ModelToolCall>, line: Vec<ModelToolCall>, done: bool) {
+    if done && line.starts_with(pending) {
+        *pending = line;
+        return;
+    }
+    for call in line {
+        match pending
+            .iter_mut()
+            .find(|p| !call.id.is_empty() && p.id == call.id)
+        {
+            Some(known) => *known = call,
+            None => pending.push(call),
+        }
+    }
+}
+
+/// Gives every call without an id one derived from the request and the call itself.
+///
+/// The same reply to the same request always gets the same ids, and a later turn gets others,
+/// because its request holds more messages.
+fn fill_missing_call_ids(calls: &mut [ModelToolCall], messages: &[Message]) {
+    for (index, call) in calls.iter_mut().enumerate() {
+        if !call.id.is_empty() {
+            continue;
+        }
+        let key = serde_json::json!([
+            OllamaBackend::map_messages(messages),
+            index,
+            call.name,
+            call.arguments
+        ]);
+        let digest = Sha256::digest(key.to_string().as_bytes());
+        call.id = format!("call_{}", hex::encode(&digest[..12]));
+    }
 }
 
 /// Reads until the first complete `\n`-terminated line or EOF, enforcing `deadline` for the
@@ -484,6 +531,7 @@ where
 /// Parses one NDJSON line into the stream events it carries, in order.
 fn process_json_line(
     line: &str,
+    messages: &[Message],
     pending_tool_calls: &mut Vec<ModelToolCall>,
     received_content: &mut bool,
     received_tool_calls: &mut bool,
@@ -529,14 +577,12 @@ fn process_json_line(
     let has_tools = !from_line.is_empty();
     if has_tools {
         *received_tool_calls = true;
-        *pending_tool_calls = from_line;
+        merge_tool_calls(pending_tool_calls, from_line, parsed.done);
     }
 
     if parsed.done {
-        let mut tool_calls = extract_tool_calls_from_line(&parsed);
-        if tool_calls.is_empty() {
-            tool_calls = pending_tool_calls.clone();
-        }
+        let mut tool_calls = std::mem::take(pending_tool_calls);
+        fill_missing_call_ids(&mut tool_calls, messages);
         let reason = finalize_stop_reason(&parsed, &tool_calls);
         events.push(StreamEvent::Done {
             stop_reason: reason,
@@ -935,6 +981,7 @@ async fn run_streaming(
 
         let events = match process_json_line(
             &line,
+            &messages,
             &mut pending_tool_calls,
             &mut received_content,
             &mut received_tool_calls,
@@ -1381,7 +1428,8 @@ async fn run_buffered(
     }
 
     let reason = stop_reason_from_line(&parsed);
-    let tool_calls = extract_tool_calls_from_line(&parsed);
+    let mut tool_calls = extract_tool_calls_from_line(&parsed);
+    fill_missing_call_ids(&mut tool_calls, &messages);
     let received_tool_calls = !tool_calls.is_empty();
     // As in `run_streaming`: `done: true` with an empty message is a complete reply.
     if !parsed.done && !received_content && !received_tool_calls {
@@ -1655,5 +1703,135 @@ mod tests {
                 .expect("stream in store")
         );
         assert_eq!(provider_call.2, attempt.stream_hash);
+    }
+
+    fn user(content: &str) -> Message {
+        Message {
+            role: MessageRole::User,
+            content: content.to_owned(),
+        }
+    }
+
+    /// Runs one journaled completion against `body`; returns the tool calls of the final event and
+    /// those in the recorded response.
+    async fn journaled_tool_calls(
+        body: &str,
+        stream: bool,
+        messages: &[Message],
+    ) -> (Vec<ModelToolCall>, Vec<ModelToolCall>) {
+        let mut server = Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let store = Arc::new(MemoryObjectStore::new(HashAlgorithm::Sha256));
+        let mut graph = MemorySessionGraph::open_new(Arc::clone(&store), uuid::Uuid::new_v4());
+        let hash = store.put(b"x").expect("put");
+        graph
+            .append(EventKind::SessionStart {
+                cwd_hash: hash.clone(),
+                config_hash: hash,
+            })
+            .expect("session start");
+        let graph = Arc::new(Mutex::new(graph));
+        let wrapped = JournalingProvider::new(
+            OllamaBackend::new(server.url(), "llama3.2"),
+            "ollama".to_owned(),
+            Arc::clone(&store),
+            Arc::clone(&graph),
+        );
+        let config = CompletionConfig {
+            stream,
+            ..CompletionConfig::default()
+        };
+        let mut events = wrapped.complete(messages, &config).await.expect("complete");
+        let mut sent = None;
+        while let Some(event) = events.next().await {
+            if let StreamEvent::Done {
+                stop_reason,
+                tool_calls,
+            } = event.expect("event")
+            {
+                assert_eq!(stop_reason, StopReason::ToolUse);
+                sent = Some(tool_calls);
+            }
+        }
+        let history = graph.lock().expect("graph").history().expect("history");
+        let response = history
+            .iter()
+            .find_map(|(_, event)| match &event.kind {
+                EventKind::ProviderCall { attempts, .. } => attempts[0].response_hash.clone(),
+                _ => None,
+            })
+            .expect("recorded response");
+        let bytes = store.get(&response).expect("store").expect("object");
+        let record: ResponseRecord = ciborium::de::from_reader(bytes.as_ref()).expect("record");
+        (sent.expect("done"), record.tool_calls)
+    }
+
+    #[tokio::test]
+    async fn tool_calls_without_an_id_are_kept_and_recorded_with_a_stable_one() {
+        // Two calls on lines of their own, as Ollama streams them; the second repeats the first.
+        let call = r#"{"function":{"name":"read_file","arguments":{"path":"a"}}}"#;
+        let line = |calls: &str, done: bool| {
+            format!(
+                r#"{{"message":{{"role":"assistant","content":"","tool_calls":[{calls}]}},"done":{done}}}"#
+            )
+        };
+        let streamed = format!(
+            "{}\n{}\n{}\n",
+            line(call, false),
+            line(call, false),
+            line("", true)
+        );
+        let buffered = line(&format!("{call},{call}"), true);
+        let first_turn = [user("read a")];
+        let (sent, recorded) = journaled_tool_calls(&streamed, true, &first_turn).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|c| c.name == "read_file"));
+        assert!(sent.iter().all(|c| c.id.starts_with("call_")), "{sent:?}");
+        assert_ne!(sent[0].id, sent[1].id);
+        assert_eq!(recorded, sent, "the record holds the ids that were used");
+
+        let (again, _) = journaled_tool_calls(&streamed, true, &first_turn).await;
+        assert_eq!(again, sent);
+        let (not_streamed, recorded) = journaled_tool_calls(&buffered, false, &first_turn).await;
+        assert_eq!(not_streamed, sent);
+        assert_eq!(recorded, sent);
+
+        let second_turn = [user("read a"), user("read a again")];
+        let (later, _) = journaled_tool_calls(&streamed, true, &second_turn).await;
+        assert_ne!(later[0].id, sent[0].id, "ids do not repeat in a later turn");
+    }
+
+    #[test]
+    fn tool_calls_of_several_lines_are_merged() {
+        let call = |id: &str, name: &str| ModelToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        let (a, b, c) = (call("1", "a"), call("2", "b"), call("", "c"));
+        let merged = |lines: &[(&[&ModelToolCall], bool)]| {
+            let mut pending = Vec::new();
+            for (calls, done) in lines {
+                let calls = calls.iter().map(|c| (*c).clone()).collect();
+                merge_tool_calls(&mut pending, calls, *done);
+            }
+            pending
+        };
+        let all = vec![a.clone(), b.clone(), c.clone()];
+        assert_eq!(
+            merged(&[(&[&a], false), (&[&b, &c], false), (&[], true)]),
+            all
+        );
+        // A cumulative line, and a final line that repeats everything, add nothing twice.
+        assert_eq!(merged(&[(&[&a], false), (&[&a, &b, &c], false)]), all);
+        assert_eq!(
+            merged(&[(&[&a, &b, &c], false), (&[&a, &b, &c], true)]),
+            all
+        );
     }
 }
