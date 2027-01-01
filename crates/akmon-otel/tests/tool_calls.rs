@@ -229,3 +229,57 @@ fn cut_off_tool_json_is_kept_but_not_captured() {
     let got = import(&trace(&[tool(OUTER, (0, 1), complete)]).to_string());
     assert_eq!(got.report.capture_level, CaptureLevel::Full);
 }
+
+/// Three tool spans in every nesting, with every mix of call ids and recorded values.
+/// However they are grouped, each call id, argument and result must be in the session.
+#[test]
+fn no_grouping_loses_a_recorded_value() {
+    const IDS: [&str; 3] = [OUTER, SECOND, THIRD];
+    const ARGS: [&str; 3] = ["ARGS0", "ARGS1", "ARGS2"];
+    const RESULTS: [&str; 3] = ["RESULT0", "RESULT1", "RESULT2"];
+    let call_ids = ["", "CALL-A", "CALL-B"];
+    let times = [(0, 9), (1, 8), (2, 7)];
+    let mut cases = 0;
+    for shape in 0..3 * 27 * 64_usize {
+        let (parents, rest) = (shape % 3, shape / 3);
+        let (ids, recorded) = (rest % 27, rest / 27);
+        let pick = |i: usize| call_ids[ids / 3_usize.pow(u32::try_from(i).expect("small")) % 3];
+        let spans: Vec<Value> = (0..3)
+            .map(|i| {
+                let keep = |bit: usize, text| if recorded >> bit & 1 == 1 { text } else { "" };
+                let facts = Tool {
+                    mcp: true,
+                    ..full(pick(i), keep(i, ARGS[i]), keep(i + 3, RESULTS[i]))
+                };
+                // A chain, two siblings, or a last span without a parent.
+                let parent = match (i, parents) {
+                    (0, _) | (2, 2) => "",
+                    (2, 0) => SECOND,
+                    _ => OUTER,
+                };
+                child(parent, tool(IDS[i], times[i], facts))
+            })
+            .collect();
+        let input = trace(&spans).to_string();
+        let got = import(&input);
+        let mut stored = got.config().to_string();
+        for (args, result) in got.tool_objects() {
+            stored.push_str(&format!("{args}{result}"));
+        }
+        for mark in ARGS
+            .iter()
+            .chain(&RESULTS)
+            .chain(&call_ids[1..])
+            .chain(&IDS)
+        {
+            assert!(
+                !input.contains(mark) || stored.contains(mark),
+                "case {shape}: {mark} is gone"
+            );
+        }
+        let spans = got.report.tool_calls + got.report.tool_spans_merged;
+        assert_eq!(spans, 3, "case {shape}");
+        cases += 1;
+    }
+    assert_eq!(cases, 5184);
+}

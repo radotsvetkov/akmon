@@ -5,8 +5,11 @@
 //! The importer joins each record to its span and then treats it exactly like a
 //! span event of the same name.
 
+use crate::coverage::is_content_carrier;
 use crate::json_text::parse_lenient;
-use crate::otlp::{NormalizedEvent, NormalizedSpan, dropped_count, flatten, normalize_id};
+use crate::otlp::{
+    NormalizedEvent, NormalizedSpan, add_attribute, dropped_count, flatten, normalize_id,
+};
 use crate::semconv::{self, GenAiEventClass, classify_event};
 use crate::value::{AnyValue, IntLike, KeyValue};
 use serde::Deserialize;
@@ -68,12 +71,15 @@ pub(crate) struct JoinStats {
     pub(crate) joined: u64,
     /// GenAI records of the selected trace (or of no trace) without a span.
     pub(crate) unjoined: u64,
+    /// GenAI records of a trace that is not in the input, or was not selected.
+    pub(crate) other_trace: u64,
     /// Identical records dropped (export retries).
     pub(crate) duplicates: u64,
 }
 
 /// Flattens the GenAI log records of one document into `out`, in source order.
-/// Records that are neither GenAI events nor exceptions are ignored.
+/// Records that are neither GenAI events nor exceptions, and carry no GenAI content,
+/// are ignored.
 pub(crate) fn normalize_logs(batches: Vec<ResourceLogs>, out: &mut Vec<NormalizedLog>) {
     out.extend(
         batches
@@ -85,7 +91,7 @@ pub(crate) fn normalize_logs(batches: Vec<ResourceLogs>, out: &mut Vec<Normalize
 }
 
 fn normalize_log(record: LogRecord) -> Option<NormalizedLog> {
-    let mut attributes = flatten(record.attributes);
+    let (mut attributes, mut shadowed) = flatten(record.attributes);
     let name = record
         .event_name
         .filter(|n| !n.trim().is_empty())
@@ -97,21 +103,24 @@ fn normalize_log(record: LogRecord) -> Option<NormalizedLog> {
         })
         .unwrap_or_default();
     attributes.remove("event.name");
-    merge_body(&mut attributes, record.body, &name);
-    let carries_messages = [
-        semconv::SYSTEM_INSTRUCTIONS,
-        semconv::INPUT_MESSAGES,
-        semconv::OUTPUT_MESSAGES,
-    ]
-    .iter()
-    .any(|key| attributes.contains_key(*key));
-    let name = if name.is_empty() && carries_messages {
+    merge_body(&mut attributes, &mut shadowed, record.body, &name);
+    let carries_content = semconv::CONTENT_KEYS
+        .iter()
+        .any(|key| attributes.contains_key(*key));
+    let name = if name.is_empty() && carries_content {
         // Older collectors drop the event name; the attributes identify the event.
         semconv::EVENT_INFERENCE_DETAILS.to_owned()
     } else {
         name
     };
-    if classify_event(&name) == GenAiEventClass::NotGenAi {
+    let event = NormalizedEvent {
+        name,
+        attributes,
+        shadowed,
+        dropped_attributes: dropped_count(record.dropped_attributes_count),
+        from_log: true,
+    };
+    if classify_event(&event.name) == GenAiEventClass::NotGenAi && !is_content_carrier(&event) {
         return None;
     }
     Some(NormalizedLog {
@@ -119,12 +128,7 @@ fn normalize_log(record: LogRecord) -> Option<NormalizedLog> {
         span_id: normalize_id(record.span_id),
         time: record.time_unix_nano,
         observed: record.observed_time_unix_nano,
-        event: NormalizedEvent {
-            name,
-            attributes,
-            dropped_attributes: dropped_count(record.dropped_attributes_count),
-            from_log: true,
-        },
+        event,
     })
 }
 
@@ -134,7 +138,12 @@ fn normalize_log(record: LogRecord) -> Option<NormalizedLog> {
 ///
 /// The content of a legacy event may itself be a JSON object (a tool result, for
 /// example). Such a body is the content as a whole unless it is an event body.
-fn merge_body(attributes: &mut BTreeMap<String, AnyValue>, body: AnyValue, name: &str) {
+fn merge_body(
+    attributes: &mut BTreeMap<String, AnyValue>,
+    shadowed: &mut Vec<(String, AnyValue)>,
+    body: AnyValue,
+    name: &str,
+) {
     let fields: Vec<(String, AnyValue)> = match body {
         AnyValue::Empty => return,
         AnyValue::Kvlist(entries) if is_event_body(name, entries.iter().map(|(k, _)| k)) => entries,
@@ -148,7 +157,7 @@ fn merge_body(attributes: &mut BTreeMap<String, AnyValue>, body: AnyValue, name:
         other => vec![(body_key(name).to_owned(), other)],
     };
     for (key, value) in fields {
-        attributes.entry(key).or_insert(value);
+        add_attribute(attributes, shadowed, key, value, false);
     }
 }
 
@@ -214,8 +223,12 @@ pub(crate) fn join_logs(
         let Some(&span) = index.get(&key) else {
             let ours = key.0.is_empty()
                 || selected_trace.is_some_and(|t| t.eq_ignore_ascii_case(key.0.as_str()));
-            if ours && log.event.name.starts_with("gen_ai.") {
-                stats.unjoined += 1;
+            if log.event.name.starts_with("gen_ai.") || is_content_carrier(&log.event) {
+                if ours {
+                    stats.unjoined += 1;
+                } else {
+                    stats.other_trace += 1;
+                }
             }
             continue;
         };
@@ -223,7 +236,11 @@ pub(crate) fn join_logs(
         // Only a timestamped record can be recognised as a retry; two equal
         // messages without a timestamp may both be genuine.
         if time.is_some() || observed.is_some() {
-            let attributes = Value::Object(log.event.attributes_json()).to_string();
+            let attributes = format!(
+                "{}{:?}",
+                Value::Object(log.event.attributes_json()),
+                log.event.shadowed
+            );
             if !seen.insert((span, time, observed, log.event.name.clone(), attributes)) {
                 stats.duplicates += 1;
                 continue;

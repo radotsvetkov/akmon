@@ -13,7 +13,8 @@
 //!
 //! The first source with *usable* content wins. A source that is present but
 //! damaged (truncated JSON, an unreducible body) never counts as captured: it is
-//! kept as evidence only when no other source supplies the slot.
+//! kept as evidence in the slot only when no other source supplies it. Content of
+//! the other sources that the winner lacks is recorded by [`crate::coverage`].
 //!
 //! All routes produce the same canonical role+parts JSON for the same logical
 //! content, so their content-object hashes match.
@@ -338,22 +339,6 @@ impl ContentSources {
         self.legacy_events |= other.legacy_events;
         self.log_records |= other.log_records;
     }
-}
-
-/// True when a span carries message or tool content in any supported form,
-/// whether or not the importer maps the span to an event.
-pub(crate) fn carries_content(span: &NormalizedSpan) -> bool {
-    let content = span_content(span, false);
-    [
-        &content.system_instructions,
-        &content.input_messages,
-        &content.output_messages,
-    ]
-    .iter()
-    .any(|slot| matches!(slot.state, SlotState::Captured | SlotState::Unparseable))
-        || [semconv::TOOL_CALL_ARGUMENTS, semconv::TOOL_CALL_RESULT]
-            .iter()
-            .any(|key| read_tool_value(span.attributes.get(*key)).state != SlotState::Absent)
 }
 
 /// One assistant turn extracted from the output messages (OTEL-12).

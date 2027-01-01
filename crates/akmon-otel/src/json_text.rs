@@ -24,13 +24,13 @@ pub(crate) fn parse_exact(raw: &str) -> Option<Value> {
 }
 
 /// Parses any JSON document, keeping a number that would lose precision as a
-/// string with its original digits. Returns `None` for invalid JSON.
+/// string with its original digits. Returns `None` for invalid JSON and for a document
+/// with a repeated object key, which cannot be read without losing a value.
 pub(crate) fn parse_lenient(raw: &str) -> Option<Value> {
     serde_json::from_str::<IgnoredAny>(raw).ok()?;
-    match quote_inexact_numbers(raw) {
-        Some(quoted) => serde_json::from_str(&quoted).ok(),
-        None => serde_json::from_str(raw).ok(),
-    }
+    let quoted = quote_inexact_numbers(raw);
+    let parsed = serde_json::from_str::<UniqueKeys>(quoted.as_deref().unwrap_or(raw));
+    parsed.ok().map(|json| json.0)
 }
 
 /// Endings that loggers and SDKs put where they cut a text.
@@ -54,7 +54,7 @@ pub(crate) fn looks_cut_off(raw: &str) -> bool {
 
 /// True when `cut` is the beginning of `whole`, cut off.
 pub(crate) fn is_fragment_of(cut: &str, whole: &str) -> bool {
-    cut.len() < whole.len() && looks_cut_off(cut) && whole.starts_with(without_cut_marker(cut))
+    cut.len() < whole.len() && whole.starts_with(without_cut_marker(cut)) && looks_cut_off(cut)
 }
 
 /// The text without trailing whitespace and truncation marker.
@@ -229,6 +229,7 @@ mod tests {
             Some(json!([{"n":"123456789012345678901234567890","s":"1e999 \" 12","k":2}]))
         );
         assert_eq!(parse_lenient(r#"[{"role": "us"#), None);
+        assert_eq!(parse_lenient(r#"[{"content":"a","content":"b"}]"#), None);
     }
 
     #[test]

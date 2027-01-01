@@ -4,7 +4,7 @@
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::fmt;
 
 /// A single attribute key/value pair.
@@ -136,7 +136,8 @@ pub(crate) enum AnyValue {
     /// No value set (`{}` or `null`).
     #[default]
     Empty,
-    /// A value whose scalar payload was malformed.
+    /// A value that is there but cannot be read: a malformed scalar, several values
+    /// at once, or a kind of value this importer does not know.
     Invalid,
 }
 
@@ -156,6 +157,7 @@ impl<'de> Deserialize<'de> for AnyValue {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AnyValue, A::Error> {
                 let mut out = AnyValue::Empty;
+                let mut unknown = false;
                 while let Some(key) = map.next_key::<String>()? {
                     let value = match key.as_str() {
                         "stringValue" => map
@@ -190,14 +192,18 @@ impl<'de> Deserialize<'de> for AnyValue {
                         }
                         _ => {
                             map.next_value::<IgnoredAny>()?;
+                            unknown = true;
                             continue;
                         }
                     };
                     if !matches!(value, AnyValue::Empty) {
-                        out = value;
+                        // At most one kind of value may be set.
+                        let first = matches!(out, AnyValue::Empty);
+                        out = if first { value } else { AnyValue::Invalid };
                     }
                 }
-                Ok(out)
+                let unreadable = unknown && matches!(out, AnyValue::Empty);
+                Ok(if unreadable { AnyValue::Invalid } else { out })
             }
         }
         deserializer.deserialize_any(V)
@@ -247,7 +253,9 @@ impl AnyValue {
     /// `arrayValue` of `kvlistValue` messages become JSON arrays of objects).
     ///
     /// Non-finite doubles use the proto-JSON spellings as strings, bytes become
-    /// `{"bytes_base64": "..."}`, and empty/invalid values become `null`.
+    /// `{"bytes_base64": "..."}`, and empty/invalid values become `null`. A kvlist
+    /// that gives one key two different values cannot be an object; it stays a list of
+    /// `{"key": .., "value": ..}` entries, as in OTLP.
     #[must_use]
     pub(crate) fn to_json(&self) -> Value {
         match self {
@@ -264,7 +272,14 @@ impl AnyValue {
             Self::Kvlist(entries) => {
                 let mut obj = Map::new();
                 for (k, v) in entries {
-                    obj.insert(k.clone(), v.to_json());
+                    let value = v.to_json();
+                    if obj.get(k).is_some_and(|first| *first != value) {
+                        return entries
+                            .iter()
+                            .map(|(k, v)| json!({"key": k, "value": v.to_json()}))
+                            .collect();
+                    }
+                    obj.insert(k.clone(), value);
                 }
                 Value::Object(obj)
             }

@@ -1,6 +1,7 @@
 //! Span-level rules: trace selection, duplicates, timestamps, tree depth and what
 //! each span means to the importer.
 
+use crate::coverage::is_content_key;
 use crate::error::OtelImportError;
 use crate::otlp::NormalizedSpan;
 use crate::semconv::{self, GenAiEventClass, Operation, classify_event};
@@ -63,14 +64,10 @@ pub(crate) fn span_role(span: &NormalizedSpan) -> SpanRole {
         semconv::PROVIDER_NAME,
         semconv::SYSTEM_DEPRECATED,
         semconv::REQUEST_MODEL,
-        semconv::SYSTEM_INSTRUCTIONS,
-        semconv::INPUT_MESSAGES,
-        semconv::OUTPUT_MESSAGES,
-        semconv::TOOL_CALL_ARGUMENTS,
-        semconv::TOOL_CALL_RESULT,
     ]
     .iter()
     .any(|key| span.attributes.contains_key(*key))
+        || span.attributes.keys().any(|key| is_content_key(key))
         || span.events.iter().any(|e| {
             matches!(
                 classify_event(&e.name),

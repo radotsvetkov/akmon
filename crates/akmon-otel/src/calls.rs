@@ -5,7 +5,7 @@
 //! id, ...) is therefore always recorded in the session config object as well, next
 //! to the sequence number of the event it belongs to.
 
-use crate::content::{Slot, json_or_text, read_tool_value};
+use crate::content::{ContentSources, Slot, json_or_text, read_tool_value};
 use crate::objects::metadata_envelope_bytes;
 use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv::{self, GenAiEventClass, classify_event};
@@ -17,16 +17,6 @@ use std::collections::BTreeMap;
 const MAX_VALUE_BYTES: usize = 256 * 1024;
 /// Total size of the metadata added to the config object, in JSON bytes.
 const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-
-/// Content attributes: sealed as content objects, never repeated as metadata.
-const CONTENT_KEYS: [&str; 6] = [
-    semconv::SYSTEM_INSTRUCTIONS,
-    semconv::INPUT_MESSAGES,
-    semconv::OUTPUT_MESSAGES,
-    semconv::TOOL_CALL_ARGUMENTS,
-    semconv::TOOL_CALL_RESULT,
-    semconv::TOOL_DEFINITIONS,
-];
 
 /// Prefixes of the remaining attributes worth recording for a call.
 const METADATA_PREFIXES: [&str; 11] = [
@@ -72,12 +62,15 @@ const NAMED: [(&str, &str); 14] = [
 #[derive(Debug)]
 pub(crate) struct Budget {
     remaining: usize,
+    /// Values replaced by a marker, or left out for good.
+    pub(crate) omitted: u64,
 }
 
 impl Default for Budget {
     fn default() -> Self {
         Self {
             remaining: MAX_TOTAL_BYTES,
+            omitted: 0,
         }
     }
 }
@@ -86,11 +79,21 @@ impl Budget {
     /// Returns the value, or a `{"akmon_omitted_bytes": n}` marker when it is over
     /// the per-value or the total limit.
     pub(crate) fn admit(&mut self, value: Value) -> Value {
+        self.admit_up_to(value, MAX_VALUE_BYTES)
+    }
+
+    /// Like [`Budget::admit`] for a value that is content: only the total counts.
+    pub(crate) fn admit_content(&mut self, value: Value) -> Value {
+        self.admit_up_to(value, MAX_TOTAL_BYTES)
+    }
+
+    fn admit_up_to(&mut self, value: Value, max: usize) -> Value {
         let size = value.to_string().len();
-        if size <= MAX_VALUE_BYTES && size <= self.remaining {
+        if size <= max && size <= self.remaining {
             self.remaining -= size;
             return value;
         }
+        self.omitted += 1;
         let mut marker = Map::new();
         marker.insert("akmon_omitted_bytes".to_owned(), Value::from(size));
         Value::Object(marker)
@@ -171,23 +174,21 @@ fn cache_write_tokens(span: &NormalizedSpan) -> Option<&AnyValue> {
 }
 
 /// Metadata of one call for its `calls` entry, merged over the spans that describe
-/// it (the first span that has an attribute wins).
+/// it. The first value of an attribute wins; a different one, from another span or
+/// from an event, is listed under `differing_attributes`.
 pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> Map<String, Value> {
     let mut named: Map<String, Value> = Map::new();
     let mut other: Map<String, Value> = Map::new();
     let mut refs: Map<String, Value> = Map::new();
+    let mut differing: Vec<Value> = Vec::new();
+    let mut exceptions: Vec<Value> = Vec::new();
     for span in spans {
-        for (key, name) in NAMED {
-            if let Some(value) = attr(span, key) {
-                named
-                    .entry(name.to_owned())
-                    .or_insert_with(|| value.to_json());
-            }
-        }
         if let Some(system) = attr(span, semconv::SYSTEM_DEPRECATED) {
-            named
-                .entry("provider".to_owned())
-                .or_insert_with(|| system.to_json());
+            if attr(span, semconv::PROVIDER_NAME).is_none() {
+                named
+                    .entry("provider".to_owned())
+                    .or_insert_with(|| system.to_json());
+            }
         }
         if let Some(tokens) = cache_write_tokens(span) {
             named
@@ -198,14 +199,38 @@ pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> M
             .events_named(semconv::EVENT_INFERENCE_DETAILS)
             .map(|e| &e.attributes);
         for (key, value) in std::iter::once(&span.attributes).chain(details).flatten() {
-            if value.is_missing() || !is_extra_metadata(key) {
+            if value.is_missing() {
                 continue;
             }
-            let target = match key.strip_suffix(semconv::REF_SUFFIX) {
-                Some(_) if key.starts_with("gen_ai.") => &mut refs,
-                _ => &mut other,
+            let value = value.to_json();
+            let (target, name) = match NAMED.iter().find(|(k, _)| k == key) {
+                Some((_, name)) => (&mut named, (*name).to_owned()),
+                None if !is_extra_metadata(key) => continue,
+                None if key.starts_with("gen_ai.") && key.ends_with(semconv::REF_SUFFIX) => {
+                    (&mut refs, key.clone())
+                }
+                None => (&mut other, key.clone()),
             };
-            target.entry(key.clone()).or_insert_with(|| value.to_json());
+            match target.get(&name) {
+                None => {
+                    target.insert(name, value);
+                }
+                Some(first) if *first != value => {
+                    let mut entry = Map::new();
+                    insert_str(&mut entry, "span_id", Some(&span.span_id));
+                    insert_str(&mut entry, "key", Some(key));
+                    entry.insert("value".to_owned(), budget.admit(value));
+                    differing.push(Value::Object(entry));
+                }
+                Some(_) => {}
+            }
+        }
+        for event in &span.events {
+            if classify_event(&event.name) == GenAiEventClass::Exception
+                && !event.attributes.is_empty()
+            {
+                exceptions.push(Value::Object(budget.admit_all(event.attributes_json())));
+            }
         }
     }
     let mut out = budget.admit_all(named);
@@ -214,21 +239,38 @@ pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> M
             out.insert(name.to_owned(), Value::Object(budget.admit_all(group)));
         }
     }
+    for (name, list) in [
+        ("differing_attributes", differing),
+        ("exceptions", exceptions),
+    ] {
+        if !list.is_empty() {
+            out.insert(name.to_owned(), Value::Array(list));
+        }
+    }
     out
 }
 
-/// True for a metadata attribute that has no name of its own in a `calls` entry.
-fn is_extra_metadata(key: &str) -> bool {
-    let has_own_name = NAMED.iter().any(|(k, _)| *k == key)
+/// True for a metadata attribute with a name of its own in a `calls` entry.
+pub(crate) fn is_named_metadata(key: &str) -> bool {
+    NAMED.iter().any(|(k, _)| *k == key)
         || matches!(
             key,
             semconv::SYSTEM_DEPRECATED
                 | semconv::USAGE_CACHE_WRITE_INPUT_TOKENS
                 | semconv::USAGE_CACHE_CREATION_INPUT_TOKENS
-        );
-    !has_own_name
-        && !CONTENT_KEYS.contains(&key)
+        )
+}
+
+/// True for a metadata attribute that has no name of its own in a `calls` entry.
+fn is_extra_metadata(key: &str) -> bool {
+    !is_named_metadata(key)
+        && !semconv::CONTENT_KEYS.contains(&key)
         && (key == semconv::ERROR_TYPE || METADATA_PREFIXES.iter().any(|p| key.starts_with(p)))
+}
+
+/// True when [`call_metadata`] records the attribute.
+pub(crate) fn is_recorded_metadata(key: &str) -> bool {
+    is_named_metadata(key) || is_extra_metadata(key)
 }
 
 /// The tool definitions supplied to a call, when captured.
@@ -296,14 +338,40 @@ pub(crate) fn response_envelope(span: &NormalizedSpan) -> Vec<u8> {
     metadata_envelope_bytes("response", attrs)
 }
 
+/// The best value one span has for a tool attribute: its own, or the one on a
+/// details event. The flags say where it came from.
+pub(crate) fn tool_attr<'a>(
+    span: &'a NormalizedSpan,
+    key: &str,
+) -> (Option<&'a AnyValue>, ContentSources) {
+    let on_span = ContentSources {
+        attributes: true,
+        ..ContentSources::default()
+    };
+    let mut best = (span.attributes.get(key), on_span);
+    for event in span.events_named(semconv::EVENT_INFERENCE_DETAILS) {
+        let value = event.attributes.get(key);
+        if read_tool_value(value).state > read_tool_value(best.0).state {
+            let source = ContentSources {
+                details_event: true,
+                log_records: event.from_log,
+                ..ContentSources::default()
+            };
+            best = (value, source);
+        }
+    }
+    best
+}
+
 /// The value of a tool attribute over the spans of one call: the first captured one,
 /// or else the first one that was recorded at all.
-pub(crate) fn tool_value(spans: &[&NormalizedSpan], key: &str) -> Slot {
-    let mut best = Slot::default();
+pub(crate) fn tool_value(spans: &[&NormalizedSpan], key: &str) -> (Slot, ContentSources) {
+    let mut best = (Slot::default(), ContentSources::default());
     for span in spans {
-        let slot = read_tool_value(span.attributes.get(key));
-        if slot.state > best.state {
-            best = slot;
+        let (value, source) = tool_attr(span, key);
+        let slot = read_tool_value(value);
+        if slot.state > best.0.state {
+            best = (slot, source);
         }
     }
     best

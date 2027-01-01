@@ -2,12 +2,13 @@
 //! plan spans, and the account of every span the importer skipped.
 
 use crate::calls::{Budget, failure};
-use crate::content::carries_content;
-use crate::otlp::NormalizedSpan;
+use crate::coverage::{carries_content, is_content_carrier};
+use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv::{self, GenAiEventClass, classify_event};
 use crate::spans::{SpanRole, span_times};
+use crate::value::AnyValue;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -95,27 +96,50 @@ pub(crate) fn skipped_operations(spans: &[(&NormalizedSpan, SpanRole)]) -> Skipp
     }
 }
 
-/// Non-legacy `gen_ai.*` events (e.g. `gen_ai.evaluation.result`) recorded as
-/// structural metadata, in span source order.
+/// Non-legacy `gen_ai.*` events (e.g. `gen_ai.evaluation.result`), and other events
+/// that carry GenAI content, recorded as structural metadata in span source order.
 pub(crate) fn structural_events(spans: &[NormalizedSpan], budget: &mut Budget) -> Entries {
     let mut out = Entries::default();
     for span in spans {
         for event in &span.events {
-            if classify_event(&event.name) == GenAiEventClass::StructuralMetadata {
+            if classify_event(&event.name) == GenAiEventClass::StructuralMetadata
+                || is_content_carrier(event)
+            {
                 out.push(MAX_ENTRIES, || {
-                    let mut obj = Map::new();
+                    let mut obj = event_entry(event, budget);
                     obj.insert("span_id".to_owned(), Value::String(span.span_id.clone()));
-                    obj.insert("name".to_owned(), Value::String(event.name.clone()));
-                    obj.insert(
-                        "attributes".to_owned(),
-                        Value::Object(budget.admit_all(event.attributes_json())),
-                    );
                     obj
                 });
             }
         }
     }
     out
+}
+
+/// An event with all its attributes.
+fn event_entry(event: &NormalizedEvent, budget: &mut Budget) -> Map<String, Value> {
+    let mut obj = Map::new();
+    obj.insert("name".to_owned(), Value::String(event.name.clone()));
+    obj.insert(
+        "attributes".to_owned(),
+        Value::Object(budget.admit_all(event.attributes_json())),
+    );
+    insert_repeated(&mut obj, &event.shadowed, budget);
+    obj
+}
+
+/// Inserts the further values of attributes that were given more than once.
+fn insert_repeated(
+    obj: &mut Map<String, Value>,
+    shadowed: &[(String, AnyValue)],
+    budget: &mut Budget,
+) {
+    if !shadowed.is_empty() {
+        let values = shadowed
+            .iter()
+            .map(|(key, value)| json!({"key": key, "value": budget.admit(value.to_json())}));
+        obj.insert("repeated_attributes".to_owned(), values.collect());
+    }
 }
 
 /// Retrieval, memory and plan spans with all their attributes, by start time.
@@ -167,6 +191,24 @@ pub(crate) fn structural_spans(
                 "attributes".to_owned(),
                 Value::Object(budget.admit_all(attributes)),
             );
+            insert_repeated(&mut obj, &span.shadowed, budget);
+            // The other GenAI events of any span are structural events already.
+            let events: Vec<Value> = span
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        classify_event(&event.name),
+                        GenAiEventClass::SupportedLegacy
+                            | GenAiEventClass::InferenceDetails
+                            | GenAiEventClass::Exception
+                    )
+                })
+                .map(|event| Value::Object(event_entry(event, budget)))
+                .collect();
+            if !events.is_empty() {
+                obj.insert("events".to_owned(), Value::Array(events));
+            }
             obj
         });
     }

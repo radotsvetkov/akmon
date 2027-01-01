@@ -20,7 +20,9 @@
 //! Other current `gen_ai.*` events (for example `gen_ai.evaluation.result`) are
 //! recorded as structural metadata in the signed config object, and so are
 //! retrieval, memory and plan spans; only legacy-shaped message events that cannot
-//! be reduced are refused. Whatever the importer leaves out or finds incomplete is
+//! be reduced are refused. A call has one value per content slot; when the trace holds
+//! a different one as well, or content that belongs in no slot of its call, that
+//! content is recorded in the config object as `content_variants`. Whatever the importer leaves out or finds incomplete is
 //! counted in the config object and in the [`ImportReport`].
 //!
 //! An import has two phases. [`plan_otel_import`] parses and fully validates the
@@ -40,6 +42,7 @@ mod builder;
 mod calls;
 mod canonical;
 mod content;
+mod coverage;
 mod error;
 mod json_text;
 mod legacy;
@@ -179,6 +182,11 @@ impl ImportPlan {
             config_entries_omitted: gaps.config_entries_omitted,
             unparseable_content_slots: s.content_slots_unparseable,
             referenced_content_slots: s.content_slots_referenced,
+            content_variants_recorded: gaps.content_variants_recorded,
+            content_variants_omitted: gaps.content_variants_omitted,
+            oversized_values_omitted: gaps.oversized_values_omitted,
+            unrecorded_items: s.unrecorded_items,
+            other_trace_log_records: gaps.other_trace_log_records,
             capture_lowered: gaps.capture_lowered,
             content_slots_real: s.content_slots_real,
             content_slots_total: s.content_slots_total,

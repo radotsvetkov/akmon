@@ -4,7 +4,7 @@
 //! the same call. Counting all of them would overstate how often the agent acted,
 //! so nested duplicates become one tool call that lists every source span id.
 
-use crate::calls::failure;
+use crate::calls::{failure, tool_attr};
 use crate::content::read_tool_value;
 use crate::json_text::is_fragment_of;
 use crate::otlp::NormalizedSpan;
@@ -263,7 +263,7 @@ fn names_agree(a: &NormalizedSpan, b: &NormalizedSpan) -> bool {
 /// Both spans recorded the attribute, with different values. A value that was cut off
 /// does not contradict the whole one.
 fn values_differ(a: &NormalizedSpan, b: &NormalizedSpan, key: &str) -> bool {
-    let (a, b) = (a.attributes.get(key), b.attributes.get(key));
+    let (a, b) = (tool_attr(a, key).0, tool_attr(b, key).0);
     match (read_tool_value(a).value, read_tool_value(b).value) {
         (Some(x), Some(y)) => {
             let cut = match (a.and_then(AnyValue::as_str), b.and_then(AnyValue::as_str)) {
@@ -280,7 +280,7 @@ fn values_differ(a: &NormalizedSpan, b: &NormalizedSpan, key: &str) -> bool {
 /// inside a call that succeeded in the end.
 fn outcomes_differ(a: &NormalizedSpan, b: &NormalizedSpan) -> bool {
     let has_result = |s: &NormalizedSpan| {
-        let result = read_tool_value(s.attributes.get(semconv::TOOL_CALL_RESULT));
+        let result = read_tool_value(tool_attr(s, semconv::TOOL_CALL_RESULT).0);
         result.value.is_some()
     };
     match (failure(a).is_some(), failure(b).is_some()) {

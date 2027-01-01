@@ -6,6 +6,7 @@ use crate::calls::{
     response_envelope, tool_definitions, tool_value,
 };
 use crate::content::{self, ContentSources, Slot, SpanContent, assistant_contents};
+use crate::coverage::{Sealed, missing_content, unrecorded_items};
 use crate::objects::{metadata_envelope_bytes, real_content_bytes, tool_error_bytes};
 use crate::otlp::NormalizedSpan;
 use crate::semconv::{self, CaptureLevel, Operation};
@@ -19,6 +20,8 @@ use time::OffsetDateTime;
 
 /// Most calls whose metadata is recorded in the config object.
 const MAX_CALLS: usize = 100_000;
+/// Most content values recorded outside of the objects of their call.
+const MAX_VARIANTS: usize = 10_000;
 /// Most distinct sets of tool definitions recorded.
 const MAX_TOOL_DEFINITIONS: usize = 1_000;
 
@@ -68,6 +71,7 @@ pub(crate) struct PlanStats {
     pub(crate) content_slots_unparseable: u64,
     pub(crate) content_slots_referenced: u64,
     pub(crate) tool_spans_merged: u64,
+    pub(crate) unrecorded_items: u64,
 }
 
 /// Accumulates planned events across calls.
@@ -79,6 +83,8 @@ pub(crate) struct Builder {
     pub(crate) sources: ContentSources,
     /// The `calls` entries of the config object.
     pub(crate) calls: Entries,
+    /// Content that is not in the objects of its call (`content_variants`).
+    pub(crate) variants: Entries,
     /// Distinct tool definitions, referenced by index from `calls`.
     pub(crate) tool_definitions: Vec<Value>,
     /// True when content is known to be missing although every slot is filled.
@@ -145,7 +151,22 @@ impl Builder {
             .as_ref()
             .map_or_else(|| response_envelope(span), real_content_bytes);
         let mut metadata = call_metadata(&[span], &mut self.budget);
-        if let Some(index) = tool_definitions(span).and_then(|d| self.definition_index(d)) {
+        let definitions = tool_definitions(span);
+        let mut sealed = Sealed::default();
+        for (key, value) in [
+            (
+                semconv::SYSTEM_INSTRUCTIONS,
+                &content.system_instructions.value,
+            ),
+            (semconv::INPUT_MESSAGES, &content.input_messages.value),
+            (semconv::OUTPUT_MESSAGES, &content.output_messages.value),
+            (semconv::TOOL_DEFINITIONS, &definitions),
+        ] {
+            sealed.slot(key, value.as_ref());
+        }
+        sealed.text(failed.as_ref().and_then(|f| f.message.as_deref()));
+        self.keep_missing_content(&[span], &sealed);
+        if let Some(index) = definitions.and_then(|d| self.definition_index(d)) {
             metadata.insert("tool_definitions_index".to_owned(), Value::from(index));
         }
         self.record_call("provider_call", span, call.times, metadata);
@@ -253,16 +274,23 @@ impl Builder {
         let spans: Vec<&NormalizedSpan> = call.spans.iter().map(|e| e.span).collect();
         let first = |key: &str| spans.iter().find_map(|s| s.attr_str(key));
         let tool_name = first(semconv::TOOL_NAME).unwrap_or("unknown");
-        let args = tool_value(&spans, semconv::TOOL_CALL_ARGUMENTS);
-        let result = tool_value(&spans, semconv::TOOL_CALL_RESULT);
-        for (slot, key) in [
-            (&args, semconv::TOOL_CALL_ARGUMENTS),
-            (&result, semconv::TOOL_CALL_RESULT),
+        let (args, args_source) = tool_value(&spans, semconv::TOOL_CALL_ARGUMENTS);
+        let (result, result_source) = tool_value(&spans, semconv::TOOL_CALL_RESULT);
+        let failed = spans.iter().find_map(|s| failure(s));
+        let mut sealed = Sealed::default();
+        sealed.text(failed.as_ref().and_then(|f| f.message.as_deref()));
+        for (slot, source, key) in [
+            (&args, args_source, semconv::TOOL_CALL_ARGUMENTS),
+            (&result, result_source, semconv::TOOL_CALL_RESULT),
         ] {
+            sealed.slot(key, slot.value.as_ref());
             let referenced = spans.iter().any(|s| content_ref(s, key).is_some());
             self.count_slot(slot, referenced);
-            self.sources.attributes |= slot.value.is_some();
+            if slot.value.is_some() {
+                self.sources.merge(source);
+            }
         }
+        self.keep_missing_content(&spans, &sealed);
 
         let input = args.value.as_ref().map_or_else(
             || {
@@ -273,7 +301,7 @@ impl Builder {
             },
             real_content_bytes,
         );
-        let output = if let Some(f) = spans.iter().find_map(|s| failure(s)) {
+        let output = if let Some(f) = failed {
             self.stats.failed_calls += 1;
             let mut error = Map::new();
             insert_str(&mut error, "tool_name", Some(tool_name));
@@ -326,6 +354,29 @@ impl Builder {
         self.stats.tool_calls += 1;
     }
 
+    /// Records the content of the spans that is missing from the objects of the call
+    /// whose event is pushed next. Content that cannot be recorded lowers the level.
+    fn keep_missing_content(&mut self, spans: &[&NormalizedSpan], sealed: &Sealed<'_>) {
+        let sequence = self.events.len() + 1;
+        for span in spans {
+            self.stats.unrecorded_items += unrecorded_items(span);
+            for variant in missing_content(span, sealed) {
+                let omitted = (self.variants.omitted, self.budget.omitted);
+                let budget = &mut self.budget;
+                self.variants.push(MAX_VARIANTS, || {
+                    let mut entry = Map::new();
+                    entry.insert("sequence".to_owned(), Value::from(sequence));
+                    insert_str(&mut entry, "span_id", Some(&span.span_id));
+                    insert_str(&mut entry, "source", Some(&variant.source));
+                    insert_str(&mut entry, "key", Some(&variant.key));
+                    entry.insert("value".to_owned(), budget.admit_content(variant.value));
+                    entry
+                });
+                self.incomplete |= omitted != (self.variants.omitted, self.budget.omitted);
+            }
+        }
+    }
+
     /// Records the metadata of the call whose event is pushed next.
     fn record_call(
         &mut self,
@@ -363,6 +414,7 @@ impl Builder {
         }
         let index = self.tool_definitions.len();
         if index >= MAX_TOOL_DEFINITIONS {
+            self.budget.omitted += 1;
             return None;
         }
         self.tool_definitions.push(self.budget.admit(definitions));

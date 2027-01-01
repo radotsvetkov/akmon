@@ -68,6 +68,18 @@ pub struct ImportReport {
     pub unparseable_content_slots: u64,
     /// Content slots for which the trace holds only a `gen_ai.*_ref` URI.
     pub referenced_content_slots: u64,
+    /// Content values that differ from the one sealed for their call, or that have no
+    /// place in its objects. They are in the session config (`content_variants`).
+    pub content_variants_recorded: u64,
+    /// Such content values that did not fit into the session config.
+    pub content_variants_omitted: u64,
+    /// Metadata values over the size limit, replaced by a marker that gives the size.
+    pub oversized_values_omitted: u64,
+    /// Attributes and events of the imported calls that are neither GenAI content nor
+    /// metadata the importer records (for example `http.*`), or are malformed.
+    pub unrecorded_items: u64,
+    /// GenAI log records of another trace, when no trace id was asked for.
+    pub other_trace_log_records: u64,
     /// True when every slot is real but the level was lowered to `partial` because
     /// the trace shows that other content is missing.
     pub capture_lowered: bool,
@@ -141,6 +153,34 @@ impl ImportReport {
             format!(
                 "{} GenAI log record(s) match no span of this trace and were not imported",
                 self.unjoined_log_records
+            ),
+        );
+        note(
+            self.other_trace_log_records,
+            format!(
+                "{} GenAI log record(s) belong to a trace whose spans are not in the input and were not imported",
+                self.other_trace_log_records
+            ),
+        );
+        note(
+            self.content_variants_recorded,
+            format!(
+                "{} content value(s) say something else than the content of their call, or do not belong to it; they are kept in the session config (content_variants)",
+                self.content_variants_recorded
+            ),
+        );
+        note(
+            self.content_variants_omitted,
+            format!(
+                "{} content value(s) that differ from the content of their call are over the recording limit and were omitted",
+                self.content_variants_omitted
+            ),
+        );
+        note(
+            self.oversized_values_omitted,
+            format!(
+                "{} metadata value(s) are over the size limit; only their size was recorded",
+                self.oversized_values_omitted
             ),
         );
         note(

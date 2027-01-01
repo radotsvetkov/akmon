@@ -83,6 +83,16 @@ pub const TOOL_CALL_RESULT: &str = "gen_ai.tool.call.result";
 /// `gen_ai.tool.definitions` (v1.38+, opt-in).
 pub const TOOL_DEFINITIONS: &str = "gen_ai.tool.definitions";
 
+/// The opt-in content attributes: sealed as content, never recorded as metadata.
+pub const CONTENT_KEYS: [&str; 6] = [
+    SYSTEM_INSTRUCTIONS,
+    INPUT_MESSAGES,
+    OUTPUT_MESSAGES,
+    TOOL_CALL_ARGUMENTS,
+    TOOL_CALL_RESULT,
+    TOOL_DEFINITIONS,
+];
+
 // --- Tool keys ---
 
 /// `gen_ai.tool.name`.
@@ -323,7 +333,8 @@ impl Operation {
 /// `full` is lowered to `partial` when the trace itself shows that content is
 /// missing: a span with an unrecognised operation carried content, system
 /// instructions were cut off, or the producer dropped events or event attributes
-/// of a call whose content came from message events. Content on agent and workflow
+/// of a call whose content came from message events, or content that differs from the
+/// one sealed for its call did not fit into the config object. Content on agent and workflow
 /// spans does not count either way; it usually repeats the child calls. A session
 /// with no slots at all (for example embeddings only) is `structural`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

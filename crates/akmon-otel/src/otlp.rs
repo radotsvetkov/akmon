@@ -172,6 +172,8 @@ pub(crate) struct NormalizedSpan {
     pub(crate) status: SpanStatus,
     /// Flattened attribute map keyed by attribute name.
     pub(crate) attributes: BTreeMap<String, AnyValue>,
+    /// Further, different values of keys in `attributes`.
+    pub(crate) shadowed: Vec<(String, AnyValue)>,
     /// Span events in OTLP source order.
     pub(crate) events: Vec<NormalizedEvent>,
     /// Attributes the producer reported as dropped on the span itself.
@@ -189,6 +191,8 @@ pub(crate) struct NormalizedEvent {
     pub(crate) name: String,
     /// Flattened event-attribute map keyed by attribute name.
     pub(crate) attributes: BTreeMap<String, AnyValue>,
+    /// Further, different values of keys in `attributes`.
+    pub(crate) shadowed: Vec<(String, AnyValue)>,
     /// Attributes the producer reported as dropped on the event.
     pub(crate) dropped_attributes: u64,
     /// True when the event was joined from an OTLP log record.
@@ -231,12 +235,11 @@ impl NormalizedSpan {
             && self.end == other.end
             && self.status == other.status
             && self.attributes == other.attributes
+            && self.shadowed == other.shadowed
             && self.events.len() == other.events.len()
-            && self
-                .events
-                .iter()
-                .zip(&other.events)
-                .all(|(a, b)| a.name == b.name && a.attributes == b.attributes)
+            && self.events.iter().zip(&other.events).all(|(a, b)| {
+                a.name == b.name && a.attributes == b.attributes && a.shadowed == b.shadowed
+            })
     }
 
     /// Reads a string-typed attribute by key.
@@ -313,12 +316,45 @@ fn declared(url: Option<String>) -> Option<String> {
     url.filter(|u| !u.trim().is_empty())
 }
 
-/// Flattens attributes into a map (last-writer-wins on malformed duplicate keys).
-pub(crate) fn flatten(attributes: Vec<KeyValue>) -> BTreeMap<String, AnyValue> {
-    attributes
-        .into_iter()
-        .map(|kv| (kv.key, kv.value))
-        .collect()
+/// Attributes by key, and the further values of repeated keys.
+pub(crate) type Flattened = (BTreeMap<String, AnyValue>, Vec<(String, AnyValue)>);
+
+/// Flattens attributes into a map. Keys must be unique in OTLP; when a producer
+/// repeats one, the last value counts and the other ones are returned next to the
+/// map, so that they are not lost.
+pub(crate) fn flatten(attributes: Vec<KeyValue>) -> Flattened {
+    let mut map = BTreeMap::new();
+    let mut shadowed = Vec::new();
+    for KeyValue { key, value } in attributes {
+        add_attribute(&mut map, &mut shadowed, key, value, true);
+    }
+    (map, shadowed)
+}
+
+/// Adds one attribute. A value already there is replaced when `replace` is set, and
+/// whichever of two different values loses goes to `shadowed`. No value (`{}`) never
+/// wins over a value.
+pub(crate) fn add_attribute(
+    map: &mut BTreeMap<String, AnyValue>,
+    shadowed: &mut Vec<(String, AnyValue)>,
+    key: String,
+    value: AnyValue,
+    replace: bool,
+) {
+    let Some(present) = map.get_mut(&key) else {
+        map.insert(key, value);
+        return;
+    };
+    if value == AnyValue::Empty || *present == value {
+        return;
+    }
+    if *present == AnyValue::Empty {
+        *present = value;
+    } else if replace {
+        shadowed.push((key, std::mem::replace(present, value)));
+    } else {
+        shadowed.push((key, value));
+    }
 }
 
 /// A dropped-items counter as `u64` (absent or malformed counts as zero).
@@ -353,13 +389,18 @@ fn normalize_span(span: Span, schema_urls: Arc<[String]>) -> NormalizedSpan {
     let events = span
         .events
         .into_iter()
-        .map(|event| NormalizedEvent {
-            name: event.name,
-            attributes: flatten(event.attributes),
-            dropped_attributes: dropped_count(event.dropped_attributes_count),
-            from_log: false,
+        .map(|event| {
+            let (attributes, shadowed) = flatten(event.attributes);
+            NormalizedEvent {
+                name: event.name,
+                attributes,
+                shadowed,
+                dropped_attributes: dropped_count(event.dropped_attributes_count),
+                from_log: false,
+            }
         })
         .collect();
+    let (attributes, shadowed) = flatten(span.attributes);
     NormalizedSpan {
         span_id: normalize_id(span.span_id),
         parent_span_id: normalize_id(span.parent_span_id),
@@ -367,7 +408,8 @@ fn normalize_span(span: Span, schema_urls: Arc<[String]>) -> NormalizedSpan {
         start: span.start_time_unix_nano,
         end: span.end_time_unix_nano,
         status,
-        attributes: flatten(span.attributes),
+        attributes,
+        shadowed,
         events,
         dropped_attributes: dropped_count(span.dropped_attributes_count),
         dropped_events: dropped_count(span.dropped_events_count),

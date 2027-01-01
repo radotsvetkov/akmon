@@ -60,6 +60,10 @@ pub(crate) struct Gaps {
     pub(crate) log_records_joined: u64,
     pub(crate) unjoined_log_records: u64,
     pub(crate) duplicate_log_records_dropped: u64,
+    pub(crate) other_trace_log_records: u64,
+    pub(crate) content_variants_recorded: u64,
+    pub(crate) content_variants_omitted: u64,
+    pub(crate) oversized_values_omitted: u64,
     pub(crate) structural_events_recorded: u64,
     pub(crate) structural_spans_recorded: u64,
     pub(crate) config_entries_omitted: u64,
@@ -168,6 +172,15 @@ pub(crate) fn build_plan(
         log_records_joined: joined.joined,
         unjoined_log_records: joined.unjoined,
         duplicate_log_records_dropped: joined.duplicates,
+        // Whoever asked for one trace knows that the others are left out.
+        other_trace_log_records: if options.trace_id.is_none() {
+            joined.other_trace
+        } else {
+            0
+        },
+        content_variants_recorded: count(builder.variants.items.len()),
+        content_variants_omitted: builder.variants.omitted,
+        oversized_values_omitted: builder.budget.omitted,
         structural_events_recorded: count(events_recorded.items.len()),
         structural_spans_recorded: count(spans_recorded.items.len()),
         config_entries_omitted: events_recorded.omitted
@@ -277,6 +290,10 @@ fn optional_fields(
         ("unjoined_log_records", gaps.unjoined_log_records),
         ("unparseable_content_slots", stats.content_slots_unparseable),
         ("referenced_content_slots", stats.content_slots_referenced),
+        ("other_trace_log_records", gaps.other_trace_log_records),
+        ("unrecorded_items", stats.unrecorded_items),
+        ("oversized_values_omitted", gaps.oversized_values_omitted),
+        ("content_variants_omitted", builder.variants.omitted),
         ("structural_events_omitted", events.omitted),
         ("structural_spans_omitted", spans.omitted),
         ("calls_omitted", builder.calls.omitted),
@@ -301,6 +318,10 @@ fn optional_fields(
         (
             "tool_definitions",
             std::mem::take(&mut builder.tool_definitions),
+        ),
+        (
+            "content_variants",
+            std::mem::take(&mut builder.variants.items),
         ),
         ("structural_events", events.items),
         ("structural_spans", spans.items),
