@@ -33,6 +33,9 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **`memory_write` skipped policy,** including profiles that deny it. It is now checked as a file write.
 - **`todo_write` could follow a symlink out of the sandbox.** It no longer does.
 - **MCP server URLs, including any key in them, could be written to the journal** and sent to the model provider when a request failed. They are now redacted, also in `akmon config` output.
+- **The terminal UI asked for approval of a shell command without showing it.** It now shows the whole command and its working directory, which you can scroll with PgUp and PgDn, and offers the "commands starting with" choice only when it can name the first word.
+- **Model text could disguise itself on the terminal.** A command, path or answer with escape sequences could erase part of an approval prompt, and bidirectional characters could reorder it. Such characters are now shown as `\x1b` or `\u{202e}`, in text mode and in the terminal UI, and the prompt warns about them. The record keeps the original text. The `shell` tool refuses arguments with control characters.
+- **An API key that a provider repeated in an error message reached the journal,** and bundles made from it. Configured credentials and bearer tokens are now removed from the errors of every provider.
 - **The journal was readable by other local users** under common default permissions. The directory is now `0700` and the database `0600`. An existing default journal is tightened the next time it is opened.
 
 **Dependencies.** `serde_json` is now 1.0.158 and `url` 2.5.9. This covers RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and RUSTSEC-2026-0592. We did not find a way to reach these through 3.0.0: the `serde_json` feature behind the first two was not enabled there. The unmaintained `chrono` crate (RUSTSEC-2026-0543) is replaced by `time`. Dates in files written by 3.0.0 are still read, and audit logs from 3.0.0 still verify.
@@ -41,7 +44,8 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 
 1. Verify again any bundle you accepted because of a signer name, `--require-operator-key` or `--require-capture full`.
 2. If the agent worked in a project with secrets that you had protected by read rules, treat those secrets as exposed and replace them. Do the same for keys in MCP server URLs.
-3. If the agent handled untrusted input, check for files you did not expect outside the project.
+3. If a run failed with a provider error, check the journal and any bundle you shared for your API key, and replace the key if it is there.
+4. If the agent handled untrusted input, check for files you did not expect outside the project.
 
 ### Added
 
@@ -62,9 +66,13 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 
 - **The bundled agent could not start on a fresh machine.** It now creates its journal. A journal left half-made by 3.0.0 opens too.
 - **`akmon replay` failed for any session in which a tool had needed permission.** Replay now plays back the recorded decisions. It runs no real tool and does not apply today's policy.
+- **A patch for several files could be applied in part or damage a file.** `patch` and `apply_patch` now change all files or none, and accept plain `git diff` output. They refuse renames, mode changes and unclear hunks instead of skipping them. `files_touched` now includes files changed by `patch`.
+- **Tool arguments that were not valid JSON were recorded as `{}`.** They are now recorded as the model sent them, also when the reply was cut off, and the tool does not run.
+- When old tool results were shortened to save space, a denied or failed call looked successful to the model. It now keeps its status.
 - `akmon diff` could report a match when retries had different responses or streams.
 - Recordings lacked token counts, and sometimes the final provider attempt or Ollama tool calls.
 - Ollama tool calls that came without an id were dropped. They are now kept.
+- A prompt to create a new file did not show its content. It now does.
 - `--output json` was corrupted by a confirmation prompt when a tool needed approval.
 - `--architect` could not get past planning. Its totals and `--max-budget-usd` now cover both phases.
 - `--continue` and `--session` added a second end to a closed session, which then failed `akmon verify`. A resumed conversation is now a new session.

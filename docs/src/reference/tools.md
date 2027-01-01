@@ -15,6 +15,8 @@ Akmon’s agent invokes **tools** the model chooses from a fixed registry. Avail
 - **write_file**: create/overwrite (with confirmation and diff preview).
 - **edit** / patch-style tools: apply targeted edits (with confirmation where configured).
 
+`patch` and `apply_patch` accept unified diffs, including plain `git diff` output. They change all files in the patch or none. They cannot create, delete or rename files, or change file modes.
+
 #### Dry-run diff preview (`file_change_set`)
 
 File-modifying tools support a deterministic diff payload that can be inspected before writes:
