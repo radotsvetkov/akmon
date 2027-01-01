@@ -11,6 +11,7 @@ mod command;
 mod config;
 mod confirm_keys;
 mod cost_estimate;
+mod inbox;
 mod layout;
 mod message;
 mod model_picker;

@@ -61,41 +61,82 @@ fn parse_answer(line: &str) -> InteractivePolicyReply {
 /// Discards input until nothing was typed for [`QUIET`].
 ///
 /// Discarding once is not enough: it could cut `easy` down to `y`.
-fn wait_for_quiet_keyboard() {
-    let mut quiet_since = Instant::now();
-    while quiet_since.elapsed() < QUIET {
-        std::thread::sleep(Duration::from_millis(20));
-        if discard_input(std::io::stdin()) {
-            quiet_since = Instant::now();
-        }
-    }
-}
-
-/// Drops what was typed but not read yet, unfinished lines included, and returns whether there was
-/// any. Without a terminal there is no question, so errors count as no input.
 #[cfg(unix)]
-fn discard_input(terminal: impl std::os::fd::AsFd) -> bool {
-    use rustix::termios::{LocalModes, OptionalActions, QueueSelector};
-    use rustix::termios::{tcflush, tcgetattr, tcsetattr};
+fn wait_for_quiet_keyboard() {
+    use rustix::process::{Signal, getpgrp, kill_current_process_group};
 
-    let Ok(modes) = tcgetattr(&terminal) else {
-        return false;
-    };
-    // The terminal counts an unfinished line only while line editing is off. Signals stay on.
-    let mut counting = modes.clone();
-    counting.local_modes.remove(LocalModes::ICANON);
-    let _ = tcsetattr(&terminal, OptionalActions::Now, &counting);
-    let waiting = rustix::io::ioctl_fionread(&terminal).unwrap_or(0);
-    let _ = tcsetattr(&terminal, OptionalActions::Now, &modes);
-    if waiting > 0 {
-        let _ = tcflush(&terminal, QueueSelector::IFlush);
+    let terminal = std::io::stdin();
+    // A stopped process starts again here. The limit is for a process that cannot be stopped.
+    for _ in 0..100 {
+        // In the background the modes belong to the shell. Stop, as reading an answer would.
+        let is_background = rustix::termios::tcgetpgrp(&terminal).is_ok_and(|g| g != getpgrp());
+        let signal = if is_background {
+            Some(Signal::TTIN)
+        } else {
+            discard_until_quiet(&terminal)
+        };
+        let Some(signal) = signal else {
+            return;
+        };
+        let _ = kill_current_process_group(signal);
+        std::thread::sleep(Duration::from_millis(20));
     }
-    waiting > 0
 }
 
 #[cfg(not(unix))]
-fn discard_input(_terminal: std::io::Stdin) -> bool {
-    false
+fn wait_for_quiet_keyboard() {
+    std::thread::sleep(QUIET);
+}
+
+/// Drops input until there was none for [`QUIET`], unfinished lines included.
+///
+/// An unfinished line can be seen only while line editing is off. Signal keys are off as well, so
+/// that they cannot end the process before the modes are restored: the signal is returned instead.
+#[cfg(unix)]
+fn discard_until_quiet(terminal: impl std::os::fd::AsFd) -> Option<rustix::process::Signal> {
+    use rustix::process::Signal;
+    use rustix::termios::{LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex};
+    use rustix::termios::{tcflush, tcgetattr, tcsetattr};
+
+    // Without a terminal there is no question, so errors need no handling.
+    let modes = tcgetattr(&terminal).ok()?;
+    let mut waiting = modes.clone();
+    waiting
+        .local_modes
+        .remove(LocalModes::ICANON | LocalModes::ISIG);
+    // A read returns as soon as there is input, or after a tenth of a second.
+    waiting.special_codes[SpecialCodeIndex::VMIN] = 0;
+    waiting.special_codes[SpecialCodeIndex::VTIME] = 1;
+    tcsetattr(&terminal, OptionalActions::Now, &waiting).ok()?;
+
+    let signal_keys = [
+        (SpecialCodeIndex::VINTR, Signal::INT),
+        (SpecialCodeIndex::VQUIT, Signal::QUIT),
+        (SpecialCodeIndex::VSUSP, Signal::TSTP),
+    ]
+    .map(|(index, signal)| (modes.special_codes[index], signal));
+    let has_signal_keys = modes.local_modes.contains(LocalModes::ISIG);
+    let mut signal = None;
+    let mut quiet_since = Instant::now();
+    let mut typed = [0u8; 256];
+    while signal.is_none() && quiet_since.elapsed() < QUIET {
+        match rustix::io::read(&terminal, &mut typed) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(count) => {
+                quiet_since = Instant::now();
+                signal = typed[..count].iter().find_map(|byte| {
+                    let (_, signal) = signal_keys
+                        .iter()
+                        .find(|(key, _)| key == byte && *key != 0)?;
+                    has_signal_keys.then_some(*signal)
+                });
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = tcsetattr(&terminal, OptionalActions::Now, &modes);
+    let _ = tcflush(&terminal, QueueSelector::IFlush);
+    signal
 }
 
 /// The request and its preview in rows of at most `columns` columns.
@@ -248,19 +289,38 @@ mod tests {
         let flags = rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY;
         let terminal =
             rustix::fs::open(&name, flags, rustix::fs::Mode::empty()).expect("open terminal");
-        let mut keyboard = File::from(keyboard);
-        keyboard.write_all(b"y\ny\ny").expect("type early");
-        // The echo shows that the terminal has taken the input.
-        let mut echo = [0u8; 7];
-        std::io::Read::read_exact(&mut keyboard, &mut echo).expect("echo");
-        assert!(discard_input(&terminal));
-        assert!(!discard_input(&terminal));
-        // An unfinished line alone is noticed too.
-        keyboard.write_all(b"e").expect("type");
-        std::io::Read::read_exact(&mut keyboard, &mut [0u8; 1]).expect("echo");
-        assert!(discard_input(&terminal));
-        assert!(!discard_input(&terminal));
-        keyboard.write_all(b"n\n").expect("answer");
+        let keyboard = File::from(keyboard);
+        let modes = || {
+            let modes = rustix::termios::tcgetattr(&terminal).expect("modes");
+            // PENDIN only says that the terminal will print unread input again.
+            let local = modes.local_modes - rustix::termios::LocalModes::PENDIN;
+            (local, format!("{:?}", modes.special_codes))
+        };
+        let before = modes();
+        let type_slowly = |keys: &'static [u8]| {
+            let mut typist = keyboard.try_clone().expect("clone");
+            std::thread::spawn(move || {
+                for key in keys.chunks(1) {
+                    std::thread::sleep(Duration::from_millis(150));
+                    typist.write_all(key).expect("type");
+                }
+            })
+        };
+        (&keyboard).write_all(b"y\ny\ny").expect("type early");
+        // A word that is still being typed when the prompt appears.
+        let start = Instant::now();
+        let typing = type_slowly(b"easy\n");
+        assert_eq!(discard_until_quiet(&terminal), None);
+        typing.join().expect("typing");
+        assert!(start.elapsed() >= Duration::from_millis(5 * 150) + QUIET);
+        assert_eq!(modes(), before);
+        // Ctrl-C is handed on, with the modes restored.
+        let typing = type_slowly(b"a\x03");
+        let signal = discard_until_quiet(&terminal);
+        assert_eq!(signal, Some(rustix::process::Signal::INT));
+        typing.join().expect("typing");
+        assert_eq!(modes(), before);
+        (&keyboard).write_all(b"n\n").expect("answer");
         let mut line = String::new();
         BufReader::new(File::from(terminal))
             .read_line(&mut line)

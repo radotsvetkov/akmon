@@ -14,8 +14,11 @@ use crate::state::{ConfirmChoice, ConfirmationDialog, OperationType};
 /// How long a prompt must be on screen without typing before a key can approve it.
 pub(crate) const ANSWER_DELAY: Duration = Duration::from_millis(500);
 
-/// A key that repeats within this time after it approved a prompt is taken as still held down.
-const HELD_KEY_GAP: Duration = Duration::from_secs(1);
+/// A held key repeats for the first time within this time after it was pressed.
+const FIRST_REPEAT: Duration = Duration::from_millis(750);
+
+/// Longest time between later repetitions of a held key.
+const NEXT_REPEAT: Duration = Duration::from_millis(250);
 
 /// What is known about the moment in which a key was pressed.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +48,8 @@ impl KeyTiming {
 pub(crate) struct HeldKey {
     code: KeyCode,
     last_seen: Instant,
+    /// How soon the next repetition comes while the key is held.
+    gap: Duration,
 }
 
 impl HeldKey {
@@ -52,15 +57,17 @@ impl HeldKey {
         Self {
             code,
             last_seen: now,
+            gap: FIRST_REPEAT,
         }
     }
 
     /// Whether `key` is a repetition of this key and not a new press.
     pub(crate) fn repeats(&mut self, key: KeyEvent, now: Instant) -> bool {
         let is_repeat =
-            key.code == self.code && now.saturating_duration_since(self.last_seen) < HELD_KEY_GAP;
+            key.code == self.code && now.saturating_duration_since(self.last_seen) < self.gap;
         if is_repeat {
             self.last_seen = now;
+            self.gap = NEXT_REPEAT;
         }
         is_repeat
     }
@@ -260,13 +267,27 @@ mod tests {
     fn a_held_key_repeats_until_it_is_released() {
         let start = Instant::now();
         let mut held = HeldKey::new(KeyCode::Char('y'), start);
-        let mut now = start + Duration::from_millis(900);
+        let mut now = start + Duration::from_millis(660);
         for _ in 0..50 {
             assert!(held.repeats(char_key('y'), now));
             now += Duration::from_millis(40);
         }
         assert!(!held.repeats(char_key('s'), now));
-        assert!(!held.repeats(char_key('y'), now + HELD_KEY_GAP));
+        assert!(!held.repeats(char_key('y'), now + NEXT_REPEAT));
+    }
+
+    /// Someone who answers a row of prompts quickly loses one key press at most.
+    #[test]
+    fn separate_presses_are_not_taken_for_a_held_key_twice() {
+        let start = Instant::now();
+        for gap in [300, 600, 700, 800, 950].map(Duration::from_millis) {
+            let mut held = HeldKey::new(KeyCode::Char('y'), start);
+            let first = held.repeats(char_key('y'), start + gap);
+            assert_eq!(first, gap < FIRST_REPEAT, "{gap:?}");
+            if first {
+                assert!(!held.repeats(char_key('y'), start + gap * 2), "{gap:?}");
+            }
+        }
     }
 
     #[test]

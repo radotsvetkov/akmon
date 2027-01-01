@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -30,6 +30,7 @@ use crate::command::{SessionSideEffect, UiCommand};
 use crate::config::TuiLaunchConfig;
 use crate::confirm_keys::{self, Answer, HeldKey, KeyTiming};
 use crate::cost_estimate::estimate_cost_usd_with_rows;
+use crate::inbox::{Inbox, TerminalEvents};
 use crate::layout::{self, rect_contains};
 use crate::message::TuiMessage;
 use crate::overlay::{
@@ -65,9 +66,6 @@ const WELCOME_SPARK_MS: u64 = 500;
 
 /// Poll interval when waiting for input or a blink tick.
 const POLL_TICK_MS: u64 = 50;
-
-/// Input that follows a key within this time was pasted or sent by a program, not typed.
-const BURST_GAP: Duration = Duration::from_millis(15);
 
 /// Content rows inside the compose border (3–8), from wrap-aware height so long lines do not spill.
 fn input_inner_rows_wrapped(buffer: &str, term_width: u16) -> u16 {
@@ -253,7 +251,7 @@ fn run_terminal_loop(
         project_tx,
     );
     let backend = terminal.backend_mut();
-    let _ = execute!(backend, event::DisableBracketedPaste);
+    let _ = execute!(backend, DisableBracketedPaste);
     let _ = execute!(backend, DisableMouseCapture);
     let _ = execute!(backend, LeaveAlternateScreen);
     let _ = backend.flush();
@@ -294,8 +292,7 @@ fn run_loop(
     let mut welcome_accum: u64 = 0;
     let mut spinner_accum: u64 = 0;
     let mut running = true;
-    // The last time at which no input was waiting to be read.
-    let mut no_input_at = Instant::now();
+    let mut inbox = Inbox::new(TerminalEvents);
 
     let size = terminal.size().map_err(TuiRunError::Io)?;
     let msg_h = viewport_msg_h(size.width, size.height, app);
@@ -328,23 +325,18 @@ fn run_loop(
             .iter()
             .any(|m| matches!(m, TuiMessage::Assistant { complete, .. } if !complete));
 
-        // Input that is waiting now was typed before this frame was on screen.
-        if !event::poll(Duration::ZERO).map_err(TuiRunError::Io)? {
-            no_input_at = Instant::now();
-        }
         let wait = Duration::from_millis(POLL_TICK_MS);
-        if event::poll(wait).map_err(TuiRunError::Io)? {
-            match event::read().map_err(TuiRunError::Io)? {
+        if let Some(received) = inbox.next(wait).map_err(TuiRunError::Io)? {
+            match received.event {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
-                    let read = Instant::now();
                     let timing = KeyTiming {
-                        earliest: no_input_at,
-                        read,
+                        earliest: received.earliest,
+                        read: received.read,
                         is_part_of_burst: app.overlays.awaiting_confirmation
-                            && event::poll(BURST_GAP).map_err(TuiRunError::Io)?,
+                            && inbox.typing_follows().map_err(TuiRunError::Io)?,
                     };
                     running = handle_key(
                         app,
