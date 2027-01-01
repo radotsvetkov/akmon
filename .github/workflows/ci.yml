@@ -14,6 +14,9 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    env:
+      # OpenSSL 3, which the tests that compare Akmon with OpenSSL need.
+      AKMON_OPENSSL: /usr/bin/openssl
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +36,13 @@ jobs:
         run: >
           RUSTFLAGS='-D warnings'
           cargo test --workspace
+          --no-default-features
+
+      # These tests skip themselves without OpenSSL 3; this step fails if one did.
+      - name: OpenSSL comparison
+        run: >
+          RUSTFLAGS='-D warnings'
+          bash scripts/ci/openssl_comparison.sh
           --no-default-features
 
       # --all-targets lints tests, benches and examples too: the pinned 1.88
