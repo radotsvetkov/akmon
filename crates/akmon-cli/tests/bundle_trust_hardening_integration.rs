@@ -656,3 +656,44 @@ fn t_human_error_paths_sanitize_manifest_text() {
         );
     }
 }
+
+/// Runs akmon with a file-size limit of zero: every write to a regular file fails, like on a full
+/// disk or past a quota.
+#[cfg(unix)]
+fn akmon_without_disk_space(args: &[&str]) -> std::process::Output {
+    Command::new("/bin/sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+        .arg(akmon_bin_path())
+        .args(args)
+        .output()
+        .expect("run sh")
+}
+
+#[cfg(unix)]
+#[test]
+fn t_failed_write_never_replaces_or_leaves_a_bundle() {
+    let dir = tempdir().expect("tempdir");
+    let (sk, _, _, _) = keypair(dir.path(), "signer");
+    let bundle = dir.path().join("b.akmon");
+    write_file(&bundle, &valid_bundle(HashAlgorithm::Sha256, "0.1.3"));
+    let before = std::fs::read(&bundle).expect("read");
+
+    let signed = akmon_without_disk_space(&["bundle", "sign", &s(&bundle), "--key", &s(&sk)]);
+    assert_eq!(signed.status.code(), Some(3), "{signed:?}");
+    assert_eq!(std::fs::read(&bundle).expect("read"), before);
+    assert!(!bundle.with_extension("akmon-signing-tmp").exists());
+
+    let attested = akmon_without_disk_space(&[
+        "bundle",
+        "attest",
+        &s(&bundle),
+        "--key",
+        &s(&sk),
+        "--operator-id",
+        "alice",
+        "--role",
+        "approver",
+    ]);
+    assert_ne!(attested.status.code(), Some(0), "{attested:?}");
+    assert_eq!(std::fs::read(&bundle).expect("read"), before);
+}

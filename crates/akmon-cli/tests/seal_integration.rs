@@ -226,7 +226,9 @@ fn seal_existing_session_id() {
     assert_eq!(sealed.status.code(), Some(0), "stderr={}", stderr(&sealed));
     let json: Value = serde_json::from_slice(&sealed.stdout).expect("seal json");
     assert_eq!(json["session_id"], Value::from(sid.to_string()));
-    assert_eq!(json["capture_level"], Value::from("full"));
+    // This fixture's config object is not one Akmon writes, so its capture is not established. A
+    // really recorded session seals as "full": see `bundle_export_integration`.
+    assert_eq!(json["capture_level"], Value::from("unknown"));
 
     let (code, report) = verify_json(
         &out,

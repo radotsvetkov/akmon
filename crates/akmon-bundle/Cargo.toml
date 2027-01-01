@@ -11,7 +11,9 @@ description = "AGEF bundle primitives for Akmon: manifest, events framing, objec
 [dependencies]
 akmon-journal = { path = "../akmon-journal" }
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value` lets the (attacker-supplied) import config be type-checked field by field without first
+# expanding the whole object into an in-memory tree.
+serde_json = { workspace = true, features = ["raw_value"] }
 ciborium.workspace = true
 thiserror.workspace = true
 hex.workspace = true

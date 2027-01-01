@@ -6,15 +6,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use akmon_bundle::report::{
-    BundleVerifyReportV1, ReportViolation, ToolErrorV1, VerifyPolicy, build_verify_report,
-    bundle_read_error_category, bundle_read_exit_code, evaluate_bundle, report_violations,
+    BundleVerifyReportV1, ToolErrorV1, VerifyPolicy, bundle_read_error_category,
+    bundle_read_exit_code, evaluate_bundle, integrity_failure_report,
 };
 use akmon_bundle::{
-    BundleContents, BundleError, DEFAULT_MAX_BUNDLE_DECODED_BYTES, DEFAULT_MAX_EVENT_FRAME_LEN,
-    Manifest, ManifestSignature, Producer, ReadBundleOptions, SCHEME_ED25519,
-    SIG_STATEMENT_VERSION, SessionMetadata, WriteBundleOptions, human_lines, key_id, markdown,
-    parse_algorithm, public_key_from_pkcs8, read_bundle, read_bundle_limited, sanitize_display,
-    sign_statement, signing_statement, verify_bundle, write_bundle,
+    BundleContents, BundleError, BundleVerificationReport, DEFAULT_MAX_BUNDLE_DECODED_BYTES,
+    DEFAULT_MAX_BUNDLE_EVENTS, DEFAULT_MAX_EVENT_FRAME_LEN, Manifest, ManifestSignature, Producer,
+    ReadBundleLimits, ReadBundleOptions, SCHEME_ED25519, SIG_STATEMENT_VERSION, SessionMetadata,
+    WriteBundleOptions, human_lines, key_id, markdown, parse_algorithm, public_key_from_pkcs8,
+    read_bundle, read_bundle_with_limits, sanitize_display, sign_statement, signing_statement,
+    verify_bundle, write_bundle,
 };
 use akmon_journal::{
     AGEF_SPEC_VERSION, Event, EventKind, Hash, HashAlgorithm, ObjectStore, RedbObjectStore,
@@ -372,12 +373,17 @@ pub struct BundleVerifyArgs {
     /// has a verified attestation. Repeatable; implies trusting these keys for verification.
     #[arg(long = "require-operator-key", value_name = "HEX_FILE")]
     require_operator_keys: Vec<PathBuf>,
-    /// Fail unless the session captured full message content (rejects metadata-only OTEL imports).
+    /// Fail unless the session is known to have captured full message content. Rejects structural
+    /// and partial OTEL imports, bundles whose capture record is missing, redacted, or not
+    /// recognized, and bundles with redacted content.
     #[arg(long, value_enum, value_name = "LEVEL")]
     require_capture: Option<RequireCapture>,
     /// Maximum total decompressed size of the bundle in bytes (decompression-bomb guard).
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_BUNDLE_DECODED_BYTES)]
     max_decoded_bytes: u64,
+    /// Maximum number of events decoded from the bundle (memory guard).
+    #[arg(long, value_name = "COUNT", default_value_t = DEFAULT_MAX_BUNDLE_EVENTS)]
+    max_events: u64,
 }
 
 /// Arguments for `akmon bundle sign`.
@@ -587,6 +593,78 @@ pub(crate) fn assemble_session_bundle(
     })
 }
 
+/// Creates (or truncates) `path`, writes a bundle to it, and syncs it to disk. On any failure the
+/// partial file is removed, so a file that exists afterwards was written completely.
+pub(crate) fn write_bundle_file(
+    path: &Path,
+    manifest: &Manifest,
+    events: &[Event],
+    objects: &HashMap<Hash, Vec<u8>>,
+) -> Result<(), BundleStepError> {
+    let mut file = std::fs::File::create(path).map_err(|err| {
+        (
+            "io_error",
+            format!("cannot create bundle file {}: {err}", path.display()),
+            3,
+        )
+    })?;
+    let written = write_bundle(
+        &mut file,
+        manifest,
+        events,
+        objects,
+        &WriteBundleOptions::default(),
+    )
+    .and_then(|()| file.sync_all().map_err(BundleError::Io));
+    written.map_err(|err| {
+        let _ = std::fs::remove_file(path);
+        let msg = match err {
+            BundleError::Io(e) => format!("bundle write I/O error: {e}"),
+            other => format!("bundle write failed: {other}"),
+        };
+        ("bundle_error", msg, 3)
+    })
+}
+
+/// Writes `contents` over `out_path` without ever risking the file already there: the bundle goes to
+/// `tmp_path` in the same directory, is synced, read back, and verified, and only then renamed into
+/// place. On any failure `tmp_path` is removed and `out_path` is untouched.
+pub(crate) fn replace_bundle_file(
+    tmp_path: &Path,
+    out_path: &Path,
+    contents: &BundleContents,
+) -> Result<(), (String, String, u8)> {
+    write_bundle_file(
+        tmp_path,
+        &contents.manifest,
+        &contents.events,
+        &contents.objects,
+    )
+    .map_err(|(category, msg, code)| (category.to_owned(), msg, code))?;
+    let discard = |err| {
+        let _ = std::fs::remove_file(tmp_path);
+        err
+    };
+    let reread = read_bundle_verified_for_signing(tmp_path).map_err(discard)?;
+    if reread.manifest != contents.manifest {
+        return Err(discard((
+            "bundle_error".to_owned(),
+            format!(
+                "the bundle written to {} does not read back with the same manifest",
+                tmp_path.display()
+            ),
+            3,
+        )));
+    }
+    std::fs::rename(tmp_path, out_path).map_err(|err| {
+        discard((
+            "io_error".to_owned(),
+            format!("cannot finalize bundle {}: {err}", out_path.display()),
+            3,
+        ))
+    })
+}
+
 fn run_bundle_export(
     session_id: uuid::Uuid,
     output: Option<PathBuf>,
@@ -643,37 +721,15 @@ fn run_bundle_export(
             return ExitCode::from(code);
         }
     };
-    let mut file = match std::fs::File::create(&output_path) {
-        Ok(f) => f,
-        Err(err) => {
-            let msg = format!("cannot create bundle file {}: {err}", output_path.display());
-            if matches!(format, BundleExportFormat::Json) {
-                let _ = print_bundle_export_json_error("io_error", msg.clone());
-            } else {
-                eprintln!("akmon: bundle export: {}", sanitize_display(&msg));
-            }
-            return ExitCode::from(3);
-        }
-    };
-
-    if let Err(err) = write_bundle(
-        &mut file,
-        &manifest,
-        &events,
-        &objects,
-        &WriteBundleOptions::default(),
-    ) {
-        let msg = match err {
-            BundleError::Io(ref e) => format!("bundle write I/O error: {e}"),
-            other => format!("bundle write failed: {other}"),
-        };
-        let _ = std::fs::remove_file(&output_path);
+    if let Err((category, msg, code)) =
+        write_bundle_file(&output_path, &manifest, &events, &objects)
+    {
         if matches!(format, BundleExportFormat::Json) {
-            let _ = print_bundle_export_json_error("bundle_error", msg.clone());
+            let _ = print_bundle_export_json_error(category, msg);
         } else {
             eprintln!("akmon: bundle export: {}", sanitize_display(&msg));
         }
-        return ExitCode::from(3);
+        return ExitCode::from(code);
     }
 
     let size_bytes = match std::fs::metadata(&output_path) {
@@ -762,17 +818,10 @@ fn exit_bundle_verify_failed(
     bundle: &Path,
     contents: &BundleContents,
     format: BundleImportFormat,
-    violations: Vec<ReportViolation>,
+    verification: &BundleVerificationReport,
 ) -> ExitCode {
-    let report = build_verify_report(
-        bundle_export_output_display(bundle),
-        contents,
-        false,
-        violations,
-        Vec::new(),
-        Vec::new(),
-        None,
-    );
+    let report =
+        integrity_failure_report(bundle_export_output_display(bundle), contents, verification);
     match format {
         BundleImportFormat::Json => {
             if let Err(err) = print_bundle_verify_json_report(&report) {
@@ -798,7 +847,7 @@ fn run_bundle_verify(
     bundle: PathBuf,
     format: BundleVerifyFormat,
     allow_extra_files: bool,
-    max_decoded_bytes: u64,
+    limits: ReadBundleLimits,
     policy_inputs: VerifyPolicyInputs,
     label: &'static str,
 ) -> ExitCode {
@@ -823,11 +872,10 @@ fn run_bundle_verify(
         Err(err) => return fail(err.category, err.message, 3),
     };
 
-    let report =
-        match read_and_evaluate_bundle(&bundle, allow_extra_files, max_decoded_bytes, &policy) {
-            Ok(report) => report,
-            Err((category, msg, code)) => return fail(category, msg, code),
-        };
+    let report = match read_and_evaluate_bundle(&bundle, allow_extra_files, &limits, &policy) {
+        Ok(report) => report,
+        Err((category, msg, code)) => return fail(category, msg, code),
+    };
 
     match format {
         BundleVerifyFormat::Json => {
@@ -851,13 +899,13 @@ fn run_bundle_verify(
     }
 }
 
-/// Reads `bundle` under the decoded-size cap and runs the full verification decision
+/// Reads `bundle` under the given resource limits and runs the full verification decision
 /// ([`evaluate_bundle`]) against `policy`. Shared by `akmon bundle verify` and `akmon seal`'s
 /// self-verification, so both apply exactly the same policy code.
 pub(crate) fn read_and_evaluate_bundle(
     bundle: &Path,
     allow_extra_files: bool,
-    max_decoded_bytes: u64,
+    limits: &ReadBundleLimits,
     policy: &VerifyPolicy,
 ) -> Result<BundleVerifyReportV1, BundleStepError> {
     let mut file = std::fs::File::open(bundle).map_err(|err| {
@@ -871,7 +919,7 @@ pub(crate) fn read_and_evaluate_bundle(
         allow_extra_files,
         max_event_frame_len: DEFAULT_MAX_EVENT_FRAME_LEN,
     };
-    let contents = read_bundle_limited(&mut file, &options, max_decoded_bytes).map_err(|err| {
+    let contents = read_bundle_with_limits(&mut file, &options, limits).map_err(|err| {
         (
             bundle_read_error_category(&err),
             err.to_string(),
@@ -923,7 +971,7 @@ pub(crate) fn read_bundle_verified_for_signing(
             format!(
                 "refusing: bundle {} fails integrity verification ({} violation(s); first: [{}] {}); run `akmon bundle verify` for the full report",
                 bundle.display(),
-                verification.violations.len(),
+                verification.violations_total,
                 first.category(),
                 first.message()
             ),
@@ -946,7 +994,7 @@ fn run_bundle_import(
             bundle,
             format.into(),
             allow_extra_files,
-            DEFAULT_MAX_BUNDLE_DECODED_BYTES,
+            ReadBundleLimits::default(),
             VerifyPolicyInputs::default(),
             "bundle import",
         );
@@ -1065,12 +1113,7 @@ fn run_bundle_import(
 
     let verification = verify_bundle(&contents);
     if !verification.is_clean() {
-        return exit_bundle_verify_failed(
-            bundle.as_path(),
-            &contents,
-            format,
-            report_violations(&verification),
-        );
+        return exit_bundle_verify_failed(bundle.as_path(), &contents, format, &verification);
     }
 
     let Ok(algorithm) = parse_algorithm(&contents.manifest.hash_algorithm) else {
@@ -1490,41 +1533,12 @@ fn run_bundle_sign(
     let public_key_hex = hex::encode(&public_key);
     let kid = key_id(&public_key);
 
-    // Write atomically (temp + rename) so a failed write never clobbers the input bundle.
+    // Write, sync, and verify a temp file before the rename, so a failed write never clobbers the
+    // input bundle.
     let out_path = output.unwrap_or_else(|| bundle.clone());
     let tmp_path = out_path.with_extension("akmon-signing-tmp");
-    let mut out_file = match std::fs::File::create(&tmp_path) {
-        Ok(f) => f,
-        Err(err) => {
-            return fail(
-                "io_error",
-                format!("cannot create temp file {}: {err}", tmp_path.display()),
-                3,
-            );
-        }
-    };
-    if let Err(err) = write_bundle(
-        &mut out_file,
-        &contents.manifest,
-        &contents.events,
-        &contents.objects,
-        &WriteBundleOptions::default(),
-    ) {
-        drop(out_file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return fail("bundle_error", format!("bundle write failed: {err}"), 3);
-    }
-    drop(out_file);
-    if let Err(err) = std::fs::rename(&tmp_path, &out_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return fail(
-            "io_error",
-            format!(
-                "cannot finalize signed bundle {}: {err}",
-                out_path.display()
-            ),
-            3,
-        );
+    if let Err((category, msg, code)) = replace_bundle_file(&tmp_path, &out_path, &contents) {
+        return fail(&category, msg, code);
     }
 
     let signature_count = contents.manifest.signatures.as_ref().map_or(0, Vec::len);
@@ -1589,7 +1603,10 @@ pub fn run_bundle(args: &BundleArgs) -> ExitCode {
             verify_args.bundle.clone(),
             verify_args.format,
             verify_args.allow_extra_files,
-            verify_args.max_decoded_bytes,
+            ReadBundleLimits {
+                max_decoded_bytes: verify_args.max_decoded_bytes,
+                max_events: verify_args.max_events,
+            },
             VerifyPolicyInputs {
                 verify_keys: verify_args.verify_keys.clone(),
                 require_signature: verify_args.require_signature,

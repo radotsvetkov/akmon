@@ -20,9 +20,16 @@ fn object(byte: u8) -> (Hash, Vec<u8>) {
     (digest_bytes(algo(), &bytes), bytes)
 }
 
+/// A config object carrying the native capture marker.
+fn native_config_object() -> (Hash, Vec<u8>) {
+    // CBOR: {"akmon_native_config": true}
+    let bytes = [&[0xa1, 0x73][..], b"akmon_native_config", &[0xf5]].concat();
+    (digest_bytes(HashAlgorithm::Sha256, &bytes), bytes)
+}
+
 fn valid_bundle() -> BundleContents {
     let (cwd_hash, cwd_bytes) = object(0x11);
-    let (config_hash, config_bytes) = object(0x12);
+    let (config_hash, config_bytes) = native_config_object();
 
     let start = Event {
         parents: vec![],

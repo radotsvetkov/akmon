@@ -147,8 +147,16 @@ pub enum SignatureOutcome {
 /// Result of checking one signature entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignatureCheck {
-    /// `key_id` copied from the manifest entry.
+    /// For a [`SignatureOutcome::Verified`] entry, the `key_id` computed from the trusted key that
+    /// validated it. For every other outcome, the unauthenticated manifest value (same as
+    /// [`Self::claimed_key_id`]).
     pub key_id: String,
+    /// `key_id` copied from the manifest entry. No signature covers it: anyone holding the file can
+    /// change it, so it must never be used to say who signed.
+    pub claimed_key_id: String,
+    /// `key_id` computed from the trusted key that validated the signature; `None` unless the
+    /// outcome is [`SignatureOutcome::Verified`].
+    pub verified_key_id: Option<String>,
     /// `scheme` copied from the manifest entry.
     pub scheme: String,
     /// Verification outcome.
@@ -222,6 +230,8 @@ fn check_signature_entry(
 ) -> SignatureCheck {
     let with = |outcome| SignatureCheck {
         key_id: sig.key_id.clone(),
+        claimed_key_id: sig.key_id.clone(),
+        verified_key_id: None,
         scheme: sig.scheme.clone(),
         outcome,
     };
@@ -234,16 +244,30 @@ fn check_signature_entry(
     let Ok(sig_bytes) = hex::decode(&sig.signature) else {
         return with(SignatureOutcome::Malformed);
     };
-    if trusted_keys
-        .iter()
-        .any(|k| verify_statement(statement, &sig_bytes, k).is_ok())
-    {
-        return with(SignatureOutcome::Verified);
+    if let Some(kid) = validating_key_id(statement, &sig_bytes, trusted_keys) {
+        return SignatureCheck {
+            key_id: kid.clone(),
+            verified_key_id: Some(kid),
+            ..with(SignatureOutcome::Verified)
+        };
     }
     if trusted_keys.iter().any(|k| key_id(k) == sig.key_id) {
         return with(SignatureOutcome::Invalid);
     }
     with(SignatureOutcome::UnverifiedNoKey)
+}
+
+/// The `key_id` of the trusted key that validates `signature` over `statement`, if any. This is the
+/// only source of truth for "which key signed"; the manifest's own `key_id` is not authenticated.
+fn validating_key_id(
+    statement: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+) -> Option<String> {
+    trusted_keys
+        .iter()
+        .find(|k| verify_statement(statement, signature, k).is_ok())
+        .map(|k| key_id(k))
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -391,8 +415,16 @@ pub enum OperatorOutcome {
 /// Result of checking one operator-attestation entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorCheck {
-    /// `key_id` copied from the manifest entry.
+    /// For an [`OperatorOutcome::Verified`] entry, the `key_id` computed from the trusted key that
+    /// validated it. For every other outcome, the unauthenticated manifest value (same as
+    /// [`Self::claimed_key_id`]).
     pub key_id: String,
+    /// `key_id` copied from the manifest entry. No signature covers it, so it must never decide
+    /// whether a required operator key attested.
+    pub claimed_key_id: String,
+    /// `key_id` computed from the trusted key that validated the attestation; `None` unless the
+    /// outcome is [`OperatorOutcome::Verified`].
+    pub verified_key_id: Option<String>,
     /// `scheme` copied from the manifest entry.
     pub scheme: String,
     /// `operator_id` copied from the manifest entry.
@@ -429,6 +461,15 @@ impl OperatorVerificationReport {
         self.checks
             .iter()
             .any(|c| c.outcome == OperatorOutcome::Verified)
+    }
+
+    /// True when the trusted key with this `key_id` itself validated an entry. Entries relabelled in
+    /// the (unsigned) manifest do not count.
+    #[must_use]
+    pub fn verified_by(&self, key_id: &str) -> bool {
+        self.checks
+            .iter()
+            .any(|c| c.verified_key_id.as_deref() == Some(key_id))
     }
 
     /// True when any entry named a trusted key but failed verification (a hard failure).
@@ -472,6 +513,8 @@ fn check_operator_entry(
 ) -> OperatorCheck {
     let with = |outcome| OperatorCheck {
         key_id: att.key_id.clone(),
+        claimed_key_id: att.key_id.clone(),
+        verified_key_id: None,
         scheme: att.scheme.clone(),
         operator_id: att.operator_id.clone(),
         display_name: att.display_name.clone(),
@@ -508,11 +551,12 @@ fn check_operator_entry(
         &att.role,
         &att.org,
     );
-    if trusted_keys
-        .iter()
-        .any(|k| verify_statement(statement.as_bytes(), &sig_bytes, k).is_ok())
-    {
-        return with(OperatorOutcome::Verified);
+    if let Some(kid) = validating_key_id(statement.as_bytes(), &sig_bytes, trusted_keys) {
+        return OperatorCheck {
+            key_id: kid.clone(),
+            verified_key_id: Some(kid),
+            ..with(OperatorOutcome::Verified)
+        };
     }
     if trusted_keys.iter().any(|k| key_id(k) == att.key_id) {
         return with(OperatorOutcome::Invalid);

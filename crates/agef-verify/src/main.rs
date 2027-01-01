@@ -17,8 +17,9 @@ use akmon_bundle::report::{
     ToolErrorV1, VerifyPolicy, bundle_read_error_category, bundle_read_exit_code, evaluate_bundle,
 };
 use akmon_bundle::{
-    DEFAULT_MAX_BUNDLE_DECODED_BYTES, DEFAULT_MAX_EVENT_FRAME_LEN, ReadBundleOptions, human_lines,
-    markdown, read_bundle_limited, sanitize_display,
+    DEFAULT_MAX_BUNDLE_DECODED_BYTES, DEFAULT_MAX_BUNDLE_EVENTS, DEFAULT_MAX_EVENT_FRAME_LEN,
+    ReadBundleLimits, ReadBundleOptions, human_lines, markdown, read_bundle_with_limits,
+    sanitize_display,
 };
 use clap::{Parser, ValueEnum};
 
@@ -65,12 +66,17 @@ struct Cli {
     /// has a verified attestation. Repeatable; implies trusting these keys for verification.
     #[arg(long = "require-operator-key", value_name = "HEX_FILE")]
     require_operator_keys: Vec<PathBuf>,
-    /// Fail unless the session captured full message content (rejects metadata-only OTEL imports).
+    /// Fail unless the session is known to have captured full message content. Rejects structural
+    /// and partial OTEL imports, bundles whose capture record is missing, redacted, or not
+    /// recognized, and bundles with redacted content.
     #[arg(long, value_enum, value_name = "LEVEL")]
     require_capture: Option<RequireCapture>,
     /// Maximum total decompressed size of the bundle in bytes (decompression-bomb guard).
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_BUNDLE_DECODED_BYTES)]
     max_decoded_bytes: u64,
+    /// Maximum number of events decoded from the bundle (memory guard).
+    #[arg(long, value_name = "COUNT", default_value_t = DEFAULT_MAX_BUNDLE_EVENTS)]
+    max_events: u64,
 }
 
 /// Output mode.
@@ -148,7 +154,11 @@ fn run_verify(cli: Cli) -> ExitCode {
         allow_extra_files: cli.allow_extra_files,
         max_event_frame_len: DEFAULT_MAX_EVENT_FRAME_LEN,
     };
-    let contents = match read_bundle_limited(&mut file, &options, cli.max_decoded_bytes) {
+    let limits = ReadBundleLimits {
+        max_decoded_bytes: cli.max_decoded_bytes,
+        max_events: cli.max_events,
+    };
+    let contents = match read_bundle_with_limits(&mut file, &options, &limits) {
         Ok(c) => c,
         Err(err) => {
             let category = bundle_read_error_category(&err);

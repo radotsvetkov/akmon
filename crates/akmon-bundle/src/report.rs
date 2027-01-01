@@ -6,29 +6,40 @@
 //! pass/fail policy (integrity + signature + operator-attestation + capture requirements); a fix
 //! to one copy could silently miss the other, so the same bundle could verify differently
 //! depending on which binary ran it. This module is the single implementation both binaries call
-//! into ([`VerifyPolicy::load`] + [`evaluate_bundle`]), so that cannot happen. Rendering lives in
-//! [`crate::render`].
+//! into ([`VerifyPolicy::load`] + [`evaluate_bundle`]), so that cannot happen. The pass/fail
+//! requirements live in [`crate::policy`]; rendering lives in [`crate::render`] and
+//! [`mod@crate::markdown`].
 
-use std::path::{Path, PathBuf};
-
+use akmon_journal::EventKind;
 use serde::Serialize;
 
 use crate::archive::BundleContents;
-use crate::capture::{OtelCaptureInfo, otel_capture_info};
+use crate::capture::{CaptureOrigin, UnknownCapture, capture_origin};
 use crate::error::BundleError;
-use crate::sanitize::sanitize_display;
+use crate::import_facts::ImportFacts;
+use crate::redaction::{RedactionSummary, scan_redactions};
+use crate::sanitize::{sanitize_bounded, sanitize_display};
 use crate::signing::{
     OperatorOutcome, OperatorVerificationReport, SignatureOutcome, SignatureVerificationReport,
-    key_id, parse_public_key_hex, verify_manifest_signatures, verify_operator_attestations,
+    verify_manifest_signatures, verify_operator_attestations,
 };
 use crate::verify::{BundleVerificationReport, verify_bundle};
 
+pub use crate::policy::{
+    CAPTURE_REQUIREMENT_CATEGORY, OPERATOR_INVALID_CATEGORY, OPERATOR_REQUIREMENT_CATEGORY,
+    PolicyKeyError, SIGNATURE_INVALID_CATEGORY, SIGNATURE_REQUIREMENT_CATEGORY, VerifyPolicy,
+    capture_requirement_unmet, load_operator_key, load_verify_key, policy_violations,
+};
 pub use crate::render::{capture_human_line, capture_human_suffix, print_operator_human_block};
+
+/// Said in every report, whatever the outcome: recording is not provable from the record itself.
+pub const COMPLETENESS_NOTE: &str = "No tool can prove that everything the agent did was recorded. This report covers only what the bundle contains; any omissions listed are the ones the source telemetry or the importer reported.";
 
 /// Machine-readable bundle verification result, shared by `akmon bundle verify`
 /// (`akmon bundle import --verify-only`) and `agef-verify`.
 ///
-/// Fields after `capture` were added in v3.0.0; they are additive, so V1 consumers keep working.
+/// Fields after `capture` were added in v3.0.0 and later; they are additive, so V1 consumers keep
+/// working.
 #[derive(Debug, Serialize)]
 pub struct BundleVerifyReportV1 {
     /// Verifier crate version.
@@ -50,7 +61,9 @@ pub struct BundleVerifyReportV1 {
     /// Without `--require-signature`, `passed == true` means INTEGRITY ONLY: read
     /// [`Self::signature_verified`] to learn whether a trusted key authenticated the head.
     pub passed: bool,
-    /// Collected integrity violations (empty when structurally clean).
+    /// Why the bundle did not pass: integrity violations first, then unmet requirements and invalid
+    /// signatures (empty when `passed`). At most [`crate::verify::MAX_STORED_VIOLATIONS`] integrity
+    /// violations are listed; see [`Self::violations_total`].
     pub violations: Vec<ReportViolation>,
     /// Per-signature verification results (empty when the bundle is unsigned).
     #[serde(default)]
@@ -59,10 +72,10 @@ pub struct BundleVerifyReportV1 {
     /// skipped when empty, so an absent operator attestation is observable as `[]`.
     #[serde(default)]
     pub operators: Vec<OperatorReport>,
-    /// OTEL-import capture level, or `null` for native (non-OTEL) bundles. A native bundle is
-    /// full-fidelity by construction; an OTEL import with `level == "structural"` carries metadata
-    /// only (the source telemetry did not capture message content), and `level == "partial"`
-    /// carries message content for only some provider calls.
+    /// Capture level, or `null` for bundles recognized as native Akmon recordings, which store full
+    /// content. An OTEL import reports the level its importer recorded: `structural` carries metadata
+    /// only, `partial` carries message content for only some calls. A bundle whose capture cannot be
+    /// established reports `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureField>,
     /// `true` when the AGEF integrity checks (hash chain, objects, head, counts) found nothing.
@@ -86,6 +99,42 @@ pub struct BundleVerifyReportV1 {
     pub unsigned_metadata: UnsignedMetadata,
     /// Non-fatal findings (for example manifest timestamps that disagree with the events).
     pub warnings: Vec<ReportViolation>,
+    /// Number of violations found, including integrity violations not listed in
+    /// [`Self::violations`].
+    pub violations_total: u64,
+    /// `true` when [`Self::violations`] does not list every violation found.
+    pub violations_truncated: bool,
+    /// Who recorded the session: `native`, `otel_import`, or `unknown`.
+    pub capture_origin: String,
+    /// When the agent was active according to the source telemetry (OTEL imports only; there,
+    /// [`Self::session_window`] is the time of the import). Producer claim, not a trusted time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_window: Option<ActivityWindow>,
+    /// Objects replaced by redaction sentinels before the session head was computed.
+    pub redacted_objects: RedactionSummary,
+    /// Fixed statement that recording completeness cannot be proven.
+    pub completeness_note: String,
+}
+
+impl BundleVerifyReportV1 {
+    /// `true` when the bundle is recognized as an OTEL import.
+    #[must_use]
+    pub fn is_otel_import(&self) -> bool {
+        self.capture_origin == "otel_import"
+    }
+}
+
+/// Earliest start and latest end of the imported calls, RFC 3339 UTC, as the source reported them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActivityWindow {
+    /// Earliest call start.
+    pub start: String,
+    /// Latest call end.
+    pub end: String,
+    /// Where the window comes from: `import_record` (written by the importer, covers provider and
+    /// tool calls) or `provider_attempts` (derived from the provider-call events; older imports
+    /// recorded no tool-call times).
+    pub source: String,
 }
 
 /// First/last event timestamps, RFC 3339 UTC. These come from the events themselves, so they are
@@ -113,21 +162,51 @@ pub struct UnsignedMetadata {
     pub producer_version: String,
 }
 
-/// OTEL-import capture metadata for JSON output (F1).
-#[derive(Debug, Serialize)]
+/// Capture metadata for JSON output (F1); absent for native bundles.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CaptureField {
     /// Capture level: `full` (message content captured for every provider call), `partial`
-    /// (content captured for some provider calls only), or `structural` (metadata only).
+    /// (content captured for some provider calls only), `structural` (metadata only), or `unknown`.
     pub level: String,
     /// Source OpenTelemetry semantic-conventions version (for example `1.37.0`).
     pub source_semconv: String,
+    /// `true` when the object that recorded the capture level was redacted.
+    pub config_redacted: bool,
+    /// Omissions and call records written by the importer. Every field is optional, and each is
+    /// omitted when nothing was reported.
+    #[serde(flatten)]
+    pub facts: ImportFacts,
+}
+
+impl CaptureField {
+    /// The JSON/render view of a capture origin; `None` for native bundles.
+    #[must_use]
+    pub fn from_origin(origin: &CaptureOrigin) -> Option<Self> {
+        match origin {
+            CaptureOrigin::Native => None,
+            CaptureOrigin::OtelImport(info) => Some(Self {
+                level: info.capture_level.clone(),
+                source_semconv: info.source_semconv.clone(),
+                config_redacted: false,
+                facts: info.facts.clone(),
+            }),
+            CaptureOrigin::Unknown(why) => Some(Self {
+                level: "unknown".to_owned(),
+                config_redacted: *why == UnknownCapture::Redacted,
+                ..Self::default()
+            }),
+        }
+    }
 }
 
 /// One signature-verification result for JSON output.
 #[derive(Debug, Serialize)]
 pub struct SignatureReport {
-    /// `key_id` from the manifest entry (hex SHA-256 of the signer public key).
+    /// Hex SHA-256 of the public key that verified the signature when `outcome` is `verified`;
+    /// otherwise the unauthenticated value from the manifest entry.
     pub key_id: String,
+    /// The `key_id` written in the manifest entry. Not covered by any signature.
+    pub claimed_key_id: String,
     /// Signature scheme (`ed25519`).
     pub scheme: String,
     /// Outcome: `verified`, `invalid`, `unverified_no_key`, `unsupported_scheme`, or `malformed`.
@@ -154,6 +233,7 @@ pub fn signature_reports(report: &SignatureVerificationReport) -> Vec<SignatureR
         .iter()
         .map(|c| SignatureReport {
             key_id: c.key_id.clone(),
+            claimed_key_id: c.claimed_key_id.clone(),
             scheme: c.scheme.clone(),
             outcome: signature_outcome_str(&c.outcome).to_owned(),
         })
@@ -168,8 +248,11 @@ pub fn signature_reports(report: &SignatureVerificationReport) -> Vec<SignatureR
 /// `operator_key_verified`.
 #[derive(Debug, Serialize)]
 pub struct OperatorReport {
-    /// `key_id` from the manifest entry (hex SHA-256 of the attester public key).
+    /// Hex SHA-256 of the public key that verified the attestation when `outcome` is `verified`;
+    /// otherwise the unauthenticated value from the manifest entry.
     pub key_id: String,
+    /// The `key_id` written in the manifest entry. Not covered by any signature.
+    pub claimed_key_id: String,
     /// Signature scheme (`ed25519`).
     pub scheme: String,
     /// Self-asserted operator identifier (signed but attacker-controlled until verified).
@@ -209,6 +292,7 @@ pub fn operator_reports(report: &OperatorVerificationReport) -> Vec<OperatorRepo
         .iter()
         .map(|c| OperatorReport {
             key_id: c.key_id.clone(),
+            claimed_key_id: c.claimed_key_id.clone(),
             scheme: c.scheme.clone(),
             operator_id: c.operator_id.clone(),
             display_name: c.display_name.clone(),
@@ -226,53 +310,6 @@ pub fn operator_reports(report: &OperatorVerificationReport) -> Vec<OperatorRepo
 #[must_use]
 pub fn sanitize_operator_field(value: &str) -> String {
     sanitize_display(value)
-}
-
-/// Loads a trusted public key (hex file -> raw 32 bytes). `flag` names the CLI flag in errors.
-fn load_public_key_file(key_path: &Path, flag: &str) -> Result<Vec<u8>, String> {
-    std::fs::read_to_string(key_path)
-        .map_err(|err| format!("cannot read {flag} {}: {err}", key_path.display()))
-        .and_then(|hex_str| {
-            parse_public_key_hex(&hex_str)
-                .map_err(|err| format!("{flag} {}: {err}", key_path.display()))
-        })
-}
-
-/// Loads a trusted signer public key (hex file -> raw 32 bytes) for `--verify-key`.
-pub fn load_verify_key(key_path: &Path) -> Result<Vec<u8>, String> {
-    load_public_key_file(key_path, "--verify-key")
-}
-
-/// Loads a trusted operator public key (hex file -> raw 32 bytes) for `--operator-key` /
-/// `--require-operator-key`. Mirrors the `--verify-key` loader's error contract.
-pub fn load_operator_key(key_path: &Path) -> Result<Vec<u8>, String> {
-    load_public_key_file(key_path, "--operator-key")
-}
-
-/// Computes whether the operator-attestation requirements are satisfied (decision D-20).
-///
-/// An invalid attestation against a trusted key is ALWAYS a hard failure (via `any_invalid()`),
-/// mirroring head signatures, even without `--require-operator`. `--require-operator` additionally
-/// demands at least one verified attestation, and each `--require-operator-key` demands that THAT
-/// specific key (`key_id`) has a verified attestation.
-#[must_use]
-pub fn operator_requirements_ok(
-    op_report: &OperatorVerificationReport,
-    require_operator: bool,
-    required_operator_key_ids: &[String],
-) -> bool {
-    if op_report.any_invalid() {
-        return false;
-    }
-    if require_operator && !op_report.any_verified() {
-        return false;
-    }
-    required_operator_key_ids.iter().all(|required_kid| {
-        op_report
-            .checks
-            .iter()
-            .any(|c| c.outcome == OperatorOutcome::Verified && &c.key_id == required_kid)
-    })
 }
 
 /// Maps a [`BundleError`] from [`crate::read_bundle`] to a stable category string.
@@ -355,7 +392,7 @@ impl ToolErrorV1 {
 }
 
 /// One bundle verification violation (or warning) for JSON output.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ReportViolation {
     /// Stable category identifier.
     pub category: String,
@@ -365,6 +402,19 @@ pub struct ReportViolation {
     pub object_hash: Option<String>,
     /// Human-readable explanation.
     pub message: String,
+}
+
+impl ReportViolation {
+    /// A violation or warning that refers to no particular event or object.
+    #[must_use]
+    pub fn general(category: &str, message: String) -> Self {
+        Self {
+            category: category.to_owned(),
+            event_hash: None,
+            object_hash: None,
+            message,
+        }
+    }
 }
 
 /// Converts a fail-soft [`BundleVerificationReport`] into JSON report violations.
@@ -382,83 +432,34 @@ pub fn report_violations(report: &BundleVerificationReport) -> Vec<ReportViolati
         .collect()
 }
 
-/// Category string used for the synthetic violation emitted when `--require-capture full` fails.
-pub const CAPTURE_REQUIREMENT_CATEGORY: &str = "capture_requirement_unmet";
-
 /// Warning category: `manifest.session.created_at` disagrees with the first event timestamp.
 pub const CREATED_AT_MISMATCH_CATEGORY: &str = "manifest_created_at_mismatch";
 
 /// Warning category: `manifest.session.ended_at` disagrees with the last event timestamp.
 pub const ENDED_AT_MISMATCH_CATEGORY: &str = "manifest_ended_at_mismatch";
 
-/// Whether an OTEL import satisfies `--require-capture full`.
-///
-/// Native bundles (`capture == None`) are full-fidelity and always pass. An OTEL import passes
-/// only when its `capture_level` is exactly `"full"`. Returns `None` (no requirement) when
-/// `require_capture_full` is `false`.
-#[must_use]
-pub fn capture_requirement_unmet(
-    require_capture_full: bool,
-    capture: Option<&OtelCaptureInfo>,
-) -> Option<String> {
-    if !require_capture_full {
-        return None;
-    }
-    match capture {
-        None => None,
-        Some(info) if info.capture_level == "full" => None,
-        Some(info) => {
-            let why = match info.capture_level.as_str() {
-                "structural" => {
-                    "metadata-only OTEL import; source telemetry did not capture message content"
-                }
-                "partial" => {
-                    "partial OTEL import; the source telemetry captured message content for only some provider calls"
-                }
-                _ => "unrecognized OTEL capture level; message content capture is not established",
-            };
-            Some(format!(
-                "--require-capture full: session capture level is '{}', not 'full' ({why})",
-                sanitize_display(&info.capture_level)
-            ))
-        }
-    }
-}
+/// Warning category: a verified entry names a different key than the one that verified it.
+pub const KEY_ID_MISMATCH_CATEGORY: &str = "key_id_mismatch";
 
-/// Computes the holistic pass/fail verdict and the violation list (integrity violations plus, if
-/// applicable, the synthetic `--require-capture` violation) for a verified bundle.
-///
-/// This is the trust decision itself: shared so `akmon bundle verify` and `agef-verify` cannot
-/// diverge on when a bundle counts as passed.
-#[must_use]
-pub fn compute_passed_and_violations(
-    verification: &BundleVerificationReport,
-    sig_report: &SignatureVerificationReport,
-    require_signature: bool,
-    operator_ok: bool,
-    capture: Option<&OtelCaptureInfo>,
-    require_capture_full: bool,
-) -> (bool, Vec<ReportViolation>) {
-    let integrity_ok = verification.is_clean();
-    let signatures_ok =
-        !sig_report.any_invalid() && (!require_signature || sig_report.any_verified());
-    let capture_unmet = capture_requirement_unmet(require_capture_full, capture);
-    let mut violations = report_violations(verification);
-    if let Some(reason) = &capture_unmet {
-        violations.push(ReportViolation {
-            category: CAPTURE_REQUIREMENT_CATEGORY.to_owned(),
-            event_hash: None,
-            object_hash: None,
-            message: reason.clone(),
-        });
-    }
-    let passed = integrity_ok && signatures_ok && operator_ok && capture_unmet.is_none();
-    (passed, violations)
-}
+/// Warning category: an entry's `key_id` is not 64 lowercase hex characters.
+pub const KEY_ID_MALFORMED_CATEGORY: &str = "key_id_malformed";
+
+/// Warning category: the importer's record holds fields of an unexpected type, which were ignored.
+pub const IMPORT_RECORD_IGNORED_CATEGORY: &str = "import_record_field_ignored";
+
+/// Warning category: a provider call lies outside the activity window the importer recorded.
+pub const ACTIVITY_WINDOW_MISMATCH_CATEGORY: &str = "activity_window_mismatch";
+
+/// Warning category: an object looks like a redaction sentinel but is malformed.
+pub const MALFORMED_SENTINEL_CATEGORY: &str = "malformed_redaction_sentinel";
+
+/// Most key-id warnings listed; a manifest can hold any number of entries.
+const MAX_KEY_ID_WARNINGS: usize = 20;
 
 /// Formats an event timestamp as RFC 3339 UTC (whole seconds, as stored on the wire).
 fn rfc3339(ts: time::OffsetDateTime) -> String {
-    ts.format(&time::format_description::well_known::Rfc3339)
+    ts.to_offset(time::UtcOffset::UTC)
+        .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| ts.unix_timestamp().to_string())
 }
 
@@ -508,28 +509,157 @@ pub fn metadata_warnings(contents: &BundleContents) -> Vec<ReportViolation> {
     warnings
 }
 
-/// Assembles the final [`BundleVerifyReportV1`] from already-computed pieces.
-///
-/// Takes `passed`/`violations`/`signatures`/`operators` as inputs (rather than computing them)
-/// so callers that skip straight to a failure report (for example an import-time integrity
-/// failure, with no signature or operator checks run) can still produce a well-formed report.
-/// The derived flags (`integrity_ok`, `signature_verified`, `operator_key_verified`) are computed
-/// from those inputs so they can never disagree with the detailed lists.
-#[allow(clippy::too_many_arguments)]
+/// Warnings about `key_id` values that do not describe the key that verified the entry, or that
+/// cannot be a key id at all. `key_id` is covered by no signature, so such a value may be an attempt
+/// to credit a signature to someone else.
+fn key_id_warnings(
+    signatures: &SignatureVerificationReport,
+    operators: &OperatorVerificationReport,
+) -> Vec<ReportViolation> {
+    let entries = signatures
+        .checks
+        .iter()
+        .map(|c| ("signature", &c.claimed_key_id, &c.verified_key_id))
+        .chain(operators.checks.iter().map(|c| {
+            (
+                "operator attestation",
+                &c.claimed_key_id,
+                &c.verified_key_id,
+            )
+        }));
+    let mut warnings = Vec::new();
+    for (what, claimed, verified) in entries {
+        if warnings.len() == MAX_KEY_ID_WARNINGS {
+            break;
+        }
+        let shown = sanitize_bounded(claimed, 80);
+        match verified {
+            Some(kid) if kid != claimed => warnings.push(ReportViolation::general(
+                KEY_ID_MISMATCH_CATEGORY,
+                format!(
+                    "a {what} entry claims key_id \"{shown}\" but was verified by key_id {kid}; the claimed value is unsigned and was disregarded"
+                ),
+            )),
+            None if !is_key_id(claimed) => warnings.push(ReportViolation::general(
+                KEY_ID_MALFORMED_CATEGORY,
+                format!("a {what} entry has a key_id that is not 64 lowercase hex characters: \"{shown}\""),
+            )),
+            _ => {}
+        }
+    }
+    warnings
+}
+
+/// Whether `value` has the form [`crate::signing::key_id`] produces.
+fn is_key_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Earliest start and latest end over every provider-call attempt.
+fn attempts_window(
+    contents: &BundleContents,
+) -> Option<(time::OffsetDateTime, time::OffsetDateTime)> {
+    let attempts = contents.events.iter().flat_map(|e| match &e.kind {
+        EventKind::ProviderCall { attempts, .. } => attempts.as_slice(),
+        _ => &[],
+    });
+    attempts.fold(None, |window, a| match window {
+        None => Some((a.started_at, a.ended_at)),
+        Some((start, end)) => Some((start.min(a.started_at), end.max(a.ended_at))),
+    })
+}
+
+/// The source-reported activity window of an OTEL import, plus a warning when the importer's record
+/// contradicts the provider-call events.
+fn activity_window(
+    contents: &BundleContents,
+    facts: &ImportFacts,
+) -> (Option<ActivityWindow>, Option<ReportViolation>) {
+    let attempts = attempts_window(contents);
+    let Some((start, end)) = facts.activity_window else {
+        let window = attempts.map(|(start, end)| ActivityWindow {
+            start: rfc3339(start),
+            end: rfc3339(end),
+            source: "provider_attempts".to_owned(),
+        });
+        return (window, None);
+    };
+    // Event timestamps carry whole seconds only.
+    let outside = attempts.is_some_and(|(first, last)| {
+        first.unix_timestamp() < start.unix_timestamp()
+            || last.unix_timestamp() > end.unix_timestamp()
+    });
+    let window = ActivityWindow {
+        start: rfc3339(start),
+        end: rfc3339(end),
+        source: "import_record".to_owned(),
+    };
+    let warning = outside.then(|| {
+        ReportViolation::general(
+            ACTIVITY_WINDOW_MISMATCH_CATEGORY,
+            "a provider call lies outside the activity window recorded by the importer".to_owned(),
+        )
+    });
+    (Some(window), warning)
+}
+
+/// What a bundle's own objects say about how it was captured and whether content was redacted.
+#[derive(Debug, Clone)]
+pub struct ContentFacts {
+    /// Who recorded the session, and at which capture level.
+    pub origin: CaptureOrigin,
+    /// Redaction sentinels found among the objects.
+    pub redactions: RedactionSummary,
+}
+
+impl ContentFacts {
+    /// Reads the facts from a parsed bundle.
+    #[must_use]
+    pub fn from_bundle(contents: &BundleContents) -> Self {
+        Self {
+            origin: capture_origin(contents),
+            redactions: scan_redactions(contents),
+        }
+    }
+}
+
+/// Results of the individual checks, from which [`build_verify_report`] assembles the report.
+#[derive(Debug)]
+pub struct CheckResults {
+    /// The holistic verdict.
+    pub passed: bool,
+    /// The integrity result alone.
+    pub integrity_ok: bool,
+    /// Violations to list.
+    pub violations: Vec<ReportViolation>,
+    /// Violations found, listed or not.
+    pub violations_total: u64,
+    /// Head-signature results.
+    pub signatures: Vec<SignatureReport>,
+    /// Operator-attestation results.
+    pub operators: Vec<OperatorReport>,
+}
+
+/// Assembles the final [`BundleVerifyReportV1`] from already-computed check results.
 #[must_use]
 pub fn build_verify_report(
     bundle_path_display: String,
     contents: &BundleContents,
-    passed: bool,
-    violations: Vec<ReportViolation>,
-    signatures: Vec<SignatureReport>,
-    operators: Vec<OperatorReport>,
-    capture: Option<&OtelCaptureInfo>,
+    facts: ContentFacts,
+    checks: CheckResults,
 ) -> BundleVerifyReportV1 {
     let manifest = &contents.manifest;
-    let integrity_ok = violations
-        .iter()
-        .all(|v| v.category == CAPTURE_REQUIREMENT_CATEGORY);
+    let CheckResults {
+        passed,
+        integrity_ok,
+        violations,
+        violations_total,
+        signatures,
+        operators,
+    } = checks;
     // A signature or attestation over a head the contents do not hash to authenticates nothing:
     // the top-level flags are gated on integrity so a JSON consumer reading only them cannot
     // mistake a tampered bundle for an authenticated one. The per-entry outcomes in
@@ -543,6 +673,33 @@ pub fn build_verify_report(
         }),
         _ => None,
     };
+
+    let mut warnings = metadata_warnings(contents);
+    let mut window = None;
+    if let CaptureOrigin::OtelImport(info) = &facts.origin {
+        let (found, warning) = activity_window(contents, &info.facts);
+        window = found;
+        warnings.extend(warning);
+        if !info.facts.ignored_fields.is_empty() {
+            warnings.push(ReportViolation::general(
+                IMPORT_RECORD_IGNORED_CATEGORY,
+                format!(
+                    "the importer's record holds values of an unexpected type; ignored: {}",
+                    info.facts.ignored_fields.join(", ")
+                ),
+            ));
+        }
+    }
+    if facts.redactions.malformed_count > 0 {
+        warnings.push(ReportViolation::general(
+            MALFORMED_SENTINEL_CATEGORY,
+            format!(
+                "{} object(s) look like redaction sentinels but are malformed; treat them as neither content nor a trustworthy redaction record",
+                facts.redactions.malformed_count
+            ),
+        ));
+    }
+
     BundleVerifyReportV1 {
         akmon_version: env!("CARGO_PKG_VERSION").to_owned(),
         agef_version: manifest.agef_version.clone(),
@@ -551,13 +708,12 @@ pub fn build_verify_report(
         events_in_bundle: contents.events.len() as u64,
         objects_in_bundle: contents.objects.len() as u64,
         passed,
+        violations_truncated: violations_total > violations.len() as u64,
+        violations_total,
         violations,
         signatures,
         operators,
-        capture: capture.map(|info| CaptureField {
-            level: info.capture_level.clone(),
-            source_semconv: info.source_semconv.clone(),
-        }),
+        capture: CaptureField::from_origin(&facts.origin),
         integrity_ok,
         signature_verified,
         operator_key_verified,
@@ -570,83 +726,36 @@ pub fn build_verify_report(
             producer_name: manifest.producer.name.clone(),
             producer_version: manifest.producer.version.clone(),
         },
-        warnings: metadata_warnings(contents),
+        warnings,
+        capture_origin: facts.origin.as_str().to_owned(),
+        activity_window: window,
+        redacted_objects: facts.redactions,
+        completeness_note: COMPLETENESS_NOTE.to_owned(),
     }
 }
 
-/// Trusted keys and `--require-*` requirements for one verification run, shared by both binaries.
-#[derive(Debug, Clone, Default)]
-pub struct VerifyPolicy {
-    /// Trusted signer public keys (raw 32-byte Ed25519) from `--verify-key`.
-    pub trusted_keys: Vec<Vec<u8>>,
-    /// `--require-signature`.
-    pub require_signature: bool,
-    /// Trusted operator keys: the union of `--operator-key` and `--require-operator-key`.
-    pub operator_trusted_keys: Vec<Vec<u8>>,
-    /// `--require-operator`.
-    pub require_operator: bool,
-    /// `key_id`s from `--require-operator-key` that MUST have a verified attestation.
-    pub required_operator_key_ids: Vec<String>,
-    /// `--require-capture full`.
-    pub require_capture_full: bool,
-}
-
-/// A key file that could not be loaded while building a [`VerifyPolicy`].
-#[derive(Debug, Clone)]
-pub struct PolicyKeyError {
-    /// Stable category: `verify_key_error` or `operator_key_error`.
-    pub category: &'static str,
-    /// Human-readable description.
-    pub message: String,
-}
-
-impl VerifyPolicy {
-    /// Loads every key file named on the command line and records the requirements.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first key file that cannot be read or parsed, with its stable category.
-    pub fn load(
-        verify_keys: &[PathBuf],
-        require_signature: bool,
-        operator_keys: &[PathBuf],
-        require_operator: bool,
-        require_operator_keys: &[PathBuf],
-        require_capture_full: bool,
-    ) -> Result<Self, PolicyKeyError> {
-        let verify_err = |message| PolicyKeyError {
-            category: "verify_key_error",
-            message,
-        };
-        let operator_err = |message| PolicyKeyError {
-            category: "operator_key_error",
-            message,
-        };
-        let mut policy = Self {
-            require_signature,
-            require_operator,
-            require_capture_full,
-            ..Self::default()
-        };
-        for path in verify_keys {
-            policy
-                .trusted_keys
-                .push(load_verify_key(path).map_err(verify_err)?);
-        }
-        for path in operator_keys {
-            policy
-                .operator_trusted_keys
-                .push(load_operator_key(path).map_err(operator_err)?);
-        }
-        // Each --require-operator-key is ALSO trusted for verification, and its key_id is recorded
-        // so we can demand that THAT specific key produced a verified attestation.
-        for path in require_operator_keys {
-            let key = load_operator_key(path).map_err(operator_err)?;
-            policy.required_operator_key_ids.push(key_id(&key));
-            policy.operator_trusted_keys.push(key);
-        }
-        Ok(policy)
-    }
+/// The report for a bundle refused on integrity grounds alone, with no signature or operator checks
+/// run (`akmon bundle import`).
+#[must_use]
+pub fn integrity_failure_report(
+    bundle_path_display: String,
+    contents: &BundleContents,
+    verification: &BundleVerificationReport,
+) -> BundleVerifyReportV1 {
+    let checks = CheckResults {
+        passed: false,
+        integrity_ok: verification.is_clean(),
+        violations: report_violations(verification),
+        violations_total: verification.violations_total,
+        signatures: Vec::new(),
+        operators: Vec::new(),
+    };
+    build_verify_report(
+        bundle_path_display,
+        contents,
+        ContentFacts::from_bundle(contents),
+        checks,
+    )
 }
 
 /// Runs integrity, signature, operator-attestation, and capture checks on a parsed bundle and
@@ -660,27 +769,24 @@ pub fn evaluate_bundle(
     let verification = verify_bundle(contents);
     let sig_report = verify_manifest_signatures(&contents.manifest, &policy.trusted_keys);
     let op_report = verify_operator_attestations(&contents.manifest, &policy.operator_trusted_keys);
-    let operator_ok = operator_requirements_ok(
-        &op_report,
-        policy.require_operator,
-        &policy.required_operator_key_ids,
-    );
-    let capture = otel_capture_info(contents);
-    let (passed, violations) = compute_passed_and_violations(
-        &verification,
-        &sig_report,
-        policy.require_signature,
-        operator_ok,
-        capture.as_ref(),
-        policy.require_capture_full,
-    );
-    build_verify_report(
-        bundle_path_display,
-        contents,
-        passed,
-        violations,
-        signature_reports(&sig_report),
-        operator_reports(&op_report),
-        capture.as_ref(),
-    )
+    let facts = ContentFacts::from_bundle(contents);
+
+    let unmet = policy_violations(policy, &sig_report, &op_report, &facts);
+    let integrity_ok = verification.is_clean();
+    let checks = CheckResults {
+        passed: integrity_ok && unmet.is_empty(),
+        integrity_ok,
+        violations_total: verification.violations_total + unmet.len() as u64,
+        violations: report_violations(&verification)
+            .into_iter()
+            .chain(unmet)
+            .collect(),
+        signatures: signature_reports(&sig_report),
+        operators: operator_reports(&op_report),
+    };
+    let mut report = build_verify_report(bundle_path_display, contents, facts, checks);
+    report
+        .warnings
+        .extend(key_id_warnings(&sig_report, &op_report));
+    report
 }

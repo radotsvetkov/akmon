@@ -1,4 +1,4 @@
-//! Human-readable and Markdown renderings of a [`BundleVerifyReportV1`].
+//! Human-readable rendering of a [`BundleVerifyReportV1`] (see [`mod@crate::markdown`] for Markdown).
 //!
 //! Rendered ONCE here so `akmon bundle verify` and `agef-verify` print identical wording. Every
 //! manifest-sourced string (signature `scheme`/`key_id`, operator identity, `created_at`, producer)
@@ -8,10 +8,16 @@
 //! The headline states only what was actually established: integrity alone, a signature verified
 //! by a named trusted key, a signature present but not checked, or no signature at all.
 
+use crate::redaction::{RedactedObject, RedactedRole};
 use crate::report::{BundleVerifyReportV1, CaptureField, OperatorReport};
-use crate::sanitize::sanitize_display;
+use crate::sanitize::{sanitize_bounded, sanitize_display};
 
-/// Key ids of the head signatures that verified against a trusted key, sanitized.
+/// Most entries of one kind (skipped operations, redacted objects) spelled out in the human and
+/// Markdown reports; the JSON report lists more.
+pub(crate) const MAX_RENDERED_ITEMS: usize = 20;
+
+/// Key ids of the trusted keys that verified a head signature (computed from the keys themselves,
+/// never copied from the manifest).
 fn verified_signer_key_ids(report: &BundleVerifyReportV1) -> Vec<String> {
     report
         .signatures
@@ -24,9 +30,16 @@ fn verified_signer_key_ids(report: &BundleVerifyReportV1) -> Vec<String> {
 /// One-line verdict built from what was actually established (TC-03).
 #[must_use]
 pub fn headline(report: &BundleVerifyReportV1) -> String {
-    let capture_suffix = capture_human_suffix(report.capture.as_ref());
+    let suffix = format!(
+        "{}{}",
+        redaction_suffix(report),
+        capture_human_suffix(report.capture.as_ref())
+    );
     if !report.passed {
-        return format!("bundle verification FAILED{capture_suffix}");
+        let reason = report.violations.first().map_or_else(String::new, |v| {
+            format!(" ({})", sanitize_bounded(&v.message, 400))
+        });
+        return format!("bundle verification FAILED{reason}{suffix}");
     }
     let signature_part = if report.signature_verified {
         format!(
@@ -39,17 +52,33 @@ pub fn headline(report: &BundleVerifyReportV1) -> String {
         "signature present but NOT verified (no trusted --verify-key matched; integrity only)"
             .to_owned()
     };
-    format!("verified bundle: integrity OK; {signature_part}{capture_suffix}")
+    format!("verified bundle: integrity OK; {signature_part}{suffix}")
+}
+
+/// Headline suffix saying that the bundle holds redaction sentinels instead of some content.
+fn redaction_suffix(report: &BundleVerifyReportV1) -> String {
+    match report.redacted_objects.count {
+        0 => String::new(),
+        n => format!(" — {n} object(s) REDACTED"),
+    }
 }
 
 /// Short suffix appended to the headline so a structural or partial import never reads as a bare
-/// "verified bundle". Native bundles (`None`) and full OTEL imports add nothing; any other
-/// (unrecognized) level is flagged too.
+/// "verified bundle". Native bundles (`None`) add nothing, and neither do full OTEL imports without
+/// reported omissions; any other (unrecognized) level is flagged too.
 #[must_use]
 pub fn capture_human_suffix(capture: Option<&CaptureField>) -> String {
     match capture {
         None => String::new(),
+        Some(c) if c.level == "full" && c.facts.has_omissions() => {
+            " — known omissions reported by the source or importer".to_owned()
+        }
         Some(c) if c.level == "full" => String::new(),
+        Some(c) if c.config_redacted => {
+            " — capture: UNKNOWN (redacted: the record of how the session was captured was removed)"
+                .to_owned()
+        }
+        Some(c) if c.level == "unknown" => " — capture: UNKNOWN (not established)".to_owned(),
         Some(c) if c.level == "structural" => " — capture: STRUCTURAL (metadata only)".to_owned(),
         Some(c) if c.level == "partial" => {
             " — capture: PARTIAL (message content for some provider calls only)".to_owned()
@@ -61,7 +90,7 @@ pub fn capture_human_suffix(capture: Option<&CaptureField>) -> String {
     }
 }
 
-/// Prominent capture line for the human report body, or `None` for native (non-OTEL) bundles.
+/// Prominent capture line for the human report body, or `None` for native bundles.
 #[must_use]
 pub fn capture_human_line(capture: Option<&CaptureField>) -> Option<String> {
     let c = capture?;
@@ -74,6 +103,12 @@ pub fn capture_human_line(capture: Option<&CaptureField>) -> Option<String> {
             "capture: PARTIAL (OTEL import; message content was captured for only some provider calls — this is NOT full capture and not a full replay; source semconv {semconv})"
         )),
         "full" => Some("capture: FULL (OTEL import; message content captured)".to_owned()),
+        "unknown" if c.config_redacted => Some(
+            "capture: UNKNOWN (redacted — the object recording how the session was captured was replaced by a redaction sentinel)".to_owned(),
+        ),
+        "unknown" => Some(
+            "capture: UNKNOWN (not established — the session config object records no recognized capture level)".to_owned(),
+        ),
         other => Some(format!(
             "capture: {} (OTEL import; source semconv {semconv})",
             sanitize_display(&other.to_uppercase())
@@ -109,7 +144,7 @@ pub fn print_operator_human_block(operators: &[OperatorReport], mut emit: impl F
                 "  - INVALID signature for trusted operator key key_id={key_id} (tampered identity/head or corrupt signature; HARD FAIL)"
             ),
             other => format!(
-                "  - {other} [{scheme}] key_id={key_id} -- self-asserted operator_id=\"{oid}\" (do not trust this name)"
+                "  - {other} [{scheme}] claimed key_id={key_id} -- self-asserted operator_id=\"{oid}\" (do not trust this name)"
             ),
         };
         emit(line);
@@ -136,22 +171,54 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
     ));
     push(format!("events: {}", report.events_in_bundle));
     if let Some(window) = &report.session_window {
+        let label = if report.is_otel_import() {
+            "import window (when the trace was imported, not when the agent ran)"
+        } else {
+            "session window (event timestamps, producer clock)"
+        };
         push(format!(
-            "session window (event timestamps, producer clock): {} .. {}",
+            "{label}: {} .. {}",
             window.first_event_at, window.last_event_at
+        ));
+    }
+    if let Some(window) = &report.activity_window {
+        push(format!(
+            "activity window ({}): {} .. {}",
+            activity_source(&window.source),
+            window.start,
+            window.end
         ));
     }
     push(format!("objects: {}", report.objects_in_bundle));
     if let Some(line) = capture_human_line(report.capture.as_ref()) {
         push(line);
     }
+    let omissions = omission_lines(report);
+    if !omissions.is_empty() {
+        push("known omissions (reported by the source telemetry or the importer):".to_owned());
+        for line in omissions {
+            push(format!("  - {line}"));
+        }
+    }
+    push(format!("completeness: {}", report.completeness_note));
+    push_redactions(report, &mut push);
     push(format!(
         "integrity: {}",
         if report.integrity_ok { "OK" } else { "FAILED" }
     ));
-    if !report.violations.is_empty() {
-        push("integrity violations:".to_owned());
-        for v in &report.violations {
+    let (unmet, integrity): (Vec<_>, Vec<_>) = report
+        .violations
+        .iter()
+        .partition(|v| is_policy_category(&v.category));
+    for (title, violations) in [
+        ("integrity violations:", integrity),
+        ("why verification failed:", unmet),
+    ] {
+        if violations.is_empty() {
+            continue;
+        }
+        push(title.to_owned());
+        for v in violations {
             push(format!(
                 "  - [{}] {}",
                 v.category,
@@ -159,20 +226,40 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             ));
         }
     }
+    if report.violations_truncated {
+        push(format!(
+            "  ({} violations found; only {} are listed)",
+            report.violations_total,
+            report.violations.len()
+        ));
+    }
     if report.signatures.is_empty() {
         push("signatures: none".to_owned());
     } else {
         push("signatures:".to_owned());
         for s in &report.signatures {
+            let verified = s.outcome == "verified";
             push(format!(
-                "  - {} [{}] key_id={}",
+                "  - {} [{}] {}={}{}",
                 s.outcome,
                 sanitize_display(&s.scheme),
-                sanitize_display(&s.key_id)
+                if verified { "key_id" } else { "claimed key_id" },
+                sanitize_display(&s.key_id),
+                if verified && !report.integrity_ok {
+                    " -- matches the declared head only; the contents do not match that head"
+                } else {
+                    ""
+                }
             ));
         }
     }
     print_operator_human_block(&report.operators, &mut push);
+    if !report.integrity_ok && report.operators.iter().any(|o| o.operator_key_verified) {
+        push(
+            "  (the attestation covers the declared head only; the contents do not match that head)"
+                .to_owned(),
+        );
+    }
     let meta = &report.unsigned_metadata;
     push(format!(
         "unsigned metadata (not covered by any signature): producer={} {} created_at={} ended_at={}",
@@ -194,308 +281,139 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
     lines
 }
 
-/// Escapes an untrusted value for inline Markdown: sanitizes control/bidi characters, then
-/// backslash-escapes the Markdown metacharacters that matter inline (emphasis, code, links, HTML,
-/// strikethrough, and `|` so table cells stay intact). Values are always rendered after a fixed
-/// prefix, never at the start of a line, so block-level markers need no escaping.
-///
-/// A literal backslash in the value renders as ONE backslash in the rendered Markdown (source
-/// `\\`); it is not first doubled by [`sanitize_display`] and then escaped again. An escaped
-/// control character renders as its visible escape (for example `\x1b`).
-#[must_use]
-pub fn markdown_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut buf = [0u8; 4];
-    for ch in value.chars() {
-        if ch == '\\' {
-            out.push_str("\\\\");
-            continue;
-        }
-        for c in sanitize_display(ch.encode_utf8(&mut buf)).chars() {
-            if matches!(
-                c,
-                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&'
-            ) {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-    }
-    out
+/// Whether a violation category comes from a requirement or key check rather than from integrity.
+fn is_policy_category(category: &str) -> bool {
+    use crate::policy::{
+        CAPTURE_REQUIREMENT_CATEGORY, OPERATOR_INVALID_CATEGORY, OPERATOR_REQUIREMENT_CATEGORY,
+        SIGNATURE_INVALID_CATEGORY, SIGNATURE_REQUIREMENT_CATEGORY,
+    };
+    [
+        CAPTURE_REQUIREMENT_CATEGORY,
+        OPERATOR_INVALID_CATEGORY,
+        OPERATOR_REQUIREMENT_CATEGORY,
+        SIGNATURE_INVALID_CATEGORY,
+        SIGNATURE_REQUIREMENT_CATEGORY,
+    ]
+    .contains(&category)
 }
 
-/// Head-signature cell for the Markdown checks table.
-fn markdown_signature_cell(report: &BundleVerifyReportV1) -> (String, String) {
-    if report.signatures.is_empty() {
-        return (
-            "NONE".to_owned(),
-            "The bundle is unsigned. Nothing ties it to a key holder.".to_owned(),
-        );
+/// Explains where an activity window comes from.
+pub(crate) fn activity_source(source: &str) -> &'static str {
+    match source {
+        "import_record" => "provider and tool calls, as reported by the source telemetry",
+        _ => "provider calls only, as reported by the source telemetry",
     }
-    if report.signature_verified {
-        let kids: Vec<String> = report
-            .signatures
+}
+
+/// What the source telemetry or the importer reported leaving out, one plain-text line each (empty
+/// when nothing was reported, and for native bundles). Already escaped for terminal display.
+#[must_use]
+pub fn omission_lines(report: &BundleVerifyReportV1) -> Vec<String> {
+    let Some(facts) = report.capture.as_ref().map(|c| &c.facts) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if facts.skipped_operations_total > 0 {
+        let mut ops: Vec<String> = facts
+            .skipped_operations
             .iter()
-            .filter(|s| s.outcome == "verified")
-            .map(|s| markdown_escape(&s.key_id))
+            .take(MAX_RENDERED_ITEMS)
+            .map(|op| {
+                format!(
+                    "{} ({} span(s), {} with message content)",
+                    op.operation, op.spans, op.with_content
+                )
+            })
             .collect();
-        return (
-            format!("VERIFIED by key_id {}", kids.join(", ")),
-            "The holder of this trusted key signed this exact session head.".to_owned(),
-        );
+        let more = facts.skipped_operations_total - ops.len() as u64;
+        if more > 0 {
+            ops.push(format!("{more} more"));
+        }
+        lines.push(format!(
+            "skipped operations, present in the trace but not imported: {}",
+            ops.join(", ")
+        ));
     }
-    if report.signatures.iter().any(|s| s.outcome == "invalid") {
-        return (
-            "INVALID".to_owned(),
-            "A signature names a trusted key but does not validate (tampering or corruption)."
-                .to_owned(),
-        );
+    let counts = [
+        (
+            facts.unresolved_parent_spans,
+            "span(s) with an unresolved parent: the parent span is not in the trace, so part of the activity may be missing",
+        ),
+        (
+            facts.dropped.attributes,
+            "attribute(s) dropped by the source before export",
+        ),
+        (
+            facts.dropped.events,
+            "span event(s) dropped by the source before export",
+        ),
+        (
+            facts.unparseable_content_slots,
+            "content slot(s) present in the trace but not parseable",
+        ),
+        (
+            facts.referenced_content_slots,
+            "content slot(s) only referenced by URI; that content is not in the bundle",
+        ),
+        (
+            facts.unjoined_log_records,
+            "log record(s) that could not be matched to a span",
+        ),
+    ];
+    lines.extend(
+        counts
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}")),
+    );
+    lines
+}
+
+/// One redacted object as plain text (fields are already escaped).
+pub(crate) fn redacted_object_line(object: &RedactedObject) -> String {
+    let role = match object.role {
+        RedactedRole::Content => "session content",
+        RedactedRole::Config => "session config (capture record)",
+        RedactedRole::WorkingDirectory => "working directory",
+        RedactedRole::Unreferenced => "unreferenced object",
+    };
+    if !object.well_formed {
+        return format!("{role}: MALFORMED sentinel {}", object.object_hash);
     }
-    (
-        "PRESENT, NOT VERIFIED".to_owned(),
-        "No trusted public key was supplied (or none matched), so the signature was not checked."
-            .to_owned(),
+    format!(
+        "{role}: reason \"{}\", original {} ({} bytes), redacted at {}",
+        object.reason.as_deref().unwrap_or_default(),
+        object.original_hash.as_deref().unwrap_or_default(),
+        object.original_size.unwrap_or_default(),
+        object.redacted_at.as_deref().unwrap_or_default()
     )
 }
 
-/// Operator-attestation cell for the Markdown checks table.
-fn markdown_operator_cell(report: &BundleVerifyReportV1) -> (String, String) {
-    if report.operators.is_empty() {
-        return (
-            "NONE".to_owned(),
-            "No operator attestation is recorded.".to_owned(),
-        );
+/// The redaction block of the human report; nothing when no object was redacted.
+fn push_redactions(report: &BundleVerifyReportV1, push: &mut impl FnMut(String)) {
+    let redacted = &report.redacted_objects;
+    if redacted.count == 0 {
+        return;
     }
-    let claims: Vec<String> = report
-        .operators
-        .iter()
-        .map(|op| {
-            format!(
-                "claimed operator_id \"{}\" (role \"{}\") — key verified: {}",
-                markdown_escape(&op.operator_id),
-                markdown_escape(&op.role),
-                if op.operator_key_verified {
-                    format!("YES (key_id {})", markdown_escape(&op.key_id))
-                } else {
-                    format!("NO ({})", markdown_escape(&op.outcome))
-                }
-            )
-        })
-        .collect();
-    let meaning = if report.operator_key_verified {
-        "The identity text is self-asserted; what is verified is that a trusted operator key signed it."
-    } else {
-        "Self-asserted only: no trusted operator key verified this claim. Do not rely on the name."
-    };
-    (claims.join("<br>"), meaning.to_owned())
-}
-
-/// Capture-level cell for the Markdown checks table.
-fn markdown_capture_cell(report: &BundleVerifyReportV1) -> (String, String) {
-    match report.capture.as_ref() {
-        None => (
-            "FULL (native Akmon capture)".to_owned(),
-            "Recorded by the reference producer with full message content.".to_owned(),
-        ),
-        Some(c) if c.level == "full" => (
-            "FULL (OTEL import)".to_owned(),
-            "The source telemetry included message content.".to_owned(),
-        ),
-        Some(c) if c.level == "structural" => (
-            "STRUCTURAL (metadata only)".to_owned(),
-            "The source telemetry did not capture message content; only structure and metadata are evidenced. This is not a full replay.".to_owned(),
-        ),
-        Some(c) if c.level == "partial" => (
-            "PARTIAL (OTEL import)".to_owned(),
-            "The source telemetry captured message content for only some provider calls; the rest are evidenced by structure and metadata only. This is not full capture and not a full replay.".to_owned(),
-        ),
-        Some(c) => (
-            markdown_escape(&c.level.to_uppercase()),
-            "Unrecognized capture level recorded by the importer.".to_owned(),
-        ),
-    }
-}
-
-/// Renders a plain-language auditor report in Markdown.
-#[must_use]
-pub fn markdown(report: &BundleVerifyReportV1) -> String {
-    let mut md = String::new();
-    let mut line = |s: &str| {
-        md.push_str(s);
-        md.push('\n');
-    };
-    line("# AGEF evidence bundle verification report");
-    line("");
-    let verdict = if report.passed {
-        if report.signature_verified {
-            "PASSED — integrity verified and signature verified"
-        } else {
-            "PASSED — integrity verified (no signature verified)"
-        }
-    } else {
-        "FAILED — do not rely on this bundle"
-    };
-    line(&format!("## VERDICT: {verdict}"));
-    line("");
-    line(&markdown_escape(&headline(report)));
-    line("");
-    line("| Check | Result | What it means |");
-    line("|---|---|---|");
-    line(&format!(
-        "| Integrity (hash chain, objects, head, counts) | {} | {} |",
-        if report.integrity_ok { "OK" } else { "FAILED" },
-        if report.integrity_ok && report.signature_verified {
-            "Every event and object is consistent with the signed session head; nothing was altered, added, or removed since that head was computed and signed."
-        } else if report.integrity_ok {
-            "Every event and object is internally consistent with the session head shown below. Without a verified signature this does not show the contents are unaltered: anyone can edit an unsigned bundle and recompute a consistent head."
-        } else {
-            "The bundle is internally inconsistent: content was altered, added, removed, or corrupted."
-        }
+    push(format!(
+        "redacted objects: {} ({} of them session content; the originals are not in this bundle)",
+        redacted.count, redacted.content_count
     ));
-    let (sig_result, sig_meaning) = markdown_signature_cell(report);
-    line(&format!(
-        "| Head signature | {sig_result} | {sig_meaning} |"
-    ));
-    let (op_result, op_meaning) = markdown_operator_cell(report);
-    line(&format!(
-        "| Operator attestation | {op_result} | {op_meaning} |"
-    ));
-    let (cap_result, cap_meaning) = markdown_capture_cell(report);
-    line(&format!("| Capture level | {cap_result} | {cap_meaning} |"));
-    line("");
-    line("## Session");
-    line("");
-    line(&format!(
-        "- Session ID: {}",
-        markdown_escape(&report.session_id)
-    ));
-    line(&format!(
-        "- Session head ({}): {}",
-        markdown_escape(&report.hash_algorithm),
-        markdown_escape(&report.head)
-    ));
-    match &report.session_window {
-        Some(w) => line(&format!(
-            "- Session window (first to last event timestamp, producer clock): {} to {}",
-            markdown_escape(&w.first_event_at),
-            markdown_escape(&w.last_event_at)
-        )),
-        None => line("- Session window: no events"),
+    for object in redacted.objects.iter().take(MAX_RENDERED_ITEMS) {
+        push(format!("  - {}", redacted_object_line(object)));
     }
-    line(&format!("- Events: {}", report.events_in_bundle));
-    line(&format!("- Objects: {}", report.objects_in_bundle));
-    line(&format!(
-        "- AGEF version: {}",
-        markdown_escape(&report.agef_version)
-    ));
-    let meta = &report.unsigned_metadata;
-    line(&format!(
-        "- Producer (unsigned metadata): {} {}",
-        markdown_escape(&meta.producer_name),
-        markdown_escape(&meta.producer_version)
-    ));
-    line("");
-    line("## Unsigned metadata");
-    line("");
-    line(
-        "The following manifest fields are not covered by any signature; anyone holding the file can edit them. The event timestamps above are the ones covered by integrity.",
-    );
-    line("");
-    line(&format!(
-        "- Declared start (created_at): {}",
-        markdown_escape(&meta.created_at)
-    ));
-    line(&format!(
-        "- Declared end (ended_at): {}",
-        markdown_escape(&meta.ended_at)
-    ));
-    if !report.violations.is_empty() {
-        line("");
-        line("## Violations");
-        line("");
-        for v in &report.violations {
-            line(&format!(
-                "- {}: {}",
-                markdown_escape(&v.category),
-                markdown_escape(&v.message)
-            ));
-        }
+    let more = redacted.count.saturating_sub(MAX_RENDERED_ITEMS as u64);
+    if more > 0 {
+        push(format!("  ({more} more; see --format json)"));
     }
-    if !report.warnings.is_empty() {
-        line("");
-        line("## Warnings");
-        line("");
-        for w in &report.warnings {
-            line(&format!(
-                "- {}: {}",
-                markdown_escape(&w.category),
-                markdown_escape(&w.message)
-            ));
-        }
-    }
-    line("");
-    line("## What this proves");
-    line("");
-    if report.integrity_ok && report.signature_verified {
-        line(
-            "- The events and objects in this bundle are exactly the ones the signed session head commits to: nothing was changed, added, or removed after that head was computed and signed by the trusted key.",
-        );
-    } else if report.integrity_ok {
-        line(&format!(
-            "- The events and objects in this bundle are internally consistent with session head {}. That is all integrity shows on its own: no signature was verified against a trusted key, so anyone could have edited the contents and recomputed a matching head.",
-            markdown_escape(&report.head)
-        ));
-    } else {
-        line(
-            "- Nothing: integrity verification failed, so the contents cannot be tied to the session head.",
-        );
-    }
-    if report.signature_verified {
-        line(
-            "- The holder of the trusted signing key named above signed this session head (and therefore these exact contents).",
-        );
-    }
-    if report.operator_key_verified {
-        line(
-            "- A trusted operator key signed the operator identity claim shown above for this session head.",
-        );
-    }
-    line("");
-    line("## What this does not prove");
-    line("");
-    line(
-        "- When the session happened. Event timestamps come from the producer's own clock; no trusted external timestamp (for example RFC 3161) is attached or checked by this report.",
-    );
-    if !report.signature_verified {
-        line(
-            "- Who produced the bundle. No signature was verified against a trusted key, so anyone could have created or re-created it.",
-        );
-    }
-    line(
-        "- Who a key belongs to. Binding a public key to a person or organization is outside this report.",
-    );
-    line(
-        "- Operator identity. The operator_id, name, role, and organization are self-asserted text; only the key that signed them can be verified.",
-    );
-    match report.capture.as_ref().map(|c| c.level.as_str()) {
-        None | Some("full") => {}
-        Some("partial") => line(
-            "- Everything that was said. Partial capture records message content for only some provider calls; the rest is metadata only. It is not a full replay of the session.",
-        ),
-        Some(_) => line(
-            "- What was said. Structural capture records metadata only, not message content; it is not a full replay of the session.",
-        ),
-    }
-    line(
-        "- That the agent behaved correctly or that any obligation was met. This report covers evidence integrity and provenance only.",
-    );
-    md
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{SignatureReport, UnsignedMetadata};
+    use crate::markdown::{markdown, markdown_escape};
+    use crate::redaction::RedactionSummary;
+    use crate::report::{ActivityWindow, SessionWindow, SignatureReport, UnsignedMetadata};
 
     fn report(passed: bool, signatures: Vec<SignatureReport>) -> BundleVerifyReportV1 {
         let signature_verified = signatures.iter().any(|s| s.outcome == "verified");
@@ -524,12 +442,19 @@ mod tests {
                 producer_version: "v".to_owned(),
             },
             warnings: Vec::new(),
+            violations_total: 0,
+            violations_truncated: false,
+            capture_origin: "native".to_owned(),
+            activity_window: None,
+            redacted_objects: RedactionSummary::default(),
+            completeness_note: crate::report::COMPLETENESS_NOTE.to_owned(),
         }
     }
 
     fn sig(outcome: &str, key_id: &str) -> SignatureReport {
         SignatureReport {
             key_id: key_id.to_owned(),
+            claimed_key_id: key_id.to_owned(),
             scheme: "ed25519".to_owned(),
             outcome: outcome.to_owned(),
         }
@@ -575,7 +500,9 @@ mod tests {
         r.capture = Some(CaptureField {
             level: level.to_owned(),
             source_semconv: "1.37.0".to_owned(),
+            ..CaptureField::default()
         });
+        r.capture_origin = "otel_import".to_owned();
         r
     }
 
@@ -626,5 +553,74 @@ mod tests {
         assert!(md.contains("## VERDICT: PASSED"));
         assert!(md.contains("What this does not prove"));
         assert!(md.contains("Who produced the bundle"));
+    }
+
+    #[test]
+    fn t_import_window_is_not_called_session_window() {
+        let mut r = with_capture(report(true, vec![]), "full");
+        r.session_window = Some(SessionWindow {
+            first_event_at: "2027-01-01T13:31:21Z".to_owned(),
+            last_event_at: "2027-01-01T13:31:22Z".to_owned(),
+        });
+        r.activity_window = Some(ActivityWindow {
+            start: "2025-05-23T11:33:20Z".to_owned(),
+            end: "2025-05-23T11:33:25Z".to_owned(),
+            source: "provider_attempts".to_owned(),
+        });
+        let human = human_lines(&r).join("\n");
+        let md = markdown(&r);
+        for text in [&human, &md] {
+            let lower = text.to_lowercase();
+            assert!(!lower.contains("session window"), "{text}");
+            assert!(
+                lower.contains(
+                    "import window (when the trace was imported, not when the agent ran)"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("2025-05-23T11:33:20Z"), "{text}");
+            assert!(
+                text.contains("as reported by the source telemetry"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_every_report_states_that_completeness_is_unprovable() {
+        let r = report(true, vec![sig("verified", "kid1")]);
+        assert!(human_lines(&r).join("\n").contains("No tool can prove"));
+        assert!(markdown(&r).contains("No tool can prove"));
+    }
+
+    #[test]
+    fn t_signature_cell_matches_the_outcome() {
+        let md = |outcome: &str, integrity_ok: bool| {
+            let mut r = report(integrity_ok, vec![sig(outcome, "kid1")]);
+            r.signature_verified &= integrity_ok;
+            markdown(&r)
+        };
+        let tampered = md("verified", false);
+        assert!(
+            tampered.contains("MATCHES THE DECLARED HEAD ONLY"),
+            "{tampered}"
+        );
+        assert!(!tampered.contains("No trusted public key"), "{tampered}");
+        assert!(
+            !tampered.contains("No signature was verified"),
+            "{tampered}"
+        );
+        let malformed = md("malformed", true);
+        assert!(
+            malformed.contains("| Head signature | MALFORMED |"),
+            "{malformed}"
+        );
+        assert!(!malformed.contains("No trusted public key"), "{malformed}");
+        let scheme = md("unsupported_scheme", true);
+        assert!(
+            scheme.contains("| Head signature | UNSUPPORTED SCHEME |"),
+            "{scheme}"
+        );
+        assert!(!scheme.contains("No trusted public key"), "{scheme}");
     }
 }

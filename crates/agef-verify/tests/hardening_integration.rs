@@ -21,9 +21,16 @@ fn object(byte: u8) -> (Hash, Vec<u8>) {
     (digest_bytes(HashAlgorithm::Sha256, &bytes), bytes)
 }
 
+/// A config object carrying the native capture marker.
+fn native_config_object() -> (Hash, Vec<u8>) {
+    // CBOR: {"akmon_native_config": true}
+    let bytes = [&[0xa1, 0x73][..], b"akmon_native_config", &[0xf5]].concat();
+    (digest_bytes(HashAlgorithm::Sha256, &bytes), bytes)
+}
+
 fn valid_bundle() -> BundleContents {
     let (cwd_hash, cwd_bytes) = object(0x11);
-    let (config_hash, config_bytes) = object(0x12);
+    let (config_hash, config_bytes) = native_config_object();
     let start = Event {
         parents: vec![],
         kind: EventKind::SessionStart {
@@ -453,4 +460,46 @@ fn t_signature_flag_is_false_when_integrity_fails() {
             .any(|s| s["outcome"] == "verified"),
         "{v}"
     );
+}
+
+#[test]
+fn t_unmet_requirement_and_event_cap_are_explained() {
+    let dir = tempdir().expect("tempdir");
+    let bundle = dir.path().join("b.akmon");
+    write_file(&bundle, &valid_bundle());
+    let out = agef_verify()
+        .arg(&bundle)
+        .args(["--require-signature", "--format", "json"])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json_of(&out);
+    assert_eq!(
+        v["violations"][0]["category"],
+        "signature_requirement_unmet"
+    );
+
+    let out = agef_verify()
+        .arg(&bundle)
+        .args(["--max-events", "1", "--format", "json"])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_of(&out)["category"], "too_many_events");
+}
+
+#[test]
+fn t_unrecognized_capture_record_fails_require_capture_full() {
+    let dir = tempdir().expect("tempdir");
+    let bundle = dir.path().join("b.akmon");
+    write_file(&bundle, &bundle_with_config(br#"{"model":"x"}"#));
+    let out = agef_verify()
+        .arg(&bundle)
+        .args(["--require-capture", "full", "--format", "json"])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json_of(&out);
+    assert_eq!(v["capture_origin"], "unknown");
+    assert_eq!(v["violations"][0]["category"], "capture_requirement_unmet");
 }

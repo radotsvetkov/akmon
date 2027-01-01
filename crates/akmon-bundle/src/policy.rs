@@ -1,0 +1,303 @@
+//! Trusted keys, `--require-*` requirements, and the pass/fail decision they add to integrity.
+//!
+//! Every unmet requirement becomes a violation that says what was required and what was found, so a
+//! failing run always explains itself in every output format.
+
+use std::path::{Path, PathBuf};
+
+use crate::capture::{CaptureOrigin, UnknownCapture};
+use crate::redaction::RedactionSummary;
+use crate::report::{ContentFacts, ReportViolation};
+use crate::sanitize::{sanitize_bounded, sanitize_display};
+use crate::signing::{
+    OperatorVerificationReport, SignatureVerificationReport, key_id, parse_public_key_hex,
+};
+
+/// Category of the violation emitted when `--require-capture full` is not satisfied.
+pub const CAPTURE_REQUIREMENT_CATEGORY: &str = "capture_requirement_unmet";
+
+/// Category of the violation emitted when `--require-signature` is not satisfied.
+pub const SIGNATURE_REQUIREMENT_CATEGORY: &str = "signature_requirement_unmet";
+
+/// Category of the violation emitted when `--require-operator` or `--require-operator-key` is not
+/// satisfied.
+pub const OPERATOR_REQUIREMENT_CATEGORY: &str = "operator_requirement_unmet";
+
+/// Category of the violation emitted when a signature names a trusted key but does not validate.
+pub const SIGNATURE_INVALID_CATEGORY: &str = "signature_invalid";
+
+/// Category of the violation emitted when an operator attestation names a trusted key but does not
+/// validate.
+pub const OPERATOR_INVALID_CATEGORY: &str = "operator_attestation_invalid";
+
+/// Most key ids listed in one message.
+const MAX_LISTED_KEY_IDS: usize = 5;
+
+/// Trusted keys and `--require-*` requirements for one verification run, shared by both binaries.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyPolicy {
+    /// Trusted signer public keys (raw 32-byte Ed25519) from `--verify-key`.
+    pub trusted_keys: Vec<Vec<u8>>,
+    /// `--require-signature`.
+    pub require_signature: bool,
+    /// Trusted operator keys: the union of `--operator-key` and `--require-operator-key`.
+    pub operator_trusted_keys: Vec<Vec<u8>>,
+    /// `--require-operator`.
+    pub require_operator: bool,
+    /// `key_id`s from `--require-operator-key` that MUST have a verified attestation.
+    pub required_operator_key_ids: Vec<String>,
+    /// `--require-capture full`.
+    pub require_capture_full: bool,
+}
+
+/// A key file that could not be loaded while building a [`VerifyPolicy`].
+#[derive(Debug, Clone)]
+pub struct PolicyKeyError {
+    /// Stable category: `verify_key_error` or `operator_key_error`.
+    pub category: &'static str,
+    /// Human-readable description.
+    pub message: String,
+}
+
+impl VerifyPolicy {
+    /// Loads every key file named on the command line and records the requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first key file that cannot be read or parsed, with its stable category.
+    pub fn load(
+        verify_keys: &[PathBuf],
+        require_signature: bool,
+        operator_keys: &[PathBuf],
+        require_operator: bool,
+        require_operator_keys: &[PathBuf],
+        require_capture_full: bool,
+    ) -> Result<Self, PolicyKeyError> {
+        let verify_err = |message| PolicyKeyError {
+            category: "verify_key_error",
+            message,
+        };
+        let operator_err = |message| PolicyKeyError {
+            category: "operator_key_error",
+            message,
+        };
+        let mut policy = Self {
+            require_signature,
+            require_operator,
+            require_capture_full,
+            ..Self::default()
+        };
+        for path in verify_keys {
+            policy
+                .trusted_keys
+                .push(load_verify_key(path).map_err(verify_err)?);
+        }
+        for path in operator_keys {
+            policy
+                .operator_trusted_keys
+                .push(load_operator_key(path).map_err(operator_err)?);
+        }
+        // Each --require-operator-key is ALSO trusted for verification, and its key_id is recorded
+        // so we can demand that THAT specific key produced a verified attestation.
+        for path in require_operator_keys {
+            let key = load_operator_key(path).map_err(operator_err)?;
+            policy.required_operator_key_ids.push(key_id(&key));
+            policy.operator_trusted_keys.push(key);
+        }
+        Ok(policy)
+    }
+}
+
+/// Loads a trusted public key (hex file -> raw 32 bytes). `flag` names the CLI flag in errors.
+fn load_public_key_file(key_path: &Path, flag: &str) -> Result<Vec<u8>, String> {
+    std::fs::read_to_string(key_path)
+        .map_err(|err| format!("cannot read {flag} {}: {err}", key_path.display()))
+        .and_then(|hex_str| {
+            parse_public_key_hex(&hex_str)
+                .map_err(|err| format!("{flag} {}: {err}", key_path.display()))
+        })
+}
+
+/// Loads a trusted signer public key (hex file -> raw 32 bytes) for `--verify-key`.
+pub fn load_verify_key(key_path: &Path) -> Result<Vec<u8>, String> {
+    load_public_key_file(key_path, "--verify-key")
+}
+
+/// Loads a trusted operator public key (hex file -> raw 32 bytes) for `--operator-key` /
+/// `--require-operator-key`. Mirrors the `--verify-key` loader's error contract.
+pub fn load_operator_key(key_path: &Path) -> Result<Vec<u8>, String> {
+    load_public_key_file(key_path, "--operator-key")
+}
+
+/// Why `--require-capture full` is not satisfied, or `None` when it is (or was not asked for).
+///
+/// Satisfied only by a recognized native recording or an OTEL import whose `capture_level` is exactly
+/// `"full"`, and only if no content object was replaced by a redaction sentinel. Anything that cannot
+/// be established fails.
+#[must_use]
+pub fn capture_requirement_unmet(
+    require_capture_full: bool,
+    origin: &CaptureOrigin,
+    redactions: &RedactionSummary,
+) -> Option<String> {
+    if !require_capture_full {
+        return None;
+    }
+    let (level, why) = match origin {
+        CaptureOrigin::Native => ("full", ""),
+        CaptureOrigin::OtelImport(info) => (
+            info.capture_level.as_str(),
+            match info.capture_level.as_str() {
+                "structural" => {
+                    "metadata-only OTEL import; source telemetry did not capture message content"
+                }
+                "partial" => {
+                    "partial OTEL import; the source telemetry captured message content for only some provider calls"
+                }
+                _ => "unrecognized OTEL capture level; message content capture is not established",
+            },
+        ),
+        CaptureOrigin::Unknown(UnknownCapture::Redacted) => (
+            "unknown (redacted)",
+            "the object that recorded how the session was captured was redacted",
+        ),
+        CaptureOrigin::Unknown(UnknownCapture::Missing) => (
+            "unknown",
+            "the bundle holds no session config object to establish it",
+        ),
+        CaptureOrigin::Unknown(UnknownCapture::Unrecognized) => (
+            "unknown",
+            "the session config object is neither a native Akmon recording nor an OTEL import",
+        ),
+    };
+    if level != "full" {
+        return Some(format!(
+            "--require-capture full: session capture level is '{}', not 'full' ({why})",
+            sanitize_bounded(level, 80)
+        ));
+    }
+    (redactions.content_count > 0).then(|| {
+        format!(
+            "--require-capture full: {} content object(s) were replaced by redaction sentinels, so the original content is not in the bundle",
+            redactions.content_count
+        )
+    })
+}
+
+/// Up to [`MAX_LISTED_KEY_IDS`] key ids, escaped, for an error message.
+fn key_id_list<'a>(ids: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let more = ids.len().saturating_sub(MAX_LISTED_KEY_IDS);
+    let mut out = ids
+        .take(MAX_LISTED_KEY_IDS)
+        .map(|id| sanitize_bounded(id, 80))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more > 0 {
+        out.push_str(&format!(" and {more} more"));
+    }
+    out
+}
+
+/// Explains why none of `claimed` entries verified: nothing to check, no key supplied, or no match.
+fn unverified_reason<'a>(
+    claimed: impl ExactSizeIterator<Item = &'a str>,
+    trusted_keys: &[Vec<u8>],
+    nothing: &str,
+    entry: &str,
+    flag: &str,
+) -> String {
+    let count = claimed.len();
+    if count == 0 {
+        return nothing.to_owned();
+    }
+    let claimed = key_id_list(claimed);
+    if trusted_keys.is_empty() {
+        return format!(
+            "the bundle carries {count} {entry}(s) (claimed key_id {claimed}), but no {flag} was given, so none could be checked"
+        );
+    }
+    let supplied: Vec<String> = trusted_keys.iter().map(|k| key_id(k)).collect();
+    format!(
+        "none of the {count} {entry}(s) was verified by a supplied key (claimed key_id {claimed}; supplied key_id {})",
+        key_id_list(supplied.iter().map(String::as_str))
+    )
+}
+
+/// Every reason, other than integrity, for which the bundle does not pass under `policy`.
+///
+/// An invalid signature or attestation under a trusted key always fails; the rest applies only when
+/// the matching `--require-*` flag was given. Together with the integrity result this is the trust
+/// decision itself: a bundle passes when integrity is clean and this list is empty.
+#[must_use]
+pub fn policy_violations(
+    policy: &VerifyPolicy,
+    signatures: &SignatureVerificationReport,
+    operators: &OperatorVerificationReport,
+    facts: &ContentFacts,
+) -> Vec<ReportViolation> {
+    let mut out = Vec::new();
+    if signatures.any_invalid() {
+        out.push(ReportViolation::general(
+            SIGNATURE_INVALID_CATEGORY,
+            "a head signature names a trusted --verify-key but does not validate (tampered head or corrupt signature)".to_owned(),
+        ));
+    }
+    if policy.require_signature && !signatures.any_verified() {
+        let reason = unverified_reason(
+            signatures.checks.iter().map(|c| c.claimed_key_id.as_str()),
+            &policy.trusted_keys,
+            "the bundle is unsigned",
+            "signature",
+            "--verify-key",
+        );
+        out.push(ReportViolation::general(
+            SIGNATURE_REQUIREMENT_CATEGORY,
+            format!("--require-signature: {reason}"),
+        ));
+    }
+
+    if operators.any_invalid() {
+        out.push(ReportViolation::general(
+            OPERATOR_INVALID_CATEGORY,
+            "an operator attestation names a trusted operator key but does not validate (tampered identity or head, or corrupt signature)".to_owned(),
+        ));
+    }
+    let operator_reason = || {
+        unverified_reason(
+            operators.checks.iter().map(|c| c.claimed_key_id.as_str()),
+            &policy.operator_trusted_keys,
+            "the bundle carries no operator attestation",
+            "operator attestation",
+            "--operator-key",
+        )
+    };
+    if policy.require_operator && !operators.any_verified() {
+        out.push(ReportViolation::general(
+            OPERATOR_REQUIREMENT_CATEGORY,
+            format!("--require-operator: {}", operator_reason()),
+        ));
+    }
+    for required in &policy.required_operator_key_ids {
+        if !operators.verified_by(required) {
+            out.push(ReportViolation::general(
+                OPERATOR_REQUIREMENT_CATEGORY,
+                format!(
+                    "--require-operator-key: no attestation was verified by the required key_id {}",
+                    sanitize_display(required)
+                ),
+            ));
+        }
+    }
+
+    if let Some(reason) = capture_requirement_unmet(
+        policy.require_capture_full,
+        &facts.origin,
+        &facts.redactions,
+    ) {
+        out.push(ReportViolation::general(
+            CAPTURE_REQUIREMENT_CATEGORY,
+            reason,
+        ));
+    }
+    out
+}

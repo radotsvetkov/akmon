@@ -422,6 +422,17 @@ async fn t_bundle_export_full_session_via_real_agent_session() {
     for k in expected {
         assert!(kinds.contains(&k), "missing {k} in {kinds:?}");
     }
+
+    // The config object the agent runtime really stores must be recognized as a native recording.
+    let verified = Command::new(akmon_bin_path())
+        .args(["bundle", "verify"])
+        .arg(&out_path)
+        .args(["--require-capture", "full", "--format", "json"])
+        .output()
+        .expect("run verify");
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).expect("json");
+    assert_eq!(verified.status.code(), Some(0), "{report}");
+    assert_eq!(report["capture_origin"], "native");
 }
 
 #[test]

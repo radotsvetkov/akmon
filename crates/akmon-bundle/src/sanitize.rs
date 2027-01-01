@@ -40,6 +40,16 @@ pub fn sanitize_display(value: &str) -> String {
     out
 }
 
+/// [`sanitize_display`] of at most the first `max_chars` characters of `value`; a cut is marked with
+/// a trailing `...`. Keeps one hostile string from dominating a report.
+#[must_use]
+pub fn sanitize_bounded(value: &str, max_chars: usize) -> String {
+    match value.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}...", sanitize_display(&value[..cut])),
+        None => sanitize_display(value),
+    }
+}
+
 /// Unicode format (Cf) and bidi-control code points that can visually reorder or hide text.
 fn is_format_or_bidi(cp: u32) -> bool {
     matches!(
@@ -125,5 +135,12 @@ mod tests {
         assert!(!out.contains('\r'));
         assert!(!out.contains('\u{2028}'));
         assert!(!out.contains('\u{2029}'));
+    }
+
+    #[test]
+    fn t_bounded_cuts_on_character_boundaries() {
+        assert_eq!(sanitize_bounded("åäö", 3), "åäö");
+        assert_eq!(sanitize_bounded("åäöx", 3), "åäö...");
+        assert_eq!(sanitize_bounded("a\nb", 2), "a\\x0a...");
     }
 }

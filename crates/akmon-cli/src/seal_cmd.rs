@@ -30,8 +30,8 @@ use std::process::ExitCode;
 
 use akmon_bundle::report::{ToolErrorV1, VerifyPolicy};
 use akmon_bundle::{
-    DEFAULT_MAX_BUNDLE_DECODED_BYTES, OperatorIdentity, WriteBundleOptions, key_id,
-    public_key_from_pkcs8, sanitize_display, validate_operator_field, write_bundle,
+    OperatorIdentity, ReadBundleLimits, key_id, omission_lines, public_key_from_pkcs8,
+    sanitize_display, validate_operator_field,
 };
 use akmon_otel::{CaptureLevel, DEFAULT_MAX_TRACE_BYTES, ImportOptions};
 use akmon_query::{default_journal_dir, journal_contains_session};
@@ -42,6 +42,7 @@ use crate::bundle_attest::add_operator_attestation;
 use crate::bundle_cmd::{
     BundleImportFormat, SessionBundle, add_head_signature, assemble_session_bundle,
     bundle_export_output_display, read_and_evaluate_bundle, read_bundle_verified_for_signing,
+    write_bundle_file,
 };
 use crate::bundle_keygen::write_public_key_file;
 use crate::bundle_prove::{plan_openssl_artifacts, proof_file_names};
@@ -123,8 +124,11 @@ pub struct SealReportV1 {
     /// Operator public key as 64 lowercase hex characters, when an attestation was added.
     #[serde(skip_serializing_if = "Option::is_none")]
     operator_public_key: Option<String>,
-    /// Capture level of the sealed session: `full`, `partial`, or `structural`.
+    /// Capture level of the sealed session: `full`, `partial`, `structural`, or `unknown`.
     capture_level: String,
+    /// What the source telemetry or the importer reported leaving out; omitted when nothing was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known_omissions: Vec<String>,
     /// Directory the `prove-openssl` artifacts were written to, when `--proof-dir` was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     proof_dir: Option<String>,
@@ -195,6 +199,7 @@ struct SealOutcome {
     signer: Vec<u8>,
     operator: Option<Vec<u8>>,
     capture_level: String,
+    known_omissions: Vec<String>,
     proof_dir: Option<PathBuf>,
     openssl_commands: Vec<String>,
     imported: bool,
@@ -463,32 +468,6 @@ fn guarded_paths(output: &Path, attesting: bool, proof_dir: Option<&Path>) -> Ve
     paths
 }
 
-/// Writes `contents` as a bundle to `path` (create/truncate).
-fn write_bundle_file(path: &Path, bundle: &SessionBundle) -> Result<(), SealError> {
-    let mut file = std::fs::File::create(path).map_err(|e| {
-        err(
-            "io_error",
-            format!("cannot create temp file {}: {e}", path.display()),
-            3,
-        )
-    })?;
-    write_bundle(
-        &mut file,
-        &bundle.manifest,
-        &bundle.events,
-        &bundle.objects,
-        &WriteBundleOptions::default(),
-    )
-    .map_err(|e| err("bundle_error", format!("bundle write failed: {e}"), 3))?;
-    file.sync_all().map_err(|e| {
-        err(
-            "io_error",
-            format!("cannot flush {}: {e}", path.display()),
-            3,
-        )
-    })
-}
-
 /// Runs the whole seal pipeline. Prints nothing; the caller renders the outcome.
 fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
     // 1. Validate everything that needs no work: input kind, flags, keys, identity, overwrite.
@@ -579,7 +558,12 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
     let tmp_bundle = temp_path_for(&output, "bundle");
     cleanup.track(tmp_bundle.clone());
     let unsigned = assemble_session_bundle(session_id, &journal_dir)?;
-    write_bundle_file(&tmp_bundle, &unsigned)?;
+    write_bundle_file(
+        &tmp_bundle,
+        &unsigned.manifest,
+        &unsigned.events,
+        &unsigned.objects,
+    )?;
     drop(unsigned);
     let contents = read_bundle_verified_for_signing(&tmp_bundle)?;
 
@@ -604,7 +588,12 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
             ),
         )?;
     }
-    write_bundle_file(&tmp_bundle, &sealed)?;
+    write_bundle_file(
+        &tmp_bundle,
+        &sealed.manifest,
+        &sealed.events,
+        &sealed.objects,
+    )?;
 
     // 6. Write the public key file(s) exactly as `bundle keygen --public-out` does.
     let signer_hex = hex::encode(&signer.public_key);
@@ -645,12 +634,8 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
         false,
     )
     .map_err(|e| err(e.category, e.message, 3))?;
-    let report = read_and_evaluate_bundle(
-        &tmp_bundle,
-        false,
-        DEFAULT_MAX_BUNDLE_DECODED_BYTES,
-        &policy,
-    )?;
+    let report =
+        read_and_evaluate_bundle(&tmp_bundle, false, &ReadBundleLimits::default(), &policy)?;
     if !report.passed {
         let detail = report
             .violations
@@ -666,6 +651,8 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
             1,
         ));
     }
+    let known_omissions = omission_lines(&report);
+    // No capture field means a recognized native recording, which stores full content.
     let capture_level = report.capture.as_ref().map_or_else(
         || CaptureLevel::Full.as_str().to_owned(),
         |c| c.level.clone(),
@@ -745,6 +732,7 @@ fn seal(args: &SealArgs) -> Result<SealOutcome, SealError> {
         signer: signer.public_key,
         operator: operator.map(|op| op.public_key),
         capture_level,
+        known_omissions,
         proof_dir: args.proof_dir.clone(),
         openssl_commands,
         imported,
@@ -784,7 +772,10 @@ fn print_human(outcome: &SealOutcome, verify: &str) {
             "existing journal session"
         }
     );
-    eprintln!("  capture level: {}", outcome.capture_level);
+    eprintln!(
+        "  capture level: {}",
+        sanitize_display(&outcome.capture_level)
+    );
     match outcome.capture_level.as_str() {
         "structural" => eprintln!(
             "    note: metadata only; message content was NOT captured by the source telemetry"
@@ -792,7 +783,16 @@ fn print_human(outcome: &SealOutcome, verify: &str) {
         "partial" => {
             eprintln!("    note: some calls carry only metadata; content partially captured")
         }
+        "unknown" => eprintln!(
+            "    note: the session config object records no recognized capture level; verification with --require-capture full will fail"
+        ),
         _ => {}
+    }
+    if !outcome.known_omissions.is_empty() {
+        eprintln!("  known omissions (reported by the source telemetry or the importer):");
+        for line in &outcome.known_omissions {
+            eprintln!("    - {line}");
+        }
     }
     eprintln!("  integrity: OK | signature: verified | self-verify: passed");
     eprintln!("  signer key_id: {}", key_id(&outcome.signer));
@@ -855,6 +855,7 @@ pub fn run_seal(args: &SealArgs) -> ExitCode {
             signer_key_id: key_id(&outcome.signer),
             operator_public_key: outcome.operator.as_ref().map(hex::encode),
             capture_level: outcome.capture_level.clone(),
+            known_omissions: outcome.known_omissions.clone(),
             proof_dir: outcome
                 .proof_dir
                 .as_ref()

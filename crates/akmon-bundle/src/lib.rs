@@ -7,15 +7,19 @@
 //! - `tar.zst` bundle read/write helpers.
 //! - store-independent bundle integrity verification (see [`verify`]).
 //! - optional Ed25519 detached session signatures (see [`signing`]; AGEF v0.1.2).
-//! - the shared verification report and policy (see [`report`]) and its human/Markdown
-//!   renderings (see [`render`]), with terminal-safe escaping of manifest strings (see [`sanitize`]).
+//! - the shared verification report (see [`report`]), its pass/fail requirements (see [`policy`]),
+//!   and its human and Markdown renderings (see [`render`] and [`mod@markdown`]), with terminal-safe escaping of manifest strings (see [`sanitize`]).
 
 pub mod archive;
 pub mod capture;
 pub mod error;
 pub mod events;
+pub mod import_facts;
 pub mod manifest;
+pub mod markdown;
 pub mod objects;
+pub mod policy;
+pub mod redaction;
 pub mod render;
 pub mod report;
 pub mod sanitize;
@@ -29,25 +33,38 @@ pub use archive::{
     ReadBundleOptions, WriteBundleOptions, parse_algorithm, read_bundle, read_bundle_limited,
     read_bundle_with_limits, read_verified_bundle, write_bundle,
 };
-pub use capture::{OtelCaptureInfo, otel_capture_info};
+pub use capture::{
+    CaptureOrigin, NATIVE_CONFIG_MARKER, OtelCaptureInfo, UnknownCapture, capture_origin,
+    is_native_config, otel_capture_info,
+};
 pub use error::BundleError;
 pub use events::{DEFAULT_MAX_EVENT_FRAME_LEN, EventsReader, EventsWriter};
+pub use import_facts::{DroppedCounts, ImportFacts, RecordedCall, SkippedOperation};
 pub use manifest::{Manifest, ManifestSignature, OperatorAttestation, Producer, SessionMetadata};
+pub use markdown::{markdown, markdown_escape};
 pub use objects::object_filename;
+pub use policy::{
+    CAPTURE_REQUIREMENT_CATEGORY, OPERATOR_INVALID_CATEGORY, OPERATOR_REQUIREMENT_CATEGORY,
+    PolicyKeyError, SIGNATURE_INVALID_CATEGORY, SIGNATURE_REQUIREMENT_CATEGORY, VerifyPolicy,
+    capture_requirement_unmet, load_operator_key, load_verify_key, policy_violations,
+};
+pub use redaction::{
+    RedactedObject, RedactedRole, RedactionSummary, SentinelStatus, scan_redactions,
+    sentinel_status,
+};
 pub use render::{
-    capture_human_line, capture_human_suffix, headline, human_lines, markdown, markdown_escape,
+    capture_human_line, capture_human_suffix, headline, human_lines, omission_lines,
     print_operator_human_block,
 };
 pub use report::{
-    BundleVerifyReportV1, CAPTURE_REQUIREMENT_CATEGORY, CREATED_AT_MISMATCH_CATEGORY, CaptureField,
-    ENDED_AT_MISMATCH_CATEGORY, OperatorReport, PolicyKeyError, ReportViolation, SessionWindow,
-    SignatureReport, ToolErrorV1, UnsignedMetadata, VerifyPolicy, build_verify_report,
-    bundle_read_error_category, bundle_read_exit_code, capture_requirement_unmet,
-    compute_passed_and_violations, evaluate_bundle, load_operator_key, load_verify_key,
-    metadata_warnings, operator_outcome_str, operator_reports, operator_requirements_ok,
+    ActivityWindow, BundleVerifyReportV1, COMPLETENESS_NOTE, CREATED_AT_MISMATCH_CATEGORY,
+    CaptureField, CheckResults, ContentFacts, ENDED_AT_MISMATCH_CATEGORY, OperatorReport,
+    ReportViolation, SessionWindow, SignatureReport, ToolErrorV1, UnsignedMetadata,
+    build_verify_report, bundle_read_error_category, bundle_read_exit_code, evaluate_bundle,
+    integrity_failure_report, metadata_warnings, operator_outcome_str, operator_reports,
     report_violations, sanitize_operator_field, signature_outcome_str, signature_reports,
 };
-pub use sanitize::sanitize_display;
+pub use sanitize::{sanitize_bounded, sanitize_display};
 pub use sentinel::{
     SentinelMarker, SentinelParseError, is_sentinel, sentinel_from_original,
     sentinel_to_canonical_cbor, try_parse_sentinel,
