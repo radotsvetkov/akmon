@@ -17,6 +17,7 @@
 //! - [`fsm`] — agent state machine types and transition validation
 //! - [`mcp`] — MCP server configuration
 //! - [`net`] — URL host extraction for policy and URL redaction for records
+//! - [`terminal`] — escaping of untrusted text for terminal display
 //! - [`timestamp`] — UTC timestamps with a fixed text form
 
 #![warn(missing_docs)]
@@ -38,6 +39,7 @@ pub mod reliability;
 pub mod replay;
 pub mod sandbox;
 pub mod secret;
+pub mod terminal;
 pub mod text;
 pub mod timestamp;
 
@@ -61,7 +63,8 @@ pub use evidence::{
     validate_evidence_artifact, validate_evidence_json, write_evidence_json,
 };
 pub use fsm::{
-    AgentConfig, AgentError, AgentEvent, AgentState, check_iteration_limit, validate_transition,
+    AgentConfig, AgentError, AgentEvent, AgentState, ConfirmationRequest, check_iteration_limit,
+    validate_transition,
 };
 pub use lang_profile::{
     ArchitecturePattern, DataTool, Database, DatabaseAbstraction, Framework, FrameworkProfile,
@@ -85,6 +88,7 @@ pub use policy_profiles::{
 };
 pub use sandbox::{Sandbox, SandboxError};
 pub use secret::Secret;
+pub use terminal::{escape_inline, escape_text, is_unsafe_in_terminal};
 pub use text::{truncate_at_char_boundary, truncate_string_at_char_boundary};
 pub use timestamp::{TimestampError, UtcTimestamp};
 

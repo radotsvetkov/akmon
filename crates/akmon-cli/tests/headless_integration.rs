@@ -656,3 +656,60 @@ fn a_headless_run_stores_its_start_time_with_a_numeric_offset() {
         assert!(value.ends_with("+00:00"), "{file:?}: {value}");
     }
 }
+
+/// Model text must not be able to repaint the terminal, while the record keeps what it sent.
+#[test]
+fn terminal_output_is_escaped_and_the_record_is_not() {
+    const ANSWER: &str = "ok\u{1b}[2K\r\u{202e}fake";
+    const PATH: &str = "evil\u{1b}[2K\r.txt";
+    let replies = || {
+        vec![
+            Reply::Tool(
+                "write_file",
+                json!({ "path": PATH, "content": "a\u{1b}[8mb\n" }),
+                10,
+                2,
+            ),
+            Reply::Text(ANSWER, 20, 3),
+        ]
+    };
+    let env = Env::new();
+    let out = env.run(&mock_provider(replies()), &["--yes", "--task", "write"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("ok\\x1b[2K\\x0d\\u{202e}fake"),
+        "{stdout:?}"
+    );
+    assert!(stderr.contains("Path: evil\\x1b[2K\\x0d.txt"), "{stderr:?}");
+    assert!(stderr.contains("a\\x1b[8mb"), "{stderr:?}");
+    for text in [&stdout, &stderr] {
+        assert!(!text.contains(['\r', '\u{202e}']), "{text:?}");
+        assert!(!text.contains("\u{1b}[2K") && !text.contains("\u{1b}[8m"));
+    }
+
+    let args = ["--yes", "--output", "json", "--task", "write"];
+    let report = stdout_report(&env.run(&mock_provider(replies()), &args));
+    let request = report["unattended_denials"][0]["request"].as_str();
+    assert!(request.is_some_and(|r| r.contains(PATH)), "{report}");
+    let id = report["session_id"].as_str().expect("session id");
+    let dir = env.home.path().join("state/akmon/journal");
+    let journal = open_journal_read_only(&dir, id.parse().expect("uuid")).expect("journal");
+    let history = journal
+        .graph
+        .lock()
+        .expect("graph")
+        .history()
+        .expect("history");
+    let answer = history
+        .iter()
+        .rev()
+        .find_map(|(_, e)| match &e.kind {
+            EventKind::AssistantTurn { message_hash, .. } => Some(message_hash),
+            _ => None,
+        })
+        .expect("answer");
+    let recorded = journal.store.get(answer).expect("store").expect("object");
+    let recorded = String::from_utf8_lossy(&recorded).into_owned();
+    assert!(recorded.contains(ANSWER), "{recorded:?}");
+}

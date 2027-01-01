@@ -769,12 +769,13 @@ fn tui_message_export_md(m: &crate::message::TuiMessage) -> Option<String> {
             ))
         }
         TuiMessage::Confirmation {
-            description,
+            request,
             answered,
             answer,
             ..
         } => Some(format!(
-            "## Permission prompt\n\n{description}\n\n_(answered={answered}, allow={answer:?})_\n"
+            "## Permission prompt\n\n{}\n\n_(answered={answered}, allow={answer:?})_\n",
+            request.description()
         )),
         TuiMessage::SystemInfo { content } => Some(format!("### System\n\n{content}\n")),
         TuiMessage::Error { content } => Some(format!("### Error\n\n{content}\n")),

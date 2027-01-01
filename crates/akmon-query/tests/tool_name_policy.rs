@@ -285,12 +285,45 @@ async fn memory_write_target_child() {
         .events
         .iter()
         .find_map(|e| match e {
-            AgentEvent::ConfirmationRequired { description, .. } => Some(description.clone()),
+            AgentEvent::ConfirmationRequired { request, .. } => Some(request.description()),
             _ => None,
         })
         .expect("confirmation");
     assert!(
         shown.contains(&written[0].display().to_string()),
         "{shown} vs {written:?}"
+    );
+}
+
+/// The provider layer marks arguments that were not valid JSON. They must not reach a tool as if
+/// the model had sent an object, nor ask the user to approve anything.
+#[tokio::test]
+async fn a_call_with_invalid_json_arguments_does_not_run() {
+    let root = tempfile::tempdir().unwrap();
+    let ran = Arc::new(AtomicBool::new(false));
+    let raw = r#"{"path":"src/z.txt","content":"trunc"#;
+    let arguments = json!({ "akmon_invalid_json_arguments": raw });
+    assert_eq!(akmon_models::invalid_tool_arguments(&arguments), Some(raw));
+    let out = run(
+        Box::new(Undeclared {
+            name: "custom",
+            ran: Arc::clone(&ran),
+        }),
+        "custom",
+        arguments,
+        PolicyEngineMode::Interactive,
+        root.path(),
+        Some(PolicyVerdict::Allow),
+    )
+    .await;
+    assert!(!ran.load(Ordering::SeqCst));
+    assert!(
+        out.events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallCompleted { success: false, message, .. }
+                if message.contains("not valid JSON") && message.contains("did not run")
+        )),
+        "{:?}",
+        out.events
     );
 }

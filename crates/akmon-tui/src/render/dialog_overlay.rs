@@ -5,6 +5,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
+use akmon_core::{ConfirmationRequest, escape_inline, escape_text};
+
+use super::wrap::{expand_tabs, hard_wrap};
 use crate::layout::centered_rect;
 use crate::state::{ConfirmChoice, ConfirmationDialog, OperationType};
 
@@ -13,10 +16,21 @@ const RED: ratatui::style::Color = ratatui::style::Color::Rgb(244, 71, 71);
 const GREY: ratatui::style::Color = ratatui::style::Color::Rgb(204, 204, 204);
 const AMBER: ratatui::style::Color = ratatui::style::Color::Rgb(245, 158, 11);
 
-/// First whitespace-delimited token for shell prefix rules (`python a.py` → `python`, `npm run dev` → `npm`).
+/// Longest prefix that the prefix choice can show in full.
+const MAX_PREFIX_CHARS: usize = 30;
+
+/// First word of `command`, for the choice to allow every command that starts with it
+/// (`npm run dev` → `npm`).
+///
+/// [`None`] when there is no such word, or it cannot be shown exactly as it is: the user must be
+/// able to read what the choice allows.
 #[must_use]
-pub fn shell_prefix_hint(cmd: &str) -> String {
-    cmd.split_whitespace().next().unwrap_or("").to_string()
+pub fn shell_prefix_hint(command: &str) -> Option<String> {
+    command
+        .split_whitespace()
+        .next()
+        .filter(|word| word.chars().count() <= MAX_PREFIX_CHARS && escape_inline(word) == *word)
+        .map(str::to_owned)
 }
 
 /// Centered modal for `ask_followup`: question text + optional suggestions + live draft preview.
@@ -46,16 +60,18 @@ pub fn render_question_overlay(
             Style::default().fg(GREY),
         )),
         Line::from(""),
-        Line::from(Span::styled(
-            question.to_string(),
-            Style::default().fg(GREY),
-        )),
     ];
+    for line in escape_text(question).lines() {
+        lines.push(Line::from(Span::styled(
+            expand_tabs(line),
+            Style::default().fg(GREY),
+        )));
+    }
     if !suggestions.is_empty() {
         lines.push(Line::from(""));
         for (i, s) in suggestions.iter().take(6).enumerate() {
             lines.push(Line::from(Span::styled(
-                format!("  {}. {s}", i + 1),
+                format!("  {}. {}", i + 1, escape_inline(s)),
                 Style::default().fg(GREY),
             )));
         }
@@ -77,15 +93,72 @@ pub fn render_question_overlay(
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+/// Rows of a permission window: what is to be approved scrolls, the choices stay in place.
+struct DialogRows {
+    body: Vec<Line<'static>>,
+    footer: Vec<Line<'static>>,
+    /// Body rows that fit at once.
+    body_height: usize,
+}
+
+impl DialogRows {
+    /// Body rows to keep when there is not room for everything.
+    const MIN_BODY: usize = 2;
+
+    fn new(inner: Rect, dlg: &ConfirmationDialog) -> Self {
+        let body = body_lines(dlg, usize::from(inner.width.max(1)));
+        // One row between body and footer tells how much of the body is out of view.
+        let free = usize::from(inner.height).saturating_sub(1);
+        let room = free.saturating_sub(Self::MIN_BODY.min(body.len()));
+        let mut footer = choice_lines(dlg);
+        if footer.len() <= room {
+            footer.extend(hint_lines());
+            footer.truncate(room);
+        } else {
+            footer = vec![compact_choices(dlg)];
+        }
+        let body_height = free.saturating_sub(footer.len());
+        Self {
+            body,
+            footer,
+            body_height,
+        }
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.body.len().saturating_sub(self.body_height)
+    }
+}
+
+fn dialog_rect(viewport: Rect) -> Rect {
+    // Small terminals have no rows to spare for a margin.
+    let margin = if viewport.height >= 24 { 4 } else { 0 };
+    let width = viewport.width.saturating_sub(4).max(44);
+    centered_rect(viewport, width, viewport.height.saturating_sub(margin))
+}
+
+/// Largest useful [`ConfirmationDialog::scroll_offset`] for a dialog drawn in `viewport`, and the
+/// rows that one page moves.
+#[must_use]
+pub fn confirmation_scroll_limits(viewport: Rect, dlg: &ConfirmationDialog) -> (u16, u16) {
+    let inner = Block::default()
+        .borders(Borders::ALL)
+        .inner(dialog_rect(viewport));
+    let rows = DialogRows::new(inner, dlg);
+    let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    (clamp(rows.max_scroll()), clamp(rows.body_height.max(1)))
+}
+
 /// Draws the centered permission window inside `viewport` bounds (choices + Enter to confirm).
+///
+/// The command, path or URL is always shown in full: long text wraps, and when it does not fit, a
+/// notice says how many rows are out of view.
 pub fn render_confirmation_overlay(
     f: &mut ratatui::Frame<'_>,
     viewport: Rect,
     dlg: &ConfirmationDialog,
 ) {
-    let modal_w = viewport.width.saturating_sub(4).max(44);
-    let modal_h = viewport.height.saturating_sub(4).max(12);
-    let r = centered_rect(viewport, modal_w, modal_h);
+    let r = dialog_rect(viewport);
     f.render_widget(Clear, r);
     let title = dlg.title.as_str();
     let block = Block::default()
@@ -97,155 +170,164 @@ pub fn render_confirmation_overlay(
         ));
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let mut lines: Vec<Line<'static>> = vec![
+
+    let rows = DialogRows::new(inner, dlg);
+    let top = usize::from(dlg.scroll_offset).min(rows.max_scroll());
+    let end = (top + rows.body_height).min(rows.body.len());
+    let mut lines = rows.body[top..end].to_vec();
+    lines.push(if rows.max_scroll() == 0 {
+        Line::from("")
+    } else {
+        let hidden = rows.body.len() - (end - top);
         Line::from(Span::styled(
-            "The assistant needs your approval for:",
-            Style::default().fg(GREY),
-        )),
-        Line::from(""),
-    ];
-    lines.extend(operation_lines(&dlg.operation));
-    if let Some(diff) = &dlg.diff_or_preview {
-        lines.push(Line::from(""));
-        let skip = dlg.scroll_offset as usize;
-        for (_i, dl) in diff.lines().enumerate().skip(skip).take(8) {
-            let st = if dl.starts_with('+') && !dl.starts_with("+++") {
-                Style::default().fg(GREEN)
-            } else if dl.starts_with('-') && !dl.starts_with("---") {
-                Style::default().fg(RED)
-            } else if dl.starts_with("@@") {
-                Style::default().fg(ratatui::style::Color::DarkGray)
-            } else {
-                Style::default().fg(GREY)
-            };
-            lines.push(Line::from(Span::styled(dl.to_string(), st)));
-        }
-    }
-    lines.push(Line::from(""));
-    match &dlg.operation {
-        OperationType::WriteFile { .. } | OperationType::EditFile { .. } => {
-            lines.push(choice_line(
-                " [y] Allow once ",
-                ConfirmChoice::Allow,
-                dlg.selected_option,
-            ));
-            lines.push(choice_line(
-                " [s] Remember for session (auto-approve same file path) ",
-                ConfirmChoice::AllowAlways,
-                dlg.selected_option,
-            ));
-            if dlg.broad_choice_enabled {
-                lines.push(choice_line(
-                    " [p] Allow all file writes this session ",
-                    ConfirmChoice::AllowBroad,
-                    dlg.selected_option,
-                ));
-            }
-            lines.push(choice_line(
-                " [n] Deny ",
-                ConfirmChoice::Deny,
-                dlg.selected_option,
-            ));
-        }
-        OperationType::RunShell { command } => {
-            let pfx = shell_prefix_hint(command);
-            lines.push(choice_line(
-                " [y] Allow once ",
-                ConfirmChoice::Allow,
-                dlg.selected_option,
-            ));
-            lines.push(choice_line(
-                " [s] Remember for session (this exact shell command only) ",
-                ConfirmChoice::AllowAlways,
-                dlg.selected_option,
-            ));
-            if dlg.broad_choice_enabled {
-                let lbl = format!(" [r] Allow commands starting with `{pfx}` this session ");
-                lines.push(choice_line(
-                    lbl.as_str(),
-                    ConfirmChoice::AllowBroad,
-                    dlg.selected_option,
-                ));
-            }
-            lines.push(choice_line(
-                " [n] Deny ",
-                ConfirmChoice::Deny,
-                dlg.selected_option,
-            ));
-        }
-        _ => {
-            lines.push(choice_line(
-                " [y] Allow once ",
-                ConfirmChoice::Allow,
-                dlg.selected_option,
-            ));
-            lines.push(choice_line(
-                " [s] Remember for session (same request shape as this) ",
-                ConfirmChoice::AllowAlways,
-                dlg.selected_option,
-            ));
-            if dlg.broad_choice_enabled {
-                lines.push(choice_line(
-                    dlg.broad_choice_label.as_str(),
-                    ConfirmChoice::AllowBroad,
-                    dlg.selected_option,
-                ));
-            }
-            lines.push(choice_line(
-                " [n] Deny ",
-                ConfirmChoice::Deny,
-                dlg.selected_option,
-            ));
-        }
-    }
-    lines.push(Line::from(Span::styled(
-        "  Tab / Shift+Tab · ← / → — move focus    PgUp / PgDn — scroll diff",
-        Style::default().fg(ratatui::style::Color::DarkGray),
-    )));
-    lines.push(Line::from(Span::styled(
-        "  Enter confirms · [s] stores one exact permission for the rest of this session",
-        Style::default().fg(ratatui::style::Color::DarkGray),
-    )));
-    lines.push(Line::from(Span::styled(
-        "  1/y once · 2/s remember · p/r broad (when shown) · Esc or n deny",
-        Style::default().fg(ratatui::style::Color::DarkGray),
-    )));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            format!(
+                "-- {hidden} more rows, showing {}-{end} of {}: PgUp / PgDn --",
+                top + 1,
+                rows.body.len()
+            ),
+            Style::default().fg(RED).add_modifier(Modifier::BOLD),
+        ))
+    });
+    lines.extend(rows.footer);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn operation_lines(op: &OperationType) -> Vec<Line<'static>> {
-    match op {
-        OperationType::WriteFile { path, .. } | OperationType::EditFile { path, .. } => vec![
-            Line::from(Span::styled(
-                "File change",
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(path.clone(), Style::default().fg(GREY))),
-        ],
-        OperationType::RunShell { command } => vec![
-            Line::from(Span::styled(
-                "Shell command",
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                command.clone(),
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-            )),
-        ],
-        OperationType::WebFetch { url } => vec![
-            Line::from(Span::styled(
-                "Network fetch",
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(url.clone(), Style::default().fg(GREY))),
-        ],
-        OperationType::GitCommit { message, .. } => {
-            vec![Line::from("GitCommit"), Line::from(message.clone())]
+fn choice_lines(dlg: &ConfirmationDialog) -> Vec<Line<'static>> {
+    let (remember, broad) = match &dlg.operation {
+        OperationType::WriteFile { .. } | OperationType::EditFile { .. } => (
+            " [s] Remember for session (auto-approve same file path) ",
+            " [p] Allow all file writes this session ".to_owned(),
+        ),
+        OperationType::RunShell { command, .. } => (
+            " [s] Remember for session (this exact shell command only) ",
+            format!(
+                " [r] Allow commands starting with `{}` this session ",
+                shell_prefix_hint(command).unwrap_or_default()
+            ),
+        ),
+        _ => (
+            " [s] Remember for session (same request shape as this) ",
+            dlg.broad_choice_label.clone(),
+        ),
+    };
+    let mut choices = vec![
+        (" [y] Allow once ", ConfirmChoice::Allow),
+        (remember, ConfirmChoice::AllowAlways),
+    ];
+    if dlg.broad_choice_enabled {
+        choices.push((broad.as_str(), ConfirmChoice::AllowBroad));
+    }
+    choices.push((" [n] Deny ", ConfirmChoice::Deny));
+    choices
+        .into_iter()
+        .map(|(label, choice)| choice_line(label, choice, dlg.selected_option))
+        .collect()
+}
+
+/// The choices on one row, for windows too small to list them.
+fn compact_choices(dlg: &ConfirmationDialog) -> Line<'static> {
+    let broad = match &dlg.operation {
+        OperationType::RunShell { .. } => "[r] Prefix",
+        _ => "[p] All writes",
+    };
+    let choices = [
+        ("[y] Once", ConfirmChoice::Allow),
+        ("[s] Session", ConfirmChoice::AllowAlways),
+        (broad, ConfirmChoice::AllowBroad),
+        ("[n] Deny", ConfirmChoice::Deny),
+    ];
+    let mut spans = Vec::new();
+    for (label, choice) in choices {
+        if choice == ConfirmChoice::AllowBroad && !dlg.broad_choice_enabled {
+            continue;
         }
+        let style = if choice == dlg.selected_option {
+            Style::default().fg(AMBER).add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().fg(GREY)
+        };
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw("  "));
+    }
+    Line::from(spans)
+}
+
+fn hint_lines() -> Vec<Line<'static>> {
+    [
+        "  Tab / Shift+Tab · ← / → — move focus    PgUp / PgDn / ↑ / ↓ — scroll",
+        "  Enter confirms · [s] stores one exact permission for the rest of this session",
+        "  1/y once · 2/s remember · p/r broad (when shown) · Esc or n deny",
+    ]
+    .into_iter()
+    .map(|hint| {
+        Line::from(Span::styled(
+            hint,
+            Style::default().fg(ratatui::style::Color::DarkGray),
+        ))
+    })
+    .collect()
+}
+
+/// What is to be approved, and its diff, in rows of at most `width` columns.
+fn body_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
+    let grey = Style::default().fg(GREY);
+    let amber = Style::default().fg(AMBER).add_modifier(Modifier::BOLD);
+    let red = Style::default().fg(RED).add_modifier(Modifier::BOLD);
+    let mut lines = Vec::new();
+    let mut push = |text: &str, style: Style| {
+        for row in hard_wrap(&expand_tabs(text), width) {
+            lines.push(Line::from(Span::styled(row, style)));
+        }
+    };
+
+    // The label shares a row with the text, so that the first row already shows the request.
+    let mut field = |label: &str, value: &str, style: Style| {
+        let shown = escape_inline(value);
+        push(&format!("{label}: {shown}"), style);
+        if shown != value {
+            push(ConfirmationRequest::HIDDEN_CHARACTERS_WARNING, red);
+        }
+    };
+    match &dlg.operation {
+        OperationType::WriteFile { path, .. } | OperationType::EditFile { path, .. } => {
+            if path.trim().is_empty() {
+                field("File change", "(the tool call names no readable path)", red);
+            } else {
+                field("File change", path, grey);
+            }
+        }
+        OperationType::RunShell { command, cwd } => {
+            if command.trim().is_empty() {
+                field("Shell command", "(unknown: the request names none)", red);
+            } else {
+                field("Shell command", command, amber);
+            }
+            field("Working directory", cwd, grey);
+        }
+        OperationType::WebFetch { url } => field("Network fetch", url, grey),
+        OperationType::GitCommit { message, .. } => field("Git commit", message, grey),
         OperationType::Generic { description } => {
-            vec![Line::from(Span::raw(description.clone()))]
+            for line in escape_text(description).lines() {
+                push(line, grey);
+            }
         }
     }
+    if let Some(diff) = &dlg.diff_or_preview {
+        push("", grey);
+        for line in escape_text(diff).lines() {
+            let color = if line.starts_with('+') && !line.starts_with("+++") {
+                GREEN
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                RED
+            } else if line.starts_with("@@") {
+                ratatui::style::Color::DarkGray
+            } else {
+                GREY
+            };
+            push(line, Style::default().fg(color));
+        }
+    }
+    lines
 }
 
 fn choice_line(label: &str, me: ConfirmChoice, sel: ConfirmChoice) -> Line<'static> {
@@ -262,60 +344,34 @@ fn choice_line(label: &str, me: ConfirmChoice, sel: ConfirmChoice) -> Line<'stat
     ])
 }
 
-fn path_from_file_change_description(description: &str) -> Option<String> {
-    description.lines().find_map(|l| {
-        let t = l.trim();
-        t.strip_prefix("Path:")
-            .map(str::trim)
-            .map(|s| s.to_string())
-    })
-}
-
-/// Parses [`crate::message::TuiMessage::Confirmation`] into dialog state.
-pub fn dialog_from_confirmation(description: &str, diff: Option<&str>) -> ConfirmationDialog {
+/// Builds the dialog for a [`crate::message::TuiMessage::Confirmation`].
+pub fn dialog_from_confirmation(
+    request: &ConfirmationRequest,
+    diff: Option<&str>,
+) -> ConfirmationDialog {
     let diff_owned = diff.map(ToString::to_string);
-    let op = if description.contains("Shell command requires confirmation") {
-        let cmd = description
-            .lines()
-            .find(|l| l.contains("Proposed command:"))
-            .and_then(|l| l.split("Proposed command:").nth(1))
-            .map(str::trim)
-            .unwrap_or("command")
-            .to_string();
-        OperationType::RunShell { command: cmd }
-    } else if description.contains("Network fetch requires confirmation") {
-        let url = description
-            .lines()
-            .find(|l| l.contains("URL:"))
-            .and_then(|l| l.split("URL:").nth(1))
-            .map(str::trim)
-            .unwrap_or("(unknown URL)")
-            .to_string();
-        OperationType::WebFetch { url }
-    } else if description.contains("File change requires confirmation") {
-        let path = path_from_file_change_description(description).unwrap_or_else(|| "file".into());
-        OperationType::WriteFile {
-            path,
+    let op = match request {
+        ConfirmationRequest::Shell { command, cwd } => OperationType::RunShell {
+            command: command.clone(),
+            cwd: cwd.clone(),
+        },
+        ConfirmationRequest::NetworkFetch { url } => OperationType::WebFetch { url: url.clone() },
+        ConfirmationRequest::FileChange { path } => OperationType::WriteFile {
+            path: path.clone(),
             diff: diff_owned.clone().unwrap_or_default(),
-        }
-    } else if let Some(rest) = description.strip_prefix("Path:") {
-        OperationType::WriteFile {
-            path: rest.trim().to_string(),
-            diff: diff_owned.clone().unwrap_or_default(),
-        }
-    } else {
-        OperationType::Generic {
-            description: description.to_string(),
-        }
+        },
+        ConfirmationRequest::Other { description } => OperationType::Generic {
+            description: description.clone(),
+        },
     };
     let (broad_choice_enabled, broad_choice_label) = match &op {
         OperationType::WriteFile { .. } | OperationType::EditFile { .. } => {
             (true, " Allow all writes this session ".to_string())
         }
-        OperationType::RunShell { command } => {
-            let p = shell_prefix_hint(command);
-            (true, format!(" Allow shell prefix `{p}` this session "))
-        }
+        OperationType::RunShell { command, .. } => match shell_prefix_hint(command) {
+            Some(p) => (true, format!(" Allow shell prefix `{p}` this session ")),
+            None => (false, String::new()),
+        },
         _ => (false, String::new()),
     };
     ConfirmationDialog {
@@ -332,25 +388,123 @@ pub fn dialog_from_confirmation(description: &str, diff: Option<&str>) -> Confir
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::OperationType;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
-    #[test]
-    fn dialog_parses_file_change_policy_description() {
-        let desc = "File change requires confirmation.\n  Path: src/main.rs";
-        let dlg = dialog_from_confirmation(desc, None);
-        match dlg.operation {
-            OperationType::WriteFile { path, .. } => assert_eq!(path, "src/main.rs"),
-            o => panic!("expected WriteFile, got {o:?}"),
-        }
+    fn shell(command: &str) -> ConfirmationDialog {
+        let request = ConfirmationRequest::Shell {
+            command: command.into(),
+            cwd: "/work".into(),
+        };
+        dialog_from_confirmation(&request, None)
+    }
+
+    /// The rows inside the window border, as the terminal shows them.
+    fn screen(dlg: &ConfirmationDialog, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| render_confirmation_overlay(f, f.size(), dlg))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer.get(x, y).symbol()).collect();
+                row.trim_matches([' ', '│']).to_owned()
+            })
+            .collect()
     }
 
     #[test]
-    fn dialog_parses_network_fetch_description() {
-        let desc = "Network fetch requires confirmation.\n  URL: https://example.com";
-        let dlg = dialog_from_confirmation(desc, None);
-        match dlg.operation {
-            OperationType::WebFetch { url } => assert_eq!(url, "https://example.com"),
-            o => panic!("expected WebFetch, got {o:?}"),
+    fn the_command_is_shown_before_it_is_approved() {
+        // The smallest viewport that the layout gives a usable terminal.
+        for height in [5, 8, 30] {
+            let rows = screen(&shell("rm -rf src"), 60, height);
+            assert!(
+                rows.iter().any(|r| r == "Shell command: rm -rf src"),
+                "{rows:?}"
+            );
+            assert!(rows.iter().any(|r| r.contains("[n] Deny")), "{rows:?}");
         }
+        let rows = screen(&shell("rm -rf src"), 80, 30).join("\n");
+        assert!(rows.contains("Working directory: /work"), "{rows}");
+        assert!(rows.contains("commands starting with `rm`"), "{rows}");
+    }
+
+    #[test]
+    fn a_long_command_can_be_read_to_its_end() {
+        let words: Vec<String> = (0..300).map(|n| format!("w{n:03}")).collect();
+        let mut dlg = shell(&format!("{}{}END", words.join(" "), "x".repeat(500)));
+        let (width, height) = (60, 9);
+        let viewport = Rect::new(0, 0, width, height);
+        let (max, _) = confirmation_scroll_limits(viewport, &dlg);
+        let mut seen = String::new();
+        for offset in 0..=max {
+            dlg.scroll_offset = offset;
+            let rows = screen(&dlg, width, height);
+            assert!(rows.iter().any(|r| r.contains("more rows, showing")));
+            seen.push_str(&rows[1]);
+            seen.push('\n');
+        }
+        seen.push_str(&screen(&dlg, width, height).join("\n"));
+        let seen = seen.replace([' ', '\n'], "");
+        for word in &words {
+            assert!(seen.contains(word.as_str()), "{word}");
+        }
+        assert!(seen.contains("xEND"));
+    }
+
+    #[test]
+    fn hidden_characters_are_shown_and_announced() {
+        let dlg = shell("rm -rf src \u{1b}[2K\r git status\u{202e}\n");
+        let rows = screen(&dlg, 100, 30).join("\n");
+        assert!(
+            rows.contains("rm -rf src \\x1b[2K\\x0d git status\\u{202e}\\x0a"),
+            "{rows}"
+        );
+        assert!(rows.contains("Warning: contains control"), "{rows}");
+        // The dialog keeps the exact command.
+        let OperationType::RunShell { command, .. } = &dlg.operation else {
+            panic!("expected RunShell");
+        };
+        assert!(command.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn no_prefix_choice_without_a_readable_prefix() {
+        for command in ["", "  ", "\u{1b}[2Kgit status", &"x".repeat(31)] {
+            let mut dlg = shell(command);
+            assert!(!dlg.broad_choice_enabled, "{command:?}");
+            let rows = screen(&dlg, 100, 30).join("\n");
+            assert!(!rows.contains("starting with"), "{rows}");
+            for _ in 0..5 {
+                dlg.cycle_choice();
+                assert_ne!(dlg.selected_option, ConfirmChoice::AllowBroad);
+            }
+        }
+        assert!(
+            screen(&shell(""), 100, 30)
+                .join("\n")
+                .contains("unknown: the request names none")
+        );
+    }
+
+    #[test]
+    fn paths_urls_and_diffs_are_escaped() {
+        let request = ConfirmationRequest::FileChange {
+            path: "src/\u{202e}a.rs".into(),
+        };
+        let dlg = dialog_from_confirmation(&request, Some("+\tx\u{1b}[8m\n"));
+        let rows = screen(&dlg, 100, 30).join("\n");
+        assert!(rows.contains("File change: src/\\u{202e}a.rs"), "{rows}");
+        assert!(rows.contains("+    x\\x1b[8m"), "{rows}");
+
+        let request = ConfirmationRequest::NetworkFetch {
+            url: "https://example.com/\u{9b}A".into(),
+        };
+        let rows = screen(&dialog_from_confirmation(&request, None), 100, 30).join("\n");
+        assert!(
+            rows.contains("Network fetch: https://example.com/\\u{009b}A"),
+            "{rows}"
+        );
     }
 }

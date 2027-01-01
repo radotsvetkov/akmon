@@ -12,7 +12,7 @@ mod transition;
 
 pub use config::AgentConfig;
 pub use error::AgentError;
-pub use event::AgentEvent;
+pub use event::{AgentEvent, ConfirmationRequest};
 pub use state::AgentState;
 pub use transition::validate_transition;
 

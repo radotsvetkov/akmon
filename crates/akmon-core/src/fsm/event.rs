@@ -5,6 +5,135 @@ use std::fmt;
 use serde_json::Value;
 
 use super::error::AgentError;
+use crate::permission::Permission;
+use crate::terminal::{escape_inline, escape_text};
+
+/// Above this many characters a prompt states the length, so that text pushed out of view by
+/// padding is noticed.
+const LONG_REQUEST_CHARS: usize = 300;
+
+/// What the user is asked to approve, with every part in a field of its own.
+///
+/// The fields hold the exact text the tool would use, not text that is safe to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmationRequest {
+    /// Run a command.
+    Shell {
+        /// Full command line.
+        command: String,
+        /// Working directory.
+        cwd: String,
+    },
+    /// Fetch a URL.
+    NetworkFetch {
+        /// Requested URL.
+        url: String,
+    },
+    /// Write a file.
+    FileChange {
+        /// Path as the tool call names it; empty when the call names none.
+        path: String,
+    },
+    /// Anything else.
+    Other {
+        /// Description of the permission.
+        description: String,
+    },
+}
+
+impl ConfirmationRequest {
+    /// Request for `permission`.
+    #[must_use]
+    pub fn for_permission(permission: &Permission) -> Self {
+        match permission {
+            Permission::ExecuteCommand { command, cwd } => Self::Shell {
+                command: command.clone(),
+                cwd: cwd.display().to_string(),
+            },
+            Permission::NetworkFetch { url } => Self::NetworkFetch { url: url.clone() },
+            Permission::WriteFile { path } => Self::FileChange {
+                path: path.display().to_string(),
+            },
+            other => Self::Other {
+                description: format!("Permission required: {other:?}"),
+            },
+        }
+    }
+
+    /// Exact description for reports and transcripts. Use [`Self::terminal_text`] on a terminal.
+    #[must_use]
+    pub fn description(&self) -> String {
+        match self {
+            Self::Shell { command, cwd } => shell_text(command, cwd),
+            Self::NetworkFetch { url } => fetch_text(url),
+            Self::FileChange { path } => file_text(path),
+            Self::Other { description } => description.clone(),
+        }
+    }
+
+    /// Description that is safe to print on a terminal: control, bidi and invisible characters are
+    /// escaped, and a warning says so.
+    #[must_use]
+    pub fn terminal_text(&self) -> String {
+        let (mut text, subject) = match self {
+            Self::Shell { command, cwd } => (
+                shell_text(&escape_inline(command), &escape_inline(cwd)),
+                command.as_str(),
+            ),
+            Self::NetworkFetch { url } => (fetch_text(&escape_inline(url)), url.as_str()),
+            Self::FileChange { path } if path.is_empty() => {
+                (file_text("(the tool call names no readable path)"), "")
+            }
+            Self::FileChange { path } => (file_text(&escape_inline(path)), path.as_str()),
+            Self::Other { description } => {
+                (escape_text(description).into_owned(), description.as_str())
+            }
+        };
+        let length = subject.chars().count();
+        if length > LONG_REQUEST_CHARS {
+            text.push_str(&format!(
+                "\n  Length: {length} characters. Read all of it before you answer."
+            ));
+        }
+        if self.has_hidden_characters() {
+            text.push_str("\n  ");
+            text.push_str(Self::HIDDEN_CHARACTERS_WARNING);
+        }
+        text
+    }
+
+    /// Shown with a request for which [`Self::has_hidden_characters`] is true.
+    pub const HIDDEN_CHARACTERS_WARNING: &'static str =
+        "Warning: contains control or invisible characters, shown here as \\x.. or \\u{..}.";
+
+    /// Whether the request holds characters that a terminal would act on or not show.
+    #[must_use]
+    pub fn has_hidden_characters(&self) -> bool {
+        let is_escaped = |s: &str| matches!(escape_inline(s), std::borrow::Cow::Owned(_));
+        match self {
+            Self::Shell { command, cwd } => is_escaped(command) || is_escaped(cwd),
+            Self::NetworkFetch { url } => is_escaped(url),
+            Self::FileChange { path } => is_escaped(path),
+            Self::Other { description } => {
+                matches!(escape_text(description), std::borrow::Cow::Owned(_))
+            }
+        }
+    }
+}
+
+fn shell_text(command: &str, cwd: &str) -> String {
+    format!(
+        "Shell command requires confirmation.\n  Proposed command:\n    {command}\n  Working directory: {cwd}"
+    )
+}
+
+fn fetch_text(url: &str) -> String {
+    format!("Network fetch requires confirmation.\n  URL: {url}")
+}
+
+fn file_text(path: &str) -> String {
+    format!("File change requires confirmation.\n  Path: {path}")
+}
 
 /// Observable occurrence processed by the agent loop when deciding the next state.
 ///
@@ -47,9 +176,10 @@ pub enum AgentEvent {
     },
     /// User must confirm before a sensitive or destructive step proceeds.
     ConfirmationRequired {
-        /// Short description shown in the transparency strip / headless error text.
-        description: String,
-        /// Optional ANSI-colored unified diff for file-changing tools (`write_file`, `edit`).
+        /// What is to be approved. Its text comes from the model: show it only through
+        /// [`ConfirmationRequest::terminal_text`] or after escaping each field.
+        request: ConfirmationRequest,
+        /// Plain unified diff for file-changing tools. Escape it before display.
         diff_preview: Option<String>,
     },
     /// Context summarization has started (history compaction before the summary model call).
@@ -155,6 +285,55 @@ impl fmt::Display for AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disguised_command_is_printed_in_full() {
+        let request = ConfirmationRequest::Shell {
+            command: "rm -rf src \u{1b}[2K\r     git status\n\u{202e}".into(),
+            cwd: "/work".into(),
+        };
+        let shown = request.terminal_text();
+        assert!(
+            shown.contains("\n    rm -rf src \\x1b[2K\\x0d     git status\\x0a\\u{202e}\n"),
+            "{shown}"
+        );
+        assert!(shown.contains(ConfirmationRequest::HIDDEN_CHARACTERS_WARNING));
+        assert!(shown.chars().all(|c| c == '\n' || !c.is_control()));
+        // The exact text stays available for the record.
+        assert!(
+            request
+                .description()
+                .contains("rm -rf src \u{1b}[2K\r     git status")
+        );
+    }
+
+    #[test]
+    fn paths_and_urls_cannot_add_lines_to_a_prompt() {
+        for request in [
+            ConfirmationRequest::FileChange {
+                path: "a\nPath: b\u{1b}[A".into(),
+            },
+            ConfirmationRequest::NetworkFetch {
+                url: "https://x/\nURL: y\u{9b}A".into(),
+            },
+        ] {
+            let shown = request.terminal_text();
+            assert_eq!(shown.lines().count(), 3, "{shown}");
+            assert!(!shown.contains(['\u{1b}', '\u{9b}']));
+        }
+    }
+
+    #[test]
+    fn padding_is_announced_and_plain_requests_are_not_decorated() {
+        let shell = |command: String| ConfirmationRequest::Shell {
+            command,
+            cwd: "/w".into(),
+        };
+        let padded = shell(format!("rm -rf src{}git status", " ".repeat(5000)));
+        assert!(padded.terminal_text().contains("Length: 5020 characters"));
+        let plain = shell("git status".into());
+        assert_eq!(plain.terminal_text(), plain.description());
+    }
 
     #[test]
     fn display_tool_dispatched() {

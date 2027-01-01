@@ -9,7 +9,7 @@ use akmon_config::AkmonGlobalConfig;
 use akmon_core::UtcTimestamp;
 use akmon_core::{
     AgentConfig, AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyEngine,
-    PolicyEngineMode, PolicyVerdict, Sandbox, write_audit_jsonl,
+    PolicyEngineMode, PolicyVerdict, Sandbox, escape_inline, escape_text, write_audit_jsonl,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::Message;
@@ -239,7 +239,7 @@ impl HeadlessContext<'_> {
             print_run_report(&report);
         } else {
             if let Err(e) = &outcome {
-                eprintln!("akmon: {e}");
+                eprintln!("akmon: {}", escape_text(&e.to_string()));
             }
             let id = session.session_id();
             if let Some(planner) = planner_session_id.filter(|planner| *planner != id) {
@@ -270,7 +270,7 @@ impl HeadlessContext<'_> {
                 }
             };
         if self.cli.output == OutputFormat::Text {
-            println!("{plan_body}");
+            println!("{}", escape_text(&plan_body));
             println!();
             println!("Plan saved to {}", saved_path.display());
             println!();
@@ -500,6 +500,9 @@ fn no_approver_reason(output: OutputFormat, stdin_is_terminal: bool) -> Option<&
 ///
 /// Prompts go to stderr, so stdout carries only the agent's output. With `no_approver` set,
 /// confirmations are denied without prompting and returned for the run report.
+///
+/// Model output, tool messages and prompts are escaped for the terminal. The record keeps the
+/// original text.
 async fn run_event_printer(
     mut ev_rx: mpsc::Receiver<AgentEvent>,
     policy_tx: mpsc::Sender<InteractivePolicyReply>,
@@ -511,13 +514,13 @@ async fn run_event_printer(
         match ev {
             AgentEvent::TextDelta { text } => {
                 if output == OutputFormat::Text {
-                    print!("{text}");
+                    print!("{}", escape_text(&text));
                     let _ = std::io::stdout().flush();
                 }
             }
             AgentEvent::ToolCallDispatched { name, .. } => {
                 if output == OutputFormat::Text {
-                    println!("\n→ {name}");
+                    println!("\n→ {}", escape_inline(&name));
                 }
             }
             AgentEvent::ToolCallCompleted {
@@ -528,15 +531,15 @@ async fn run_event_printer(
             } => {
                 if output == OutputFormat::Text {
                     if success {
-                        println!("✓ {name}");
+                        println!("✓ {}", escape_inline(&name));
                     } else {
-                        eprintln!("✗ {name}: {message}");
+                        eprintln!("✗ {}: {}", escape_inline(&name), escape_text(&message));
                     }
                 }
             }
             AgentEvent::StatusInfo { message } => {
                 if output == OutputFormat::Text {
-                    eprintln!("{message}");
+                    eprintln!("{}", escape_text(&message));
                 }
             }
             AgentEvent::SummarizationStarted => {
@@ -555,12 +558,12 @@ async fn run_event_printer(
                 }
             }
             AgentEvent::ConfirmationRequired {
-                description,
+                request,
                 diff_preview,
             } => {
-                eprintln!("{description}");
+                eprintln!("{}", request.terminal_text());
                 if let Some(diff) = diff_preview {
-                    let colored = akmon_tools::colorize_unified_diff(&diff);
+                    let colored = akmon_tools::colorize_unified_diff(&escape_text(&diff));
                     eprint!("{colored}");
                 }
                 if let Some(reason) = no_approver {
@@ -568,7 +571,7 @@ async fn run_event_printer(
                         "akmon: denied: {reason}; allow it with a policy (--policy-profile, --policy-pack)"
                     );
                     unattended.push(UnattendedDenial {
-                        request: description,
+                        request: request.description(),
                         reason,
                     });
                     let _ = policy_tx
@@ -622,7 +625,7 @@ async fn run_event_printer(
             }
             AgentEvent::Error { error, .. } => {
                 if output == OutputFormat::Text {
-                    eprintln!("{error}");
+                    eprintln!("{}", escape_text(&error.to_string()));
                 }
             }
             _ => {}

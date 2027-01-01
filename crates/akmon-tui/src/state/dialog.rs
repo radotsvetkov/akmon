@@ -21,6 +21,8 @@ pub enum OperationType {
     RunShell {
         /// Full command string.
         command: String,
+        /// Directory the command runs in.
+        cwd: String,
     },
     /// Git commit (future).
     GitCommit {
@@ -68,7 +70,7 @@ pub struct ConfirmationDialog {
     pub diff_or_preview: Option<String>,
     /// Keyboard- / mouse-focused option.
     pub selected_option: ConfirmChoice,
-    /// Vertical scroll within the diff viewport.
+    /// First visible row of the request and its diff.
     pub scroll_offset: u16,
     /// When `true`, [`ConfirmChoice::AllowBroad`] is part of the cycle (file/shell prompts).
     pub broad_choice_enabled: bool,

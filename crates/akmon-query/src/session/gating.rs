@@ -1,11 +1,12 @@
 //! Validates requested tool calls and resolves policy for them.
 
 use akmon_core::{
-    AgentError, AgentEvent, InteractivePolicyReply, Permission, PolicyDecision, PolicyEngineError,
-    PolicyEngineMode, PolicyVerdict, Sandbox,
+    AgentError, AgentEvent, ConfirmationRequest, InteractivePolicyReply, Permission,
+    PolicyDecision, PolicyEngineError, PolicyEngineMode, PolicyVerdict, Sandbox, SandboxError,
+    escape_inline,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
-use akmon_models::ModelToolCall;
+use akmon_models::{ModelToolCall, invalid_tool_arguments};
 use akmon_tools::{McpPolicyContext, ToolOutput, unified_diff_text};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -30,6 +31,8 @@ pub(super) struct ApprovedSlot {
     pub(super) mcp_context: Option<McpAuditContext>,
 }
 
+/// Diff shown with a file-change prompt. Only for display: the path is escaped in the headers, so
+/// that it cannot add lines to the diff.
 async fn file_change_diff_preview(
     sandbox: &Sandbox,
     tool_name: &str,
@@ -39,9 +42,13 @@ async fn file_change_diff_preview(
         "write_file" => {
             let path = args.get("path").and_then(|v| v.as_str())?;
             let new_c = args.get("content").and_then(|v| v.as_str())?;
-            let full = sandbox.resolve(path).ok()?;
-            let old = tokio::fs::read_to_string(&full).await.unwrap_or_default();
-            Some(unified_diff_text(&old, new_c, path))
+            let old = match sandbox.resolve(path) {
+                Ok(full) => tokio::fs::read_to_string(&full).await.unwrap_or_default(),
+                // A new file: all of its content is shown as added.
+                Err(SandboxError::Canonicalize(_)) => String::new(),
+                Err(SandboxError::PathEscape { .. }) => return None,
+            };
+            Some(unified_diff_text(&old, new_c, &escape_inline(path)))
         }
         "edit" => {
             let path = args.get("path").and_then(|v| v.as_str())?;
@@ -54,8 +61,16 @@ async fn file_change_diff_preview(
                 return None;
             }
             let new_content = content.replacen(old_str, new_str, 1);
-            Some(unified_diff_text(&content, &new_content, path))
+            Some(unified_diff_text(
+                &content,
+                &new_content,
+                &escape_inline(path),
+            ))
         }
+        "patch" | "apply_patch" => args
+            .get("patch")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
         _ => None,
     }
 }
@@ -67,6 +82,16 @@ fn decision_label(decision: &PolicyDecision) -> &'static str {
     } else {
         "denied"
     }
+}
+
+fn invalid_arguments_message(raw: &str) -> String {
+    let detail = match serde_json::from_str::<Value>(raw) {
+        Err(e) => format!(": {e}"),
+        Ok(_) => String::new(),
+    };
+    format!(
+        "tool arguments are not valid JSON{detail}. The tool did not run. Send the call again with one complete JSON object."
+    )
 }
 
 fn occurrences_of(haystack: &str, needle: &str) -> usize {
@@ -166,10 +191,14 @@ where
                 }
             }
 
-            if let Err(msg) = akmon_tools::validate_tool_arguments(
-                &self.tools[tool_idx].parameters_schema(),
-                &args,
-            ) {
+            let checked = match invalid_tool_arguments(&args) {
+                Some(raw) => Err(invalid_arguments_message(raw)),
+                None => akmon_tools::validate_tool_arguments(
+                    &self.tools[tool_idx].parameters_schema(),
+                    &args,
+                ),
+            };
+            if let Err(msg) = checked {
                 self.apply_event(
                     event_tx,
                     AgentEvent::ToolCallCompleted {
@@ -580,30 +609,10 @@ Complete and verify the current file(s), then continue in the next turn.";
                                 decision
                             }
                             Err(PolicyEngineError::InteractiveRequiresCaller) => {
-                                let desc = match &perm {
-                                    Permission::ExecuteCommand { command, cwd } => {
-                                        format!(
-                                            "Shell command requires confirmation.\n  Proposed command:\n    {command}\n  Working directory: {}",
-                                            cwd.display()
-                                        )
-                                    }
-                                    Permission::NetworkFetch { url } => {
-                                        format!(
-                                            "Network fetch requires confirmation.\n  URL: {url}"
-                                        )
-                                    }
-                                    Permission::WriteFile { path } => {
-                                        format!(
-                                            "File change requires confirmation.\n  Path: {}",
-                                            path.display()
-                                        )
-                                    }
-                                    _ => format!("Permission required: {perm:?}"),
-                                };
                                 self.apply_event(
                                     event_tx,
                                     AgentEvent::ConfirmationRequired {
-                                        description: desc.clone(),
+                                        request: ConfirmationRequest::for_permission(&perm),
                                         diff_preview: diff_preview.clone(),
                                     },
                                     task,

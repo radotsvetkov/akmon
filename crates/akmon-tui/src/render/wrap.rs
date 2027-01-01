@@ -56,6 +56,33 @@ pub fn wrap_text(text: &str, width: u16) -> Vec<String> {
     out
 }
 
+/// Splits one line into rows of at most `width` columns without leaving anything out.
+///
+/// Spaces are kept and words may be split: this is for text that must be shown exactly.
+#[must_use]
+pub(crate) fn hard_wrap(line: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut row_width = 0usize;
+    for ch in line.chars() {
+        let ch_width = ch.width().unwrap_or(0);
+        if row_width > 0 && row_width + ch_width > width {
+            rows.push(String::new());
+            row_width = 0;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push(ch);
+        }
+        row_width += ch_width;
+    }
+    rows
+}
+
+/// Replaces tabs, which a terminal cell cannot hold.
+#[must_use]
+pub(crate) fn expand_tabs(text: &str) -> String {
+    text.replace('\t', "    ")
+}
+
 #[must_use]
 fn display_width_str(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
@@ -91,6 +118,15 @@ mod tests {
     fn wraps_words() {
         let lines = wrap_text("hello world foo", 10);
         assert!(lines.iter().any(|l| l.contains("hello")));
+    }
+
+    #[test]
+    fn hard_wrap_loses_nothing() {
+        let line = "rm  -rf 漢字漢字   src/abcdefghijkl ";
+        let rows = hard_wrap(line, 7);
+        assert_eq!(rows.concat(), line);
+        assert!(rows.iter().all(|r| display_width_str(r) <= 7), "{rows:?}");
+        assert_eq!(hard_wrap("", 7), [""]);
     }
 
     #[test]

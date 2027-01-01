@@ -180,6 +180,16 @@ impl Tool for ShellTool {
                     message: format!("shell metacharacter detected in argument: {ch}"),
                 };
             }
+            // No command needs one, and it can disguise the command wherever it is shown.
+            if let Some(ch) = t.chars().find(|c| c.is_control()) {
+                return ToolOutput::Error {
+                    code: ToolErrorCode::InvalidArgs,
+                    message: format!(
+                        "control character {} in argument",
+                        akmon_core::escape_inline(&ch.to_string())
+                    ),
+                };
+            }
         }
 
         if let Some(message) = crate::shell_git::refuse(&binary, &argv, ctx) {
@@ -322,6 +332,23 @@ mod tests {
         };
         assert_eq!(code, ToolErrorCode::InvalidArgs);
         assert!(message.contains("not in allowlist"), "message={message}");
+    }
+
+    #[tokio::test]
+    async fn control_character_rejected() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let out = ShellTool::new(vec!["*".into()])
+            .execute(
+                json!({"command": "touch made \u{1b}[2K\r git status"}),
+                &ctx(dir.path()),
+            )
+            .await;
+        let ToolOutput::Error { message, code } = out else {
+            panic!("expected error");
+        };
+        assert_eq!(code, ToolErrorCode::InvalidArgs);
+        assert!(message.contains("control character \\x1b"), "{message}");
+        assert!(!dir.path().join("made").exists());
     }
 
     #[tokio::test]

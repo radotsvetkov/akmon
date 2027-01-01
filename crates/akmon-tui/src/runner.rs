@@ -90,12 +90,14 @@ fn compose_stack_inputs(app: &TuiApp, term_width: u16) -> (u16, u16) {
 }
 
 fn viewport_msg_h(term_w: u16, term_h: u16, app: &TuiApp) -> usize {
+    message_viewport(term_w, term_h, app).height as usize
+}
+
+fn message_viewport(term_w: u16, term_h: u16, app: &TuiApp) -> Rect {
     let area = Rect::new(0, 0, term_w, term_h);
     let show_ctx = !app.telemetry.session_touched_files.is_empty();
     let (input_inner, ac) = compose_stack_inputs(app, term_w);
-    layout::compute_layout(area, show_ctx, input_inner, ac)
-        .viewport
-        .height as usize
+    layout::compute_layout(area, show_ctx, input_inner, ac).viewport
 }
 
 /// Milliseconds between spinner frame advances (activity indicator).
@@ -317,6 +319,7 @@ fn run_loop(
         terminal
             .draw(|f| {
                 draw_frame(f, app, area);
+                replace_unsafe_cells(f.buffer_mut());
             })
             .map_err(TuiRunError::Io)?;
 
@@ -770,7 +773,7 @@ fn handle_key(
     if app.overlays.awaiting_confirmation {
         if app.overlays.confirmation_dialog.is_none()
             && let Some(TuiMessage::Confirmation {
-                description,
+                request,
                 diff_preview,
                 answered: false,
                 ..
@@ -785,10 +788,11 @@ fn handle_key(
             })
         {
             app.overlays.confirmation_dialog = Some(crate::render::dialog_from_confirmation(
-                description,
+                request,
                 diff_preview.as_deref(),
             ));
         }
+        let viewport = message_viewport(term_width, term_height, app);
         let send_confirm = |app: &mut TuiApp,
                             allow: bool,
                             remember: bool,
@@ -804,6 +808,8 @@ fn handle_key(
             }
         };
         if let Some(ref mut dlg) = app.overlays.confirmation_dialog {
+            let (max_scroll, page) = crate::render::confirmation_scroll_limits(viewport, dlg);
+            let scroll = dlg.scroll_offset.min(max_scroll);
             match key.code {
                 KeyCode::Tab => {
                     if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -821,18 +827,26 @@ fn handle_key(
                     dlg.cycle_choice();
                     return Ok(true);
                 }
-                KeyCode::PageUp | KeyCode::Char('k') => {
-                    dlg.scroll_offset = dlg.scroll_offset.saturating_sub(2);
+                KeyCode::PageUp => {
+                    dlg.scroll_offset = scroll.saturating_sub(page);
                     return Ok(true);
                 }
-                KeyCode::PageDown | KeyCode::Char('j') => {
-                    dlg.scroll_offset = dlg.scroll_offset.saturating_add(2);
+                KeyCode::PageDown => {
+                    dlg.scroll_offset = scroll.saturating_add(page).min(max_scroll);
+                    return Ok(true);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    dlg.scroll_offset = scroll.saturating_sub(1);
+                    return Ok(true);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    dlg.scroll_offset = scroll.saturating_add(1).min(max_scroll);
                     return Ok(true);
                 }
                 KeyCode::Enter => {
                     let shell_pfx = match &dlg.operation {
-                        OperationType::RunShell { command } if dlg.broad_choice_enabled => {
-                            Some(crate::render::shell_prefix_hint(command))
+                        OperationType::RunShell { command, .. } if dlg.broad_choice_enabled => {
+                            crate::render::shell_prefix_hint(command)
                         }
                         _ => None,
                     };
@@ -892,8 +906,8 @@ fn handle_key(
                         && matches!(dlg.operation, OperationType::RunShell { .. }) =>
                 {
                     let shell_pfx = match &dlg.operation {
-                        OperationType::RunShell { command } => {
-                            Some(crate::render::shell_prefix_hint(command))
+                        OperationType::RunShell { command, .. } => {
+                            crate::render::shell_prefix_hint(command)
                         }
                         _ => None,
                     };
@@ -1385,6 +1399,16 @@ fn status_bar_parts(app: &TuiApp) -> StatusParts {
         cache_style,
         cost_line,
         hint,
+    }
+}
+
+/// Last line of defence: every view escapes the text it shows, but one that forgets to must not
+/// let model output drive the terminal.
+fn replace_unsafe_cells(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        if cell.symbol().chars().any(akmon_core::is_unsafe_in_terminal) {
+            cell.set_symbol("\u{fffd}");
+        }
     }
 }
 
@@ -1965,6 +1989,62 @@ mod input_mouse_tests {
             Ok(UiCommand::DenyUnattended { .. })
         ));
         assert!(!app.overlays.awaiting_confirmation);
+    }
+
+    #[test]
+    fn no_cell_sends_a_control_character_to_the_terminal() {
+        let area = Rect::new(0, 0, 3, 1);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        buffer.get_mut(0, 0).set_symbol("a");
+        buffer.get_mut(1, 0).set_symbol("\u{1b}");
+        buffer.get_mut(2, 0).set_symbol("b\u{202e}");
+        replace_unsafe_cells(&mut buffer);
+        let shown: Vec<&str> = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(shown, ["a", "\u{fffd}", "\u{fffd}"]);
+    }
+
+    /// From the agent's event to the screen and the keys, at the smallest supported size.
+    #[test]
+    fn a_long_command_can_be_paged_through_before_answering() {
+        use ratatui::backend::TestBackend;
+        let (width, height) = (60, 16);
+        let mut app = TuiApp::new(cfg());
+        let command = format!("rm -rf src {} --end", "padding ".repeat(60));
+        app.apply_agent_event(akmon_core::AgentEvent::ConfirmationRequired {
+            request: akmon_core::ConfirmationRequest::Shell {
+                command: command.clone(),
+                cwd: "/work".into(),
+            },
+            diff_preview: None,
+        });
+        let config = Arc::new(Mutex::new(cfg()));
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let (project_tx, _project_rx) = mpsc::unbounded_channel();
+        let (task_tx, _task_rx) = mpsc::unbounded_channel();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut screens = Vec::new();
+        for _ in 0..20 {
+            let area = Rect::new(0, 0, width, height);
+            terminal.draw(|f| draw_frame(f, &mut app, area)).unwrap();
+            let cells = &terminal.backend().buffer().content;
+            screens.push(cells.iter().map(|c| c.symbol()).collect::<String>());
+            let key = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+            let jobs = project_tx.clone();
+            handle_key(
+                &mut app, key, width, height, &task_tx, &interrupt, &config, jobs,
+            )
+            .unwrap();
+        }
+        assert!(
+            screens[0].contains("Shell command: rm -rf src"),
+            "{}",
+            screens[0]
+        );
+        assert!(screens[0].contains("more rows"), "{}", screens[0]);
+        assert!(screens[0].contains("[n] Deny"), "{}", screens[0]);
+        assert!(screens[19].contains("--end"), "{}", screens[19]);
+        let seen = screens.concat().matches("padding").count();
+        assert!(seen >= 50, "only {seen} words were shown");
     }
 
     #[test]

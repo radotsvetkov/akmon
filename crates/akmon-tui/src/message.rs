@@ -1,5 +1,6 @@
 //! Conversation rows rendered in the TUI message pane.
 
+use akmon_core::ConfirmationRequest;
 use serde_json::Value;
 
 /// One logical message in the scrollable transcript.
@@ -34,8 +35,8 @@ pub enum TuiMessage {
     },
     /// Policy confirmation prompt (answered in slice 2+).
     Confirmation {
-        /// Human-readable action description.
-        description: String,
+        /// What was to be approved.
+        request: ConfirmationRequest,
         /// Plain unified diff for file changes; ratatui applies semantic colors per line.
         diff_preview: Option<String>,
         /// Whether the user has responded.

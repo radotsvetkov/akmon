@@ -399,18 +399,18 @@ impl TuiApp {
                 });
             }
             AgentEvent::ConfirmationRequired {
-                description,
+                request,
                 diff_preview,
             } => {
                 self.runtime.agent_activity_line =
                     "Waiting for your approval — choose an option below".into();
                 self.overlays.awaiting_confirmation = true;
                 self.overlays.confirmation_dialog = Some(crate::render::dialog_from_confirmation(
-                    &description,
+                    &request,
                     diff_preview.as_deref(),
                 ));
                 self.messages.push(TuiMessage::Confirmation {
-                    description,
+                    request,
                     diff_preview,
                     answered: false,
                     answer: None,
@@ -1011,7 +1011,9 @@ pub(crate) mod tests {
         let mut app = TuiApp::new(sample_config());
         assert!(!app.overlays.awaiting_confirmation);
         app.apply_agent_event(AgentEvent::ConfirmationRequired {
-            description: "allow?".into(),
+            request: akmon_core::ConfirmationRequest::Other {
+                description: "allow?".into(),
+            },
             diff_preview: None,
         });
         assert!(app.overlays.awaiting_confirmation);
@@ -1056,7 +1058,9 @@ pub(crate) mod tests {
     fn mark_confirmation_answered() {
         let mut app = TuiApp::new(sample_config());
         app.apply_agent_event(AgentEvent::ConfirmationRequired {
-            description: "x".into(),
+            request: akmon_core::ConfirmationRequest::Other {
+                description: "x".into(),
+            },
             diff_preview: None,
         });
         app.mark_confirmation_answered(true);

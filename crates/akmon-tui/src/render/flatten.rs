@@ -1,12 +1,12 @@
 //! Flatten [`TuiMessage`] rows into wrapped [`ratatui::text::Line`]s for the viewport.
 
+use akmon_core::{ConfirmationRequest, escape_inline, escape_text};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value as JsonValue;
 
 use super::code::{code_block_bg, highlight_line};
-use super::wrap::wrap_text;
-use crate::linkify::linkify_text;
+use super::wrap::{expand_tabs, wrap_text};
 use crate::message::TuiMessage;
 
 const AMBER: ratatui::style::Color = ratatui::style::Color::Rgb(245, 158, 11);
@@ -17,6 +17,16 @@ const GREEN: ratatui::style::Color = ratatui::style::Color::Rgb(78, 201, 176);
 const RED: ratatui::style::Color = ratatui::style::Color::Rgb(239, 68, 68);
 const DIFF_HEADER: ratatui::style::Color = ratatui::style::Color::Rgb(100, 100, 120);
 const ERR: ratatui::style::Color = ratatui::style::Color::Rgb(248, 113, 113);
+
+/// Transcript text as the viewport shows it. The transcript itself keeps the original.
+fn safe(text: &str) -> String {
+    expand_tabs(&escape_text(text))
+}
+
+/// Like [`safe`], for a message that gets a single row: line breaks become spaces.
+fn safe_row(text: &str) -> String {
+    safe(text).replace('\n', " ")
+}
 
 /// Total lines one message occupies at `width` (must match [`flatten_transcript`] for the same blink phase).
 #[must_use]
@@ -79,7 +89,7 @@ fn flatten_message(
         }
         TuiMessage::SystemInfo { content } => system_line(content, w),
         TuiMessage::Error { content } => vec![Line::from(Span::styled(
-            format!("⚠ {content}"),
+            format!("⚠ {}", safe_row(content)),
             Style::default().fg(ERR),
         ))],
         TuiMessage::ToolCall {
@@ -99,7 +109,7 @@ fn flatten_message(
             body_paint,
         ),
         TuiMessage::Confirmation {
-            description,
+            request,
             answered,
             answer,
             ..
@@ -108,7 +118,7 @@ fn flatten_message(
             if !*answered {
                 Vec::new()
             } else {
-                confirmation_short(description, *answered, *answer, w, body_paint)
+                confirmation_short(request, *answered, *answer, w, body_paint)
             }
         }
     }
@@ -126,7 +136,7 @@ fn user_block(content: &str, w: u16, body_paint: ratatui::style::Color) -> Vec<L
             Style::default().fg(BORDER),
         ),
     ])];
-    for line in wrap_text(&linkify_text(content), w) {
+    for line in wrap_text(&safe(content), w) {
         v.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(BORDER)),
             Span::styled(line, Style::default().fg(body_paint)),
@@ -147,13 +157,13 @@ fn assistant_with_code(
     body_paint: ratatui::style::Color,
 ) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    for seg in split_fences(content) {
+    for seg in split_fences(&safe(content)) {
         match seg {
             Segment::Plain(text) => {
                 if text.trim().is_empty() {
                     continue;
                 }
-                for line in wrap_text(&linkify_text(&text), w) {
+                for line in wrap_text(&text, w) {
                     let label = if out.is_empty() {
                         vec![
                             Span::styled(
@@ -264,7 +274,7 @@ fn split_fences(content: &str) -> Vec<Segment> {
 }
 
 fn system_line(content: &str, w: u16) -> Vec<Line<'static>> {
-    let text = format!("─ {content} ");
+    let text = format!("─ {} ", safe_row(content));
     let line = if text.chars().count() > w as usize {
         text.chars().take(w as usize).collect::<String>()
     } else {
@@ -286,6 +296,7 @@ fn tool_card(
     w: u16,
     body_paint: ratatui::style::Color,
 ) -> Vec<Line<'static>> {
+    let name = &*escape_inline(name);
     let summary = args_summary(name, args);
     let inline_diff = result.and_then(extract_file_edit_diff);
     let status = match (success, result.as_ref()) {
@@ -305,7 +316,7 @@ fn tool_card(
         Span::styled("[Tab full]", Style::default().fg(DIM)),
     ])];
     if !expanded && let Some(diff) = inline_diff.as_deref() {
-        append_inline_diff_preview(&mut v, diff, w);
+        append_inline_diff_preview(&mut v, &safe(diff), w);
     }
     if expanded {
         v.push(Line::from(vec![
@@ -331,13 +342,13 @@ fn tool_card(
         v.push(Line::from(vec![
             Span::styled("│ Input:    ", Style::default().fg(DIM)),
             Span::styled(
-                serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string()),
+                escape_inline(&serde_json::to_string(args).unwrap_or_default()).into_owned(),
                 Style::default().fg(body_paint),
             ),
         ]));
         if let Some(r) = result {
             if let Some(diff) = extract_file_edit_diff(r) {
-                append_colored_unified_diff_lines(&mut v, &diff, w, body_paint);
+                append_colored_unified_diff_lines(&mut v, &safe(&diff), w, body_paint);
             } else {
                 append_wrapped_output_lines(&mut v, r, w, body_paint);
             }
@@ -356,7 +367,7 @@ fn append_wrapped_output_lines(
     w: u16,
     body_paint: ratatui::style::Color,
 ) {
-    for line in wrap_text(&linkify_text(text), w.saturating_sub(4)) {
+    for line in wrap_text(&safe(text), w.saturating_sub(4)) {
         v.push(Line::from(vec![
             Span::styled("│ Output:   ", Style::default().fg(DIM)),
             Span::styled(line, Style::default().fg(body_paint)),
@@ -481,42 +492,41 @@ fn extract_file_edit_diff(result: &str) -> Option<String> {
 }
 
 fn args_summary(name: &str, args: &serde_json::Value) -> String {
+    let argument = |key: &str| {
+        let value = args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        escape_inline(value).into_owned()
+    };
     match name {
-        "read_file" | "write_file" | "edit" => args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        "apply_patch" => args
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        "shell" => args
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(40)
-            .collect(),
+        "read_file" | "write_file" | "edit" => argument("path"),
+        "apply_patch" => argument("file_path"),
+        "shell" => shorten(&argument("command"), 40),
         _ => String::new(),
     }
 }
 
+/// At most `max` characters of `text`, ending in `…` when some are left out.
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
 fn confirmation_short(
-    description: &str,
+    request: &ConfirmationRequest,
     answered: bool,
     answer: Option<bool>,
     w: u16,
     body_paint: ratatui::style::Color,
 ) -> Vec<Line<'static>> {
-    let line: String = description
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or(description)
-        .chars()
-        .take(w as usize)
-        .collect();
+    let (label, subject) = match request {
+        ConfirmationRequest::Shell { command, .. } => ("Shell command: ", command),
+        ConfirmationRequest::NetworkFetch { url } => ("Network fetch: ", url),
+        ConfirmationRequest::FileChange { path } => ("File change: ", path),
+        ConfirmationRequest::Other { description } => ("", description),
+    };
+    let line = shorten(&format!("{label}{}", escape_inline(subject)), w as usize);
     if answered {
         let (sym, ok) = match answer {
             Some(true) => ("✓", GREEN),
@@ -538,6 +548,63 @@ fn confirmation_short(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every kind of row, with text that would repaint or reorder the screen.
+    #[test]
+    fn no_transcript_row_holds_a_control_or_bidi_character() {
+        let bad = "a\u{1b}[2K\r\t\u{9b}1A\u{202e}b";
+        let fenced = format!("{bad}\n```{bad}\n{bad}\n```\n{bad}");
+        let diff =
+            serde_json::json!({"changes": [{"diff": format!("@@ -1 +1 @@\n-{bad}\n+{bad}\n")}]});
+        let tool = |result: String, expanded| TuiMessage::ToolCall {
+            id: "1".into(),
+            name: bad.into(),
+            args: serde_json::json!({"command": bad, "path": bad}),
+            result: Some(result),
+            success: Some(true),
+            expanded,
+        };
+        let messages = [
+            TuiMessage::Assistant {
+                content: fenced,
+                complete: true,
+            },
+            TuiMessage::User {
+                content: bad.into(),
+            },
+            TuiMessage::SystemInfo {
+                content: bad.into(),
+            },
+            TuiMessage::Error {
+                content: bad.into(),
+            },
+            tool(bad.into(), true),
+            tool(diff.to_string(), true),
+            tool(diff.to_string(), false),
+            TuiMessage::Confirmation {
+                request: ConfirmationRequest::Shell {
+                    command: bad.into(),
+                    cwd: String::new(),
+                },
+                diff_preview: None,
+                answered: true,
+                answer: Some(true),
+            },
+        ];
+        for message in &messages {
+            let mut text = String::new();
+            for line in flatten_message(message, 100, true, false) {
+                for span in &line.spans {
+                    text.push_str(&span.content);
+                }
+            }
+            assert!(
+                !text.chars().any(akmon_core::is_unsafe_in_terminal),
+                "{text:?}"
+            );
+            assert!(text.contains("\\x1b[2K"), "{text:?}");
+        }
+    }
 
     #[test]
     fn fence_emits_code_block() {

@@ -321,7 +321,9 @@ mod tests {
             validate_transition(
                 &thinking(0),
                 &AgentEvent::ConfirmationRequired {
-                    description: "rm".into(),
+                    request: crate::fsm::ConfirmationRequest::Other {
+                        description: "rm".into()
+                    },
                     diff_preview: None,
                 }
             )
@@ -521,7 +523,9 @@ mod tests {
             validate_transition(
                 &AgentState::ToolExecution { iteration: 0 },
                 &AgentEvent::ConfirmationRequired {
-                    description: "x".into(),
+                    request: crate::fsm::ConfirmationRequest::Other {
+                        description: "x".into()
+                    },
                     diff_preview: None,
                 }
             )
