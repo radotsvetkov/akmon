@@ -1,0 +1,258 @@
+//! Headless `--task` runs against a local OpenAI-compatible mock: `--output json` must keep stdout
+//! a single JSON document whatever the tools ask for.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+use tempfile::{TempDir, tempdir};
+use uuid::Uuid;
+
+#[allow(dead_code)]
+mod common;
+use common::{akmon_bin_path, create_clean_session};
+
+/// One scripted model reply.
+enum Reply {
+    /// Assistant text plus `(prompt_tokens, completion_tokens)`.
+    Text(&'static str, u32, u32),
+    /// One tool call plus `(prompt_tokens, completion_tokens)`.
+    Tool(&'static str, Value, u32, u32),
+}
+
+fn sse_body(reply: &Reply) -> String {
+    let (delta, finish, prompt, completion) = match reply {
+        Reply::Text(text, p, c) => (json!({ "content": text }), "stop", *p, *c),
+        Reply::Tool(name, args, p, c) => (
+            json!({ "tool_calls": [{
+                "index": 0,
+                "id": format!("call_{name}"),
+                "type": "function",
+                "function": { "name": name, "arguments": args.to_string() }
+            }]}),
+            "tool_calls",
+            *p,
+            *c,
+        ),
+    };
+    let chunks = [
+        json!({ "id": "r", "choices": [{ "index": 0, "delta": delta, "finish_reason": null }] }),
+        json!({
+            "id": "r",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }],
+            "usage": {
+                "prompt_tokens": prompt, "completion_tokens": completion,
+                "total_tokens": prompt + completion
+            }
+        }),
+    ];
+    let mut body = String::new();
+    for c in chunks {
+        body.push_str(&format!("data: {c}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+fn answer(stream: TcpStream, reply: Option<Reply>) {
+    let mut reader = BufReader::new(stream);
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().expect("content-length");
+        }
+    }
+    let mut request = vec![0u8; content_length];
+    reader.read_exact(&mut request).expect("request body");
+    let (status, ctype, body) = match reply {
+        Some(r) => ("200 OK", "text/event-stream", sse_body(&r)),
+        None => (
+            "400 Bad Request",
+            "application/json",
+            json!({ "error": { "message": "mock script exhausted" } }).to_string(),
+        ),
+    };
+    let mut stream = reader.into_inner();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// Serves `replies` in request order (HTTP 400 once exhausted) and returns the API base URL.
+fn mock_provider(replies: Vec<Reply>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        let mut replies = VecDeque::from(replies);
+        for stream in listener.incoming().flatten() {
+            answer(stream, replies.pop_front());
+        }
+    });
+    url
+}
+
+/// Isolated home, journal and project directories for one run.
+struct Env {
+    home: TempDir,
+    project: TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let home = tempdir().expect("home");
+        // An existing journal keeps these tests independent of first-run journal creation.
+        create_clean_session(&home.path().join("state/akmon/journal"), Uuid::new_v4());
+        Self {
+            home,
+            project: tempdir().expect("project"),
+        }
+    }
+
+    fn command(&self, url: &str) -> Command {
+        let mut cmd = Command::new(akmon_bin_path());
+        cmd.current_dir(self.project.path())
+            .env("HOME", self.home.path())
+            .env("XDG_STATE_HOME", self.home.path().join("state"))
+            .args(["--openai-compatible-url", url, "--model", "mock"])
+            .args([
+                "--openai-compatible-key",
+                "test",
+                "--planner-model",
+                "mock-planner",
+            ])
+            .stdin(Stdio::null());
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "GROQ_API_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            "AZURE_OPENAI_API_KEY",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd
+    }
+
+    fn run(&self, url: &str, args: &[&str]) -> Output {
+        self.command(url).args(args).output().expect("run akmon")
+    }
+}
+
+fn stdout_report(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON document ({e})\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn write_call() -> Reply {
+    Reply::Tool(
+        "write_file",
+        json!({ "path": "out.txt", "content": "hi\n" }),
+        10,
+        2,
+    )
+}
+
+fn exists(root: &Path, name: &str) -> bool {
+    root.join(name).exists()
+}
+
+#[test]
+fn json_output_stays_valid_when_a_tool_needs_confirmation() {
+    let env = Env::new();
+    let url = mock_provider(vec![write_call(), Reply::Text("could not write", 20, 3)]);
+    let out = env.run(&url, &["--yes", "--output", "json", "--task", "write"]);
+    let report = stdout_report(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert!(!exists(env.project.path(), "out.txt"));
+    assert_eq!(report["tool_calls"][0]["success"], false, "{report}");
+    let denials = report["unattended_denials"].as_array().expect("denials");
+    assert_eq!(denials.len(), 1, "{report}");
+    assert!(
+        denials[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("no interactive approver")),
+        "{report}"
+    );
+    assert!(
+        denials[0]["request"]
+            .as_str()
+            .is_some_and(|r| r.contains("out.txt")),
+        "{report}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no interactive approver"), "{stderr}");
+    assert!(!stderr.contains("Allow?"), "must not prompt: {stderr}");
+}
+
+#[test]
+fn json_output_never_reads_an_approval_from_stdin() {
+    let env = Env::new();
+    let url = mock_provider(vec![write_call(), Reply::Text("done", 20, 3)]);
+    let mut child = env
+        .command(&url)
+        .args(["--output", "json", "--task", "write"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let _ = child.stdin.take().expect("stdin").write_all(b"y\ny\n");
+    let report = stdout_report(&child.wait_with_output().expect("wait"));
+    assert!(!exists(env.project.path(), "out.txt"), "{report}");
+    assert_eq!(
+        report["unattended_denials"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn text_output_without_a_terminal_denies_on_stderr_without_prompting() {
+    let env = Env::new();
+    let url = mock_provider(vec![write_call(), Reply::Text("could not write", 20, 3)]);
+    let out = env.run(&url, &["--yes", "--task", "write"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains("Allow?"), "{stdout}");
+    assert!(stderr.contains("no interactive approver"), "{stderr}");
+    assert!(!exists(env.project.path(), "out.txt"));
+}
+
+#[test]
+fn report_omits_unattended_denials_when_nothing_was_denied() {
+    let env = Env::new();
+    let url = mock_provider(vec![Reply::Text("hello", 7, 2)]);
+    let report = stdout_report(&env.run(&url, &["--output", "json", "--task", "say hello"]));
+    assert_eq!(report["status"], "success", "{report}");
+    assert_eq!(report["result"], "hello");
+    assert!(report.get("unattended_denials").is_none(), "{report}");
+}
+
+#[test]
+fn plan_report_carries_the_plan_and_saves_it() {
+    let env = Env::new();
+    let url = mock_provider(vec![Reply::Text("1. do it", 7, 2)]);
+    let out = env.run(&url, &["--plan", "--output", "json", "--task", "plan it"]);
+    let report = stdout_report(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(report["result"], "1. do it");
+    assert_eq!(report["usage"]["total_input_tokens"], 7);
+    let plans = std::fs::read_dir(env.project.path().join(".akmon/plans")).expect("plans dir");
+    assert_eq!(plans.count(), 1);
+}

@@ -18,7 +18,7 @@ mod seal_cmd;
 mod session_index;
 mod session_transcript;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -1250,6 +1250,9 @@ struct RunReport {
     replay_metadata: ReplayMetadata,
     /// Reliability/SLO counters for this run.
     reliability_metrics: RunReliabilityMetrics,
+    /// Confirmations denied because the run had no interactive approver (omitted when empty).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unattended_denials: Vec<UnattendedDenial>,
     /// Provider routing trace for the effective CLI model/config (explainability only).
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_resolution: Option<ProviderResolutionTrace>,
@@ -3572,12 +3575,37 @@ fn headless_persist<S, G>(
     );
 }
 
+/// A confirmation request denied without asking, because nobody could answer it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct UnattendedDenial {
+    /// What the agent asked permission for.
+    request: String,
+    /// Why no approval could be collected.
+    reason: &'static str,
+}
+
+/// Why a headless run cannot ask for approval, or `None` when it can prompt on the terminal.
+fn no_approver_reason(output: OutputFormat, stdin_is_terminal: bool) -> Option<&'static str> {
+    if output == OutputFormat::Json {
+        Some("no interactive approver (--output json never prompts)")
+    } else if !stdin_is_terminal {
+        Some("no interactive approver (stdin is not a terminal)")
+    } else {
+        None
+    }
+}
+
 /// Prints [`AgentEvent`]s for the TTY and forwards interactive policy replies.
+///
+/// Prompts go to stderr, so stdout carries only the agent's output. With `no_approver` set,
+/// confirmations are denied without prompting and returned for the run report.
 async fn run_event_printer(
     mut ev_rx: mpsc::Receiver<AgentEvent>,
     policy_tx: mpsc::Sender<InteractivePolicyReply>,
     output: OutputFormat,
-) {
+    no_approver: Option<&'static str>,
+) -> Vec<UnattendedDenial> {
+    let mut unattended = Vec::new();
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             AgentEvent::TextDelta { text } => {
@@ -3634,9 +3662,20 @@ async fn run_event_printer(
                     let colored = akmon_tools::colorize_unified_diff(&diff);
                     eprint!("{colored}");
                 }
+                if let Some(reason) = no_approver {
+                    eprintln!(
+                        "akmon: denied: {reason}; allow it with a policy (--policy-profile, --policy-pack)"
+                    );
+                    unattended.push(UnattendedDenial {
+                        request: description,
+                        reason,
+                    });
+                    let _ = policy_tx.send(InteractivePolicyReply::deny()).await;
+                    continue;
+                }
                 let line: String = tokio::task::spawn_blocking(|| {
-                    print!("Allow? [y=once / Y=remember session / n=N]: ");
-                    let _ = std::io::stdout().flush();
+                    eprint!("Allow? [y=once / Y=remember session / n=N]: ");
+                    let _ = std::io::stderr().flush();
                     let mut buf = String::new();
                     let _ = std::io::stdin().read_line(&mut buf);
                     buf
@@ -3685,6 +3724,7 @@ async fn run_event_printer(
             _ => {}
         }
     }
+    unattended
 }
 
 fn seed_project_dot_akmon_if_applicable(project_root: &Path, has_git_root: bool) {
@@ -4021,6 +4061,7 @@ async fn main() -> ExitCode {
         }
     };
     let policy = Arc::new(PolicyEngine::new(policy_mode));
+    let no_approver = no_approver_reason(cli.output, std::io::stdin().is_terminal());
     let sandbox = sandbox_for_cli(project_root.clone(), has_git_root, &cli.add_dirs);
 
     if cli.plan {
@@ -4060,13 +4101,13 @@ async fn main() -> ExitCode {
         }
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(256);
         let (policy_tx, policy_rx) = mpsc::channel::<InteractivePolicyReply>(32);
-        let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output));
+        let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output, no_approver));
         let mut policy_opt = Some(policy_rx);
         let run_outcome = session
             .run(task.clone(), ev_tx, &mut policy_opt, &mut None, None)
             .await;
         drop(policy_opt);
-        let _ = printer.await;
+        let unattended_denials = printer.await.unwrap_or_default();
         let plan_body = session.result_text().to_string();
         let saved_path = match akmon_core::save_plan_markdown(&project_root, &task, &plan_body) {
             Ok(p) => p,
@@ -4133,6 +4174,7 @@ async fn main() -> ExitCode {
                     .collect(),
                 replay_metadata: replay_metadata_for_report(&session),
                 reliability_metrics: session.reliability_metrics(),
+                unattended_denials,
                 provider_resolution: Some(provider_resolution_for_cli(&cli)),
             };
             let json_line = match serde_json::to_string(&report) {
@@ -4193,13 +4235,13 @@ async fn main() -> ExitCode {
         }
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(256);
         let (policy_tx, policy_rx) = mpsc::channel::<InteractivePolicyReply>(32);
-        let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output));
+        let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output, no_approver));
         let mut policy_opt = Some(policy_rx);
         let plan_run = planner_session
             .run(task.clone(), ev_tx, &mut policy_opt, &mut None, None)
             .await;
         drop(policy_opt);
-        let _ = printer.await;
+        let mut unattended_denials = printer.await.unwrap_or_default();
         if let Err(e) = plan_run {
             if let Err(audit_err) =
                 write_audit_jsonl(&audit_log_path, planner_session.audit_events())
@@ -4249,13 +4291,13 @@ async fn main() -> ExitCode {
         );
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(256);
         let (policy_tx, policy_rx) = mpsc::channel::<InteractivePolicyReply>(32);
-        let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output));
+        let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output, no_approver));
         let mut policy_opt = Some(policy_rx);
         let run_outcome = session
             .run(impl_task, ev_tx, &mut policy_opt, &mut None, None)
             .await;
         drop(policy_opt);
-        let _ = printer.await;
+        unattended_denials.extend(printer.await.unwrap_or_default());
         let mut combined_audit: Vec<AuditEvent> = Vec::new();
         combined_audit.extend(planner_session.audit_events().iter().cloned());
         combined_audit.extend(session.audit_events().iter().cloned());
@@ -4306,6 +4348,7 @@ async fn main() -> ExitCode {
                     .collect(),
                 replay_metadata: replay_metadata_for_report(&session),
                 reliability_metrics: session.reliability_metrics(),
+                unattended_denials,
                 provider_resolution: Some(provider_resolution_for_cli(&cli)),
             };
             let json_line = match serde_json::to_string(&report) {
@@ -4362,7 +4405,7 @@ async fn main() -> ExitCode {
 
     let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(256);
     let (policy_tx, policy_rx) = mpsc::channel::<InteractivePolicyReply>(32);
-    let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output));
+    let printer = tokio::spawn(run_event_printer(ev_rx, policy_tx, cli.output, no_approver));
 
     let mut policy_opt = Some(policy_rx);
     let run_outcome = session
@@ -4371,7 +4414,7 @@ async fn main() -> ExitCode {
 
     drop(policy_opt);
 
-    let _ = printer.await;
+    let unattended_denials = printer.await.unwrap_or_default();
 
     if let Err(e) = write_audit_jsonl(&audit_log_path, session.audit_events()) {
         eprintln!(
@@ -4425,6 +4468,7 @@ async fn main() -> ExitCode {
                 .collect(),
             replay_metadata: replay_metadata_for_report(&session),
             reliability_metrics: session.reliability_metrics(),
+            unattended_denials,
             provider_resolution: Some(provider_resolution_for_cli(&cli)),
         };
         let json_line = match serde_json::to_string(&report) {
@@ -4577,6 +4621,7 @@ mod tests {
                 retries_total: 0,
                 timeouts_total: 0,
             },
+            unattended_denials: Vec::new(),
             provider_resolution: None,
         };
         let v = serde_json::to_value(&report).expect("serialize");
@@ -4642,6 +4687,7 @@ mod tests {
                 prompt_assembly_hash: None,
             },
             reliability_metrics: RunReliabilityMetrics::default(),
+            unattended_denials: Vec::new(),
             provider_resolution: None,
         };
         let v = serde_json::to_value(&report).expect("serialize");
@@ -5777,6 +5823,14 @@ mod tests {
         assert_eq!(cli.mcp_server, vec!["http://127.0.0.1:9/mcp".to_owned()]);
         assert_eq!(cli.audit_log, Some(PathBuf::from("a.jsonl")));
         assert_eq!(cli.evidence_path, Some(PathBuf::from("e.json")));
+    }
+
+    #[test]
+    fn only_text_mode_on_a_terminal_can_prompt() {
+        assert!(no_approver_reason(OutputFormat::Text, true).is_none());
+        assert!(no_approver_reason(OutputFormat::Text, false).is_some());
+        assert!(no_approver_reason(OutputFormat::Json, true).is_some());
+        assert!(no_approver_reason(OutputFormat::Json, false).is_some());
     }
 
     #[test]
