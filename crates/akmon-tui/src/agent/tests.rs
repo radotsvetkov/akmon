@@ -256,9 +256,9 @@ fn slash_commands_that_replace_the_session_record_every_turn() {
 }
 
 #[test]
-fn slash_resume_reopens_the_journal_while_another_session_runs() {
+fn slash_resume_continues_the_conversation_in_a_verifiable_session() {
     in_fresh_home(
-        "agent::tests::slash_resume_reopens_the_journal_while_another_session_runs",
+        "agent::tests::slash_resume_continues_the_conversation_in_a_verifiable_session",
         async |project| {
             let (url, requests) = mock_provider();
             let mut ui = Ui::start(project, &url, "mock-a");
@@ -267,11 +267,16 @@ fn slash_resume_reopens_the_journal_while_another_session_runs() {
             let second = ui.turn("unrelated", false).await;
             assert_ne!(first, second);
             ui.slash(&format!("/resume {first}"));
-            ui.turn("what was it?", false).await;
+            let resumed = ui.turn("what was it?", false).await;
             // A resumed transcript must not come back after /reset.
             ui.slash("/reset");
             ui.turn("anything?", false).await;
             assert_eq!(ui.quit().await, Vec::<String>::new());
+            // Resuming leaves the earlier session closed and verifiable.
+            assert_ne!(first, resumed);
+            for id in [first, second, resumed] {
+                assert_eq!(verified_user_turns(id), 1);
+            }
             let requests = requests.lock().expect("requests");
             let zebra: Vec<bool> = requests.iter().map(|r| r.contains("ZEBRA")).collect();
             assert_eq!(zebra, [true, false, true, false]);

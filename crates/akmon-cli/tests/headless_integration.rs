@@ -361,8 +361,12 @@ fn architect_continue_keeps_the_resumed_conversation() {
         "implementer: {}",
         requests[2]
     );
+    assert_eq!(second["resumed_session_id"], first["session_id"]);
+    assert_ne!(second["session_id"], first["session_id"]);
     for report in [&first, &second] {
         let id = report["session_id"].as_str().expect("session id");
+        let verify = env.run(&url, &["verify", id]);
+        assert_eq!(verify.status.code(), Some(0), "{id} must verify");
         let path = env.home.path().join(format!(".akmon/sessions/{id}.json"));
         let transcript = std::fs::read_to_string(path).expect("transcript");
         assert!(transcript.contains("ZEBRA"), "{transcript}");
@@ -447,4 +451,18 @@ fn first_two_runs_on_a_fresh_machine_verify_and_replay() {
             );
         }
     }
+}
+
+#[test]
+fn text_run_names_the_recorded_session() {
+    let env = Env::new();
+    let url = mock_provider(vec![Reply::Text("hello", 7, 2)]);
+    let out = env.run(&url, &["--task", "say hello"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let id = stderr
+        .split("recorded session ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no session id: {stderr}"));
+    assert_eq!(env.run(&url, &["verify", id]).status.code(), Some(0));
 }

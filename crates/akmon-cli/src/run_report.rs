@@ -60,6 +60,9 @@ pub(crate) struct RunReport {
     /// planner failed and no implementation session was started).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) planner_session_id: Option<String>,
+    /// Earlier session whose conversation this run continued (`--continue` / `--session`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resumed_session_id: Option<String>,
     /// `"success"` or `"error"`.
     status: &'static str,
     /// Machine-readable stop reason (headless integrations).
@@ -198,6 +201,7 @@ where
     RunReport {
         session_id: session.session_id().to_string(),
         planner_session_id: None,
+        resumed_session_id: None,
         status,
         exit_reason,
         result,
@@ -407,6 +411,7 @@ mod tests {
         let report = RunReport {
             session_id: "550e8400-e29b-41d4-a716-446655440000".into(),
             planner_session_id: None,
+            resumed_session_id: None,
             status: "success",
             exit_reason: ExitReason::Completed,
             result: "hello".into(),
@@ -488,6 +493,7 @@ mod tests {
         let report = RunReport {
             session_id: "s".into(),
             planner_session_id: None,
+            resumed_session_id: None,
             status: "success",
             exit_reason: ExitReason::Completed,
             result: "ok".into(),

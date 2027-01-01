@@ -186,9 +186,7 @@ fn dispatch(
             if let Some(tx) = app.session_effect_tx.as_ref() {
                 let _ = tx.send(SessionSideEffect::ClearAgentContext);
             }
-            let mut info = String::from(
-                "Cleared on-screen history. AKMON.md and .akmon/specs notes are unchanged.",
-            );
+            let mut info = String::from("Cleared on-screen history.");
             if arg.is_some_and(|a| a.trim() == "--hard") {
                 info.push_str(
                     " `--hard` was removed: Akmon never deletes or moves your .akmon/specs notes.",

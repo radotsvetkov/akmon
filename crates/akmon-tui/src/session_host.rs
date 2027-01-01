@@ -3,8 +3,8 @@
 //!
 //! The journal has one writer, and a closed session cannot be extended without failing
 //! verification. So the running session is always closed before another one opens, and a
-//! conversation that outlives its session (a new model, an edited `AKMON.md`, an `/architect` turn)
-//! continues under a new session id.
+//! conversation that outlives its session (a new model, an edited `AKMON.md`, an `/architect` turn,
+//! `/resume`, `--continue`) continues under a new session id.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +13,7 @@ use akmon_core::{
     PolicyEngineMode, Sandbox, redact_url,
 };
 use akmon_models::{Message, MessageRole};
-use akmon_query::{AgentSession, DefaultAgentSession, open_or_resume_default_journal_handle};
+use akmon_query::{AgentSession, DefaultAgentSession, open_default_journal_handle};
 use akmon_tools::{
     ApplyPatchTool, AskFollowupTool, EditTool, GitTool, ListDirectoryTool, MemoryWriteTool,
     PatchTool, ReadFileTool, SearchTool, ShellTool, TodoWriteTool, WebFetchTool, WriteFileTool,
@@ -123,8 +123,6 @@ struct SessionSpec<'a> {
     id: Uuid,
     model: &'a str,
     plan_mode: bool,
-    /// Reopen `id` in the journal instead of starting it.
-    resume: bool,
     context: Vec<Message>,
 }
 
@@ -175,8 +173,7 @@ async fn open_session(
         model_estimates: config.model_estimates.clone(),
         ..AgentConfig::default()
     };
-    let journal = open_or_resume_default_journal_handle(spec.id, spec.resume)
-        .map_err(|e| format!("journal: {e}"))?;
+    let journal = open_default_journal_handle(spec.id).map_err(|e| format!("journal: {e}"))?;
     let mut session = AgentSession::new(
         agent_config,
         Arc::new(PolicyEngine::new(policy_mode)),
@@ -341,7 +338,6 @@ impl SessionHost {
             id: Uuid::new_v4(),
             model,
             plan_mode: true,
-            resume: false,
             context: self.context.clone(),
         };
         open_session(config, &self.policy_tx_slot, spec).await
@@ -350,7 +346,7 @@ impl SessionHost {
     async fn open_configured(&mut self) -> Result<OpenSession, String> {
         let mut config = lock_config(&self.shared).clone();
         self.adopt_resumed_transcript(&config);
-        if self.last_opened == Some(config.session_id) {
+        while config.journal_resume || self.last_opened == Some(config.session_id) {
             config = self.continue_under_new_id(config.session_id);
             self.adopt_resumed_transcript(&config);
         }
@@ -363,17 +359,10 @@ impl SessionHost {
             id,
             model: &model,
             plan_mode: false,
-            resume: config.journal_resume,
             context: self.context.clone(),
         };
         let open = open_session(config, &self.policy_tx_slot, spec).await?;
         self.last_opened = Some(id);
-        // The transcript is restored now; later sessions must not go back to it.
-        let mut shared = lock_config(&self.shared);
-        if shared.session_id == id {
-            shared.journal_resume = false;
-            shared.resume_messages = None;
-        }
         Ok(open)
     }
 
@@ -386,7 +375,8 @@ impl SessionHost {
         }
     }
 
-    /// Gives the conversation of the closed session `old` a new session id and audit log.
+    /// Gives the conversation of the closed session `old` a new session id and audit log. The
+    /// first session of the process keeps a path chosen with `--audit-log`.
     ///
     /// Returns the configuration unchanged when the user picked another session meanwhile.
     fn continue_under_new_id(&mut self, old: Uuid) -> TuiLaunchConfig {
@@ -396,7 +386,12 @@ impl SessionHost {
                 return shared.clone();
             }
             shared.session_id = Uuid::new_v4();
-            shared.audit_log_path = default_audit_log_path(&shared.project_root, shared.session_id);
+            if self.last_opened.is_some()
+                || shared.audit_log_path == default_audit_log_path(&shared.project_root, old)
+            {
+                shared.audit_log_path =
+                    default_audit_log_path(&shared.project_root, shared.session_id);
+            }
             shared.journal_resume = false;
             shared.resume_messages = None;
             shared.clone()

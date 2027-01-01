@@ -13,7 +13,7 @@ use akmon_core::{
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::Message;
 use akmon_query::{
-    AgentSession, DefaultAgentSession, SessionRunExit, open_or_resume_default_journal_handle,
+    AgentSession, DefaultAgentSession, SessionRunExit, open_default_journal_handle,
     write_handoff_file,
 };
 use chrono::{DateTime, Utc};
@@ -47,6 +47,8 @@ struct HeadlessContext<'a> {
     audit_log_path: PathBuf,
     evidence_path: PathBuf,
     started_at: DateTime<Utc>,
+    /// Earlier session whose conversation this run continues.
+    resumed_session_id: Option<uuid::Uuid>,
 }
 
 /// What differs between the sessions of a headless invocation.
@@ -55,8 +57,6 @@ struct SessionSpec {
     model: String,
     /// Read-only tools, no MCP servers, no auto-commit.
     plan_mode: bool,
-    /// Continue `config.session_id` in the journal instead of starting it.
-    journal_resume: bool,
     /// Transcript restored into the model context before the run.
     context: Vec<Message>,
     task: String,
@@ -101,11 +101,10 @@ impl HeadlessContext<'_> {
             auto_commit: spec.config.auto_commit && !spec.plan_mode,
             ..spec.config
         };
-        let journal =
-            match open_or_resume_default_journal_handle(config.session_id, spec.journal_resume) {
-                Ok(j) => j,
-                Err(e) => exit_early_config_error(cli, format!("journal: {e}"), 2),
-            };
+        let journal = match open_default_journal_handle(config.session_id) {
+            Ok(j) => j,
+            Err(e) => exit_early_config_error(cli, format!("journal: {e}"), 2),
+        };
         let mut session = match AgentSession::new(
             config,
             Arc::clone(&self.policy),
@@ -225,9 +224,17 @@ impl HeadlessContext<'_> {
                 unattended_denials,
             );
             report.planner_session_id = planner_session_id.map(|id| id.to_string());
+            report.resumed_session_id = self.resumed_session_id.map(|id| id.to_string());
             print_run_report(&report);
-        } else if let Err(e) = &outcome {
-            eprintln!("akmon: {e}");
+        } else {
+            if let Err(e) = &outcome {
+                eprintln!("akmon: {e}");
+            }
+            let id = session.session_id();
+            if let Some(planner) = planner_session_id.filter(|planner| *planner != id) {
+                eprintln!("akmon: recorded planning session {planner}");
+            }
+            eprintln!("akmon: recorded session {id} (check it with `akmon verify {id}`)");
         }
         match outcome {
             Ok(()) => ExitCode::SUCCESS,
@@ -280,7 +287,6 @@ impl HeadlessContext<'_> {
                 },
                 model: planner_model.clone(),
                 plan_mode: true,
-                journal_resume: false,
                 context: spec.context.clone(),
                 task: spec.task,
             })
@@ -330,7 +336,6 @@ impl HeadlessContext<'_> {
                 },
                 model: spec.model,
                 plan_mode: false,
-                journal_resume: spec.journal_resume,
             })
             .await;
         let result = finished.session.result_text().to_string();
@@ -374,15 +379,19 @@ pub(crate) async fn run_headless(
             exit_resume_session_error(cli, e);
         }
     };
-    let session_id = resolved_resume.unwrap_or_else(uuid::Uuid::new_v4);
+    // A closed journal session cannot be extended without failing verification, so a resumed
+    // conversation is recorded as a session of its own.
+    let session_id = uuid::Uuid::new_v4();
     let started_at = Utc::now();
-    let context: Vec<Message> = if resolved_resume.is_some() {
-        session_transcript::load_resume_messages(session_id, project_root).unwrap_or_else(|e| {
-            eprintln!("akmon: warning: could not load session transcript: {e}");
-            Vec::new()
-        })
-    } else {
-        Vec::new()
+    let context: Vec<Message> = match resolved_resume {
+        Some(resumed) => {
+            eprintln!("akmon: continuing session {resumed} as new session {session_id}");
+            session_transcript::load_resume_messages(resumed, project_root).unwrap_or_else(|e| {
+                eprintln!("akmon: warning: could not load session transcript: {e}");
+                Vec::new()
+            })
+        }
+        None => Vec::new(),
     };
 
     let global = load_user_global_config();
@@ -398,7 +407,6 @@ pub(crate) async fn run_headless(
         },
         model: merged_cli_model(cli, &global),
         plan_mode: false,
-        journal_resume: resolved_resume.is_some(),
         context,
         task: task.to_string(),
     };
@@ -415,6 +423,7 @@ pub(crate) async fn run_headless(
         audit_log_path: resolve_audit_log_path(project_root, session_id, cli.audit_log.clone()),
         evidence_path: resolve_evidence_path(project_root, session_id, cli.evidence_path.clone()),
         started_at,
+        resumed_session_id: resolved_resume,
     };
 
     if cli.plan {
