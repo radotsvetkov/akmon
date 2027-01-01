@@ -1,6 +1,6 @@
 //! Allowlisted subprocess execution without invoking a shell interpreter.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -95,39 +95,6 @@ fn parse_whitespace_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((binary, args))
 }
 
-/// Git subcommands that only print, apart from the options refused by [`git_file_output_flag`].
-const GIT_PRINTING_SUBCOMMANDS: &[&str] = &[
-    "diff",
-    "diff-files",
-    "diff-index",
-    "diff-tree",
-    "log",
-    "reflog",
-    "rev-list",
-    "show",
-    "stash",
-    "whatchanged",
-];
-
-/// The `--output` option when `binary argv` is a git command that is otherwise read-only.
-///
-/// Policies commonly allow the prefixes `git log` and `git diff` as harmless, but `--output=<file>`
-/// makes them write any file the user can write. Commands whose purpose is to produce a file, such
-/// as `git archive --output=x`, are unaffected.
-fn git_file_output_flag(binary: &str, argv: &[String]) -> bool {
-    let is_git = Path::new(binary)
-        .file_stem()
-        .is_some_and(|n| n.eq_ignore_ascii_case("git"));
-    is_git
-        && argv
-            .iter()
-            .any(|a| GIT_PRINTING_SUBCOMMANDS.contains(&a.as_str()))
-        && argv
-            .iter()
-            .take_while(|a| *a != "--")
-            .any(|a| a == "--output" || a.starts_with("--output="))
-}
-
 fn truncate_outputs(
     stdout: &[u8],
     stderr: &[u8],
@@ -215,10 +182,10 @@ impl Tool for ShellTool {
             }
         }
 
-        if git_file_output_flag(&binary, &argv) {
+        if let Some(message) = crate::shell_git::refuse(&binary, &argv, ctx) {
             return ToolOutput::Error {
                 code: ToolErrorCode::InvalidArgs,
-                message: "git option `--output` is not allowed: it writes a file".into(),
+                message,
             };
         }
 
@@ -423,6 +390,9 @@ mod tests {
     async fn git_output_option_cannot_write_files() {
         let dir = tempfile::tempdir().expect("tmp");
         let target = dir.path().join("out");
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), name).expect("write");
+        }
         let tool = ShellTool::new(vec!["git*".into()]);
         let run = async |command: String| {
             tool.execute(json!({"command": command}), &ctx(dir.path()))
@@ -434,11 +404,14 @@ mod tests {
         ] {
             assert!(matches!(run(init.into()).await, ToolOutput::Success { .. }));
         }
-        for option in [
-            format!("--output={}", target.display()),
-            format!("--output {}", target.display()),
+        let target_arg = target.display();
+        for command in [
+            format!("git log -1 --format=PAYLOAD --output={target_arg}"),
+            format!("git log -1 --format=PAYLOAD --output {target_arg}"),
+            // `--src-prefix` takes the `--`, so git still reads `--output` as an option.
+            format!("git diff --no-index --src-prefix -- --output={target_arg} a b"),
         ] {
-            let out = run(format!("git log -1 --format=PAYLOAD {option}")).await;
+            let out = run(command).await;
             let ToolOutput::Error { message, .. } = out else {
                 panic!("expected error: {out:?}");
             };

@@ -119,6 +119,25 @@ impl ToolContext {
         self.policy_denies(path, |path| Permission::ReadFile { path })
     }
 
+    /// Whether a configured read deny rule matches `path`.
+    ///
+    /// Unlike [`Self::policy_denies_read`], text that no rule mentions is not denied. For strings
+    /// that may or may not be a path, such as the arguments of a git command.
+    pub(crate) fn policy_read_rule_denies(&self, path: &Path) -> bool {
+        self.configured_policy().is_some_and(|cfg| {
+            let mut only_deny = PolicyConfig::default();
+            only_deny.filesystem.read.allow = vec!["**".into(), "*".into()];
+            only_deny
+                .filesystem
+                .read
+                .deny
+                .clone_from(&cfg.filesystem.read.deny);
+            let path = policy_subject_path(path, self.sandbox.primary_root());
+            let (verdict, _) = only_deny.evaluate_permission(&Permission::ReadFile { path });
+            matches!(verdict, PolicyVerdict::Deny)
+        })
+    }
+
     /// Whether configured rules deny writing `path` (see [`Self::policy_denies_read`]).
     pub(crate) fn policy_denies_write(&self, path: &Path) -> bool {
         self.policy_denies(path, |path| Permission::WriteFile { path })

@@ -26,6 +26,7 @@ mod read_file;
 mod schema_validate;
 mod search;
 mod shell;
+mod shell_git;
 mod todo_write;
 mod web_fetch;
 mod write_file;
