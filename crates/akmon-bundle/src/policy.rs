@@ -148,9 +148,7 @@ pub fn capture_requirement_unmet(
         CaptureOrigin::OtelImport(info) => (
             info.capture_level.as_str(),
             match info.capture_level.as_str() {
-                "structural" => {
-                    "metadata-only OTEL import; source telemetry did not capture message content"
-                }
+                "structural" => "metadata-only OTEL import; no message content was imported",
                 "partial" => {
                     "partial OTEL import; the source telemetry captured message content for only some provider calls"
                 }

@@ -152,7 +152,7 @@ fn markdown_capture_cell(report: &BundleVerifyReportV1) -> (String, String) {
         ),
         Some(c) if c.level == "structural" => (
             "STRUCTURAL (metadata only)".to_owned(),
-            "The source telemetry did not capture message content; only structure and metadata are evidenced. This is not a full replay.".to_owned(),
+            "No message content was imported; only structure and metadata are evidenced. This is not a full replay.".to_owned(),
         ),
         Some(c) if c.level == "partial" => (
             "PARTIAL (OTEL import)".to_owned(),

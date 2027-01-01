@@ -97,7 +97,7 @@ pub fn capture_human_line(capture: Option<&CaptureField>) -> Option<String> {
     let semconv = sanitize_display(&c.source_semconv);
     match c.level.as_str() {
         "structural" => Some(format!(
-            "capture: STRUCTURAL (metadata only — message content was NOT captured by the source telemetry; source semconv {semconv})"
+            "capture: STRUCTURAL (metadata only — no message content was imported; source semconv {semconv})"
         )),
         "partial" => Some(format!(
             "capture: PARTIAL (OTEL import; message content was captured for only some provider calls — this is NOT full capture and not a full replay; source semconv {semconv})"

@@ -777,9 +777,7 @@ fn print_human(outcome: &SealOutcome, verify: &str) {
         sanitize_display(&outcome.capture_level)
     );
     match outcome.capture_level.as_str() {
-        "structural" => eprintln!(
-            "    note: metadata only; message content was NOT captured by the source telemetry"
-        ),
+        "structural" => eprintln!("    note: metadata only; no message content was imported"),
         "partial" => {
             eprintln!("    note: some calls carry only metadata; content partially captured")
         }

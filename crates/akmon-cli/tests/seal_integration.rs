@@ -96,6 +96,10 @@ fn seal_trace_produces_bundle_and_pub_that_verify_with_require_signature() {
     let err = stderr(&sealed);
     assert!(err.contains("capture level: structural"), "stderr={err}");
     assert!(
+        err.contains("note: metadata only; no message content was imported"),
+        "stderr={err}"
+    );
+    assert!(
         err.contains(&format!(
             "agef-verify {} --verify-key {}.pub --require-signature",
             s(&out),
