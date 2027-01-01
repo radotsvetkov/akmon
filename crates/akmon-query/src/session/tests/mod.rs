@@ -7,6 +7,7 @@ mod journal_turns;
 mod tool_execution;
 mod turns;
 
+use super::permissions::concrete_permissions;
 use super::*;
 
 use akmon_core::{
@@ -17,6 +18,8 @@ use akmon_journal::{
     AttemptStatus, EventKind, Hash, HashAlgorithm, JournalError, MemoryObjectStore,
     MemorySessionGraph, ObjectStore, SessionGraph, VerificationReport,
 };
+use akmon_models::ModelToolCall;
+use akmon_tools::{ToolContext, ToolOutput};
 use async_trait::async_trait;
 use futures::stream;
 use std::sync::Mutex;

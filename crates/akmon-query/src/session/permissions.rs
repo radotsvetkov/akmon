@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 use akmon_core::{
     AuditEvent, Permission, PolicyDecision, PolicyEngine, PolicyEngineMode, PolicyVerdict,
 };
+use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_tools::Tool;
 use chrono::Utc;
 use serde_json::Value;
+
+use super::AgentSession;
 
 fn git_concrete_permissions(args: &Value) -> Vec<Permission> {
     let sub = args
@@ -315,5 +318,46 @@ fn raw_concrete_permissions(
             path: memory_write_target(args, sandbox_root),
         }],
         _ => tool.required_permissions().to_vec(),
+    }
+}
+
+impl<S, G> AgentSession<S, G>
+where
+    S: ObjectStore + Send + Sync + 'static,
+    G: SessionGraph + Send + 'static,
+{
+    /// Best-effort [`akmon_journal::EventKind::PermissionGate`] emission; failures are logged and ignored.
+    pub(super) fn warn_emit_permission_gate(
+        &self,
+        policy_id: &str,
+        decision: &str,
+        tool_name: &str,
+        tool_input: &Value,
+        decision_path: &str,
+    ) {
+        let bytes = match crate::journal::permission_gate_context_cbor(
+            tool_name,
+            tool_input,
+            decision_path,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(
+                    target: "akmon::session",
+                    error = %e,
+                    "PermissionGate context serialization failed; skipping journal event"
+                );
+                return;
+            }
+        };
+        if let Err(e) =
+            crate::journal::emit_permission_gate(&self.journal, policy_id, decision, &bytes)
+        {
+            tracing::warn!(
+                target: "akmon::session",
+                error = %e,
+                "PermissionGate journal emission failed; continuing session"
+            );
+        }
     }
 }
