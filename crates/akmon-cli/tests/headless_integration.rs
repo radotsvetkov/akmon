@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -57,7 +58,8 @@ fn sse_body(reply: &Reply) -> String {
     body
 }
 
-fn answer(stream: TcpStream, reply: Option<Reply>) {
+/// Answers one request and returns its body.
+fn answer(stream: TcpStream, reply: Option<Reply>) -> String {
     let mut reader = BufReader::new(stream);
     let mut content_length = 0usize;
     loop {
@@ -87,19 +89,28 @@ fn answer(stream: TcpStream, reply: Option<Reply>) {
         "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
+    String::from_utf8_lossy(&request).into_owned()
 }
 
 /// Serves `replies` in request order (HTTP 400 once exhausted) and returns the API base URL.
 fn mock_provider(replies: Vec<Reply>) -> String {
+    recording_provider(replies).0
+}
+
+/// [`mock_provider`] that also collects the request bodies.
+fn recording_provider(replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
     std::thread::spawn(move || {
         let mut replies = VecDeque::from(replies);
         for stream in listener.incoming().flatten() {
-            answer(stream, replies.pop_front());
+            let body = answer(stream, replies.pop_front());
+            seen.lock().expect("requests").push(body);
         }
     });
-    url
+    (url, requests)
 }
 
 /// Isolated home, journal and project directories for one run.
@@ -115,6 +126,14 @@ impl Env {
         create_clean_session(&home.path().join("state/akmon/journal"), Uuid::new_v4());
         Self {
             home,
+            project: tempdir().expect("project"),
+        }
+    }
+
+    /// A machine that has never run Akmon: no state directory exists.
+    fn first_run() -> Self {
+        Self {
+            home: tempdir().expect("home"),
             project: tempdir().expect("project"),
         }
     }
@@ -312,4 +331,120 @@ fn architect_report_combines_planner_and_implementation() {
     let evidence: Value =
         serde_json::from_slice(&std::fs::read(evidence.path()).expect("read")).expect("json");
     assert_eq!(evidence["audit"]["audit_chain_valid"], true, "{evidence}");
+}
+
+#[test]
+fn architect_continue_keeps_the_resumed_conversation() {
+    let env = Env::new();
+    let (url, requests) = recording_provider(vec![
+        Reply::Text("noted", 5, 1),
+        Reply::Text("1. do two", 5, 1),
+        Reply::Text("implemented", 5, 1),
+    ]);
+    let first = stdout_report(&env.run(&url, &["--output", "json", "--task", "remember ZEBRA"]));
+    let args = [
+        "--architect",
+        "--continue",
+        "--output",
+        "json",
+        "--task",
+        "two",
+    ];
+    let out = env.run(&url, &args);
+    let second = stdout_report(&out);
+    assert_eq!(out.status.code(), Some(0), "{second}");
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].contains("ZEBRA"), "planner: {}", requests[1]);
+    assert!(
+        requests[2].contains("ZEBRA"),
+        "implementer: {}",
+        requests[2]
+    );
+    for report in [&first, &second] {
+        let id = report["session_id"].as_str().expect("session id");
+        let path = env.home.path().join(format!(".akmon/sessions/{id}.json"));
+        let transcript = std::fs::read_to_string(path).expect("transcript");
+        assert!(transcript.contains("ZEBRA"), "{transcript}");
+    }
+}
+
+/// `[model_estimates]` pricing of 1 USD per million input tokens for the mock models.
+fn price_mock_models(env: &Env) {
+    let dir = env.home.path().join(".akmon");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("config.toml"),
+        "[[model_estimates]]\npattern = \"mock\"\ninput_per_million_usd = 1.0\noutput_per_million_usd = 1.0\n",
+    )
+    .expect("config");
+}
+
+#[test]
+fn architect_stops_when_the_planner_used_up_the_budget() {
+    let env = Env::new();
+    price_mock_models(&env);
+    let (url, requests) = recording_provider(vec![
+        Reply::Text("1. half a plan", 3_000_000, 0),
+        Reply::Text("implemented", 1, 0),
+    ]);
+    let args = ["--architect", "--max-budget-usd", "3", "--output", "json"];
+    let out = env.run(&url, &[&args[..], &["--task", "x"]].concat());
+    let report = stdout_report(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(report["exit_reason"], "budget_limit", "{report}");
+    assert_eq!(report["cost_usd"], 3.0, "{report}");
+    assert_eq!(report["result"], "1. half a plan");
+    assert_eq!(requests.lock().expect("requests").len(), 1);
+}
+
+#[test]
+fn architect_implementation_gets_only_the_budget_the_planner_left() {
+    let env = Env::new();
+    price_mock_models(&env);
+    std::fs::write(env.project.path().join("a.txt"), "a\n").expect("seed");
+    let (url, requests) = recording_provider(vec![
+        Reply::Text("1. read a.txt", 2_000_000, 0),
+        Reply::Tool("read_file", json!({ "path": "a.txt" }), 1_500_000, 0),
+        Reply::Text("must not be requested", 1, 0),
+    ]);
+    let args = ["--yes", "--architect", "--max-budget-usd", "3"];
+    let out = env.run(
+        &url,
+        &[&args[..], &["--output", "json", "--task", "x"]].concat(),
+    );
+    let report = stdout_report(&out);
+    assert_eq!(report["exit_reason"], "budget_limit", "{report}");
+    assert_eq!(report["cost_usd"], 3.5, "{report}");
+    assert_eq!(requests.lock().expect("requests").len(), 2);
+}
+
+#[test]
+fn first_two_runs_on_a_fresh_machine_verify_and_replay() {
+    let env = Env::first_run();
+    std::fs::write(env.project.path().join("a.txt"), "a\n").expect("seed");
+    for task in ["first", "second"] {
+        let url = mock_provider(vec![
+            Reply::Tool("read_file", json!({ "path": "a.txt" }), 10, 2),
+            Reply::Text("read it", 20, 3),
+        ]);
+        let out = env.run(&url, &["--yes", "--output", "json", "--task", task]);
+        let report = stdout_report(&out);
+        assert_eq!(out.status.code(), Some(0), "{report}");
+        assert_eq!(report["tool_calls"][0]["success"], true, "{report}");
+        let sid = report["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_owned();
+        for args in [&["verify", &sid][..], &["replay", &sid]] {
+            let out = env.run(&url, args);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{task}: akmon {args:?}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }

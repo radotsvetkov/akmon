@@ -13,7 +13,8 @@ use akmon_core::{
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::Message;
 use akmon_query::{
-    AgentSession, DefaultAgentSession, open_or_resume_default_journal_handle, write_handoff_file,
+    AgentSession, DefaultAgentSession, SessionRunExit, open_or_resume_default_journal_handle,
+    write_handoff_file,
 };
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
@@ -280,11 +281,18 @@ impl HeadlessContext<'_> {
                 model: planner_model.clone(),
                 plan_mode: true,
                 journal_resume: false,
-                context: spec.context,
+                context: spec.context.clone(),
                 task: spec.task,
             })
             .await;
-        if planning.outcome.is_err() {
+        // A planner that used up the budget may have stopped with half a plan: implement nothing.
+        let over_budget = planning.session.last_run_exit() == SessionRunExit::BudgetLimit;
+        if planning.outcome.is_err() || over_budget {
+            if planning.outcome.is_ok() {
+                eprintln!(
+                    "akmon: planning used up --max-budget-usd; the implementation was not started"
+                );
+            }
             self.write_audit(planning.session.audit_events());
             return self.report(
                 &planning.session,
@@ -295,6 +303,7 @@ impl HeadlessContext<'_> {
                 Some(planner_session_id),
             );
         }
+        let planner_cost = planning.session.total_cost_usd();
         let plan_text = planning.session.result_text().to_string();
         eprintln!("akmon: architect — plan complete (planner: {planner_model})");
         if let Err(e) = akmon_core::save_plan_markdown(self.project_root, self.task, &plan_text) {
@@ -311,11 +320,14 @@ impl HeadlessContext<'_> {
         let task = self.task;
         let finished = self
             .run_session(SessionSpec {
-                context: Vec::new(),
+                context: spec.context,
                 task: format!(
                     "Implement this plan exactly:\n\n{plan_text}\n\nOriginal task: {task}\n\nFollow the plan step by step.\nDo not deviate from the plan without explaining why."
                 ),
-                config: spec.config,
+                config: AgentConfig {
+                    max_budget_usd: spec.config.max_budget_usd.map(|cap| cap - planner_cost),
+                    ..spec.config
+                },
                 model: spec.model,
                 plan_mode: false,
                 journal_resume: spec.journal_resume,
