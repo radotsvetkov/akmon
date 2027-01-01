@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use akmon_journal::{ObjectStore, SessionGraph};
+use chrono::Utc;
 
 use crate::session::AgentSession;
 
@@ -114,20 +115,50 @@ where
     fs::write(&path, body)
 }
 
-/// Deletes `*.md` under `.akmon/specs/` (used by `/clear --hard`).
+/// Moves `*.md` out of `.akmon/specs/` into a new `.akmon/specs-backup/<UTC time>/` directory, so
+/// that they stop being part of the prompt (used by `/clear --hard`).
+///
+/// These are the user's own notes: nothing is deleted or overwritten.
 pub fn clear_specs_dir(project_root: &Path) -> std::io::Result<()> {
     let dir = specs_dir(project_root);
     if !dir.is_dir() {
         return Ok(());
     }
-    for e in fs::read_dir(&dir)? {
-        let e = e?;
-        let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("md") {
-            let _ = fs::remove_file(p);
+    let mut specs = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("md") {
+            specs.push(path);
+        }
+    }
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let backup = create_specs_backup_dir(project_root)?;
+    for path in specs {
+        if let Some(name) = path.file_name() {
+            fs::rename(&path, backup.join(name))?;
         }
     }
     Ok(())
+}
+
+/// Creates a directory that did not exist before, so a move into it cannot replace a file.
+fn create_specs_backup_dir(project_root: &Path) -> std::io::Result<PathBuf> {
+    let parent = project_root.join(".akmon").join("specs-backup");
+    fs::create_dir_all(&parent)?;
+    let stamp = Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string();
+    let mut dir = parent.join(&stamp);
+    let mut attempt = 1;
+    loop {
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+                dir = parent.join(format!("{stamp}-{attempt}"));
+            }
+            other => return other.map(|()| dir),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -164,15 +195,26 @@ mod tests {
     }
 
     #[test]
-    fn clear_specs_removes_only_md() {
+    fn clear_specs_keeps_every_file_in_a_backup() {
         let root = tempdir().expect("tmp");
         let specs = root.path().join(".akmon/specs");
         fs::create_dir_all(&specs).expect("mkdir");
-        fs::write(specs.join("x.md"), "x").expect("w");
         fs::write(specs.join("keep.txt"), "t").expect("w");
 
-        clear_specs_dir(root.path()).expect("clear");
-        assert!(!specs.join("x.md").exists());
+        // Twice with the same name: the second backup must not replace the first.
+        for body in ["first", "second"] {
+            fs::write(specs.join("x.md"), body).expect("w");
+            clear_specs_dir(root.path()).expect("clear");
+            assert!(!specs.join("x.md").exists());
+        }
         assert!(specs.join("keep.txt").is_file());
+        assert!(load_specs_block_for_prompt(root.path()).is_none());
+
+        let backups = fs::read_dir(root.path().join(".akmon/specs-backup")).expect("backups");
+        let mut saved: Vec<String> = backups
+            .map(|d| fs::read_to_string(d.expect("dir").path().join("x.md")).expect("saved"))
+            .collect();
+        saved.sort();
+        assert_eq!(saved, ["first", "second"]);
     }
 }

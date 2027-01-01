@@ -467,7 +467,8 @@ where
         guard.history()
     }
 
-    /// Clears chat context and per-turn counters; optionally deletes `.akmon/specs/*.md`.
+    /// Clears chat context and per-turn counters; optionally moves `.akmon/specs/*.md` to a
+    /// new directory under `.akmon/specs-backup/`. No file is deleted.
     ///
     /// Does not reload `AKMON.md` or change the tool registry.
     pub fn clear_transcript_soft(

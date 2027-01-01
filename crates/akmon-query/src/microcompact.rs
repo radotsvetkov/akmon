@@ -27,7 +27,6 @@ fn clearable_explore_tool(name: &str) -> bool {
         "read_file"
             | "list_directory"
             | "search"
-            | "semantic_search"
             | "web_fetch"
             | "WebFetch"
             | "grep"
@@ -98,4 +97,30 @@ pub fn apply_microcompact_context(messages: &mut [Message], keep_recent_non_syst
     }
 
     u32::try_from(saved_tokens).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cleared(tool: &str) -> bool {
+        let output = ToolOutput::Success {
+            content: "result ".repeat(200),
+        };
+        let mut messages = [Message {
+            role: MessageRole::Tool,
+            content: json!({"tool_name": tool, "output": output}).to_string(),
+        }];
+        let _ = apply_microcompact_context(&mut messages, 0);
+        messages[0].content.contains(CLEARED)
+    }
+
+    /// `semantic_search` was removed in 3.0; a tool that reuses the name gets no special case.
+    #[test]
+    fn only_current_read_only_tools_are_cleared() {
+        assert!(cleared("read_file"));
+        assert!(cleared("search"));
+        assert!(!cleared("semantic_search"));
+        assert!(!cleared("write_file"));
+    }
 }
