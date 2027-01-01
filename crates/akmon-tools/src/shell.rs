@@ -1,6 +1,6 @@
 //! Allowlisted subprocess execution without invoking a shell interpreter.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -95,6 +95,39 @@ fn parse_whitespace_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((binary, args))
 }
 
+/// Git subcommands that only print, apart from the options refused by [`git_file_output_flag`].
+const GIT_PRINTING_SUBCOMMANDS: &[&str] = &[
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "log",
+    "reflog",
+    "rev-list",
+    "show",
+    "stash",
+    "whatchanged",
+];
+
+/// The `--output` option when `binary argv` is a git command that is otherwise read-only.
+///
+/// Policies commonly allow the prefixes `git log` and `git diff` as harmless, but `--output=<file>`
+/// makes them write any file the user can write. Commands whose purpose is to produce a file, such
+/// as `git archive --output=x`, are unaffected.
+fn git_file_output_flag(binary: &str, argv: &[String]) -> bool {
+    let is_git = Path::new(binary)
+        .file_stem()
+        .is_some_and(|n| n.eq_ignore_ascii_case("git"));
+    is_git
+        && argv
+            .iter()
+            .any(|a| GIT_PRINTING_SUBCOMMANDS.contains(&a.as_str()))
+        && argv
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--output" || a.starts_with("--output="))
+}
+
 fn truncate_outputs(
     stdout: &[u8],
     stderr: &[u8],
@@ -180,6 +213,13 @@ impl Tool for ShellTool {
                     message: format!("shell metacharacter detected in argument: {ch}"),
                 };
             }
+        }
+
+        if git_file_output_flag(&binary, &argv) {
+            return ToolOutput::Error {
+                code: ToolErrorCode::InvalidArgs,
+                message: "git option `--output` is not allowed: it writes a file".into(),
+            };
         }
 
         if !self.allowlisted(&binary, full_command) {
@@ -377,5 +417,37 @@ mod tests {
             combined.contains("[output truncated at 9KB]"),
             "combined={combined:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn git_output_option_cannot_write_files() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let target = dir.path().join("out");
+        let tool = ShellTool::new(vec!["git*".into()]);
+        let run = async |command: String| {
+            tool.execute(json!({"command": command}), &ctx(dir.path()))
+                .await
+        };
+        for init in [
+            "git init -q",
+            "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x",
+        ] {
+            assert!(matches!(run(init.into()).await, ToolOutput::Success { .. }));
+        }
+        for option in [
+            format!("--output={}", target.display()),
+            format!("--output {}", target.display()),
+        ] {
+            let out = run(format!("git log -1 --format=PAYLOAD {option}")).await;
+            let ToolOutput::Error { message, .. } = out else {
+                panic!("expected error: {out:?}");
+            };
+            assert!(message.contains("--output"), "{message}");
+            assert!(!target.exists());
+        }
+        assert!(matches!(
+            run("git log -1".into()).await,
+            ToolOutput::Success { .. }
+        ));
     }
 }
