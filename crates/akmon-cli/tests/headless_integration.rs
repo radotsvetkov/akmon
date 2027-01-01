@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
+use akmon_journal::{EventKind, ObjectStore, SessionGraph};
+use akmon_query::open_journal_read_only;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use uuid::Uuid;
@@ -508,4 +510,104 @@ fn text_run_names_the_recorded_session() {
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap_or_else(|| panic!("no session id: {stderr}"));
     assert_eq!(env.run(&url, &["verify", id]).status.code(), Some(0));
+}
+
+#[test]
+fn every_resumed_run_has_its_own_evidence_and_audit_files() {
+    let env = Env::new();
+    let url = mock_provider(vec![
+        Reply::Text("one", 5, 1),
+        Reply::Text("two", 5, 1),
+        Reply::Text("three", 5, 1),
+    ]);
+    let evidence = env.project.path().join(".akmon/evidence");
+    let audit = env.project.path().join(".akmon/audit");
+    let mut closed: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+    for resume in [false, true, true] {
+        let mut args = vec!["--output", "json", "--task", "go"];
+        if resume {
+            args.push("--continue");
+        }
+        let report = stdout_report(&env.run(&url, &args));
+        let id = report["session_id"].as_str().expect("session id");
+        for file in [
+            evidence.join(format!("{id}.json")),
+            audit.join(format!("{id}.jsonl")),
+        ] {
+            let bytes = std::fs::read(&file).expect("a file named after the session");
+            assert!(String::from_utf8_lossy(&bytes).contains(id), "{file:?}");
+            closed.push((file, bytes));
+        }
+        for (file, bytes) in &closed {
+            assert_eq!(&std::fs::read(file).expect("read"), bytes, "{file:?}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(evidence).expect("evidence").count(), 3);
+}
+
+/// The earlier session that the record of `session` says it goes on from.
+fn continued_session(env: &Env, session: Uuid) -> Option<Uuid> {
+    let dir = env.home.path().join("state/akmon/journal");
+    let journal = open_journal_read_only(&dir, session).expect("journaled session");
+    let graph = journal.graph.lock().expect("graph");
+    let history = graph.history().expect("history");
+    let EventKind::SessionStart { config_hash, .. } = &history[0].1.kind else {
+        panic!("first event must be SessionStart");
+    };
+    let config = journal
+        .store
+        .get(config_hash)
+        .expect("store")
+        .expect("config");
+    // Canonical CBOR: the key, a two-byte text header, then the 36 characters of the id.
+    let key = b"akmon_continues_session";
+    let at = config.windows(key.len()).position(|w| w == key)? + key.len() + 2;
+    let id = std::str::from_utf8(&config[at..at + 36]).expect("utf-8");
+    Some(id.parse().expect("uuid"))
+}
+
+#[test]
+fn a_resumed_run_records_the_session_it_continues_and_says_so_once() {
+    let env = Env::new();
+    let url = mock_provider(vec![
+        Reply::Text("one", 5, 1),
+        Reply::Text("two", 5, 1),
+        Reply::Text("plan", 5, 1),
+        Reply::Text("three", 5, 1),
+        Reply::Text("four", 5, 1),
+    ]);
+    let id = |report: &Value, key: &str| -> Uuid {
+        report[key].as_str().expect("id").parse().expect("uuid")
+    };
+    let first = stdout_report(&env.run(&url, &["--output", "json", "--task", "a"]));
+    let first = id(&first, "session_id");
+    assert_eq!(continued_session(&env, first), None);
+
+    let second = ["--continue", "--output", "json", "--task", "b"];
+    let second = id(&stdout_report(&env.run(&url, &second)), "session_id");
+    assert_eq!(continued_session(&env, second), Some(first));
+
+    // Both sessions of --architect start from the resumed conversation.
+    let third = [
+        "--architect",
+        "--continue",
+        "--output",
+        "json",
+        "--task",
+        "c",
+    ];
+    let third = stdout_report(&env.run(&url, &third));
+    let implementer = id(&third, "session_id");
+    assert_eq!(continued_session(&env, implementer), Some(second));
+    let planner = id(&third, "planner_session_id");
+    assert_eq!(continued_session(&env, planner), Some(second));
+
+    let out = env.run(&url, &["--continue", "--task", "d"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stderr.matches(&implementer.to_string()).count(),
+        1,
+        "{stderr}"
+    );
 }

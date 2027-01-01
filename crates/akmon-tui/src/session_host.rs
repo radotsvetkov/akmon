@@ -122,6 +122,8 @@ async fn full_tools(config: &TuiLaunchConfig) -> Vec<Box<dyn akmon_tools::Tool>>
 /// What differs between a main session and an `/architect` planning session.
 struct SessionSpec<'a> {
     id: Uuid,
+    /// Closed session whose conversation this one goes on from; recorded in the journal.
+    continues: Option<Uuid>,
     model: &'a str,
     plan_mode: bool,
     context: Vec<Message>,
@@ -174,7 +176,8 @@ async fn open_session(
         model_estimates: config.model_estimates.clone(),
         ..AgentConfig::default()
     };
-    let journal = open_default_journal_handle(spec.id).map_err(|e| format!("journal: {e}"))?;
+    let mut journal = open_default_journal_handle(spec.id).map_err(|e| format!("journal: {e}"))?;
+    journal.continues = spec.continues;
     let mut session = AgentSession::new(
         agent_config,
         Arc::new(PolicyEngine::new(policy_mode)),
@@ -249,6 +252,8 @@ pub(crate) struct SessionHost {
     /// Conversation to restore into the next session, and the session id it belongs to.
     context: Vec<Message>,
     context_id: Option<Uuid>,
+    /// Closed session that the session `context_id` goes on from.
+    continues: Option<Uuid>,
     custom_audit_log: CustomAuditLog,
 }
 
@@ -287,6 +292,7 @@ impl SessionHost {
             last_opened: None,
             context: Vec::new(),
             context_id: None,
+            continues: None,
             custom_audit_log,
         }
     }
@@ -335,6 +341,7 @@ impl SessionHost {
         if let Some(open) = self.open.take() {
             self.context = open.session.context_messages().to_vec();
             self.context_id = Some(open.config.session_id);
+            self.continues = None;
             if let CustomAuditLog::Reserved(path) = &self.custom_audit_log
                 && !open.session.audit_events().is_empty()
             {
@@ -344,13 +351,11 @@ impl SessionHost {
     }
 
     /// Forgets the conversation (`/clear`). Files on disk are kept.
-    pub(crate) fn clear_conversation(&mut self) -> std::io::Result<()> {
+    pub(crate) fn clear_conversation(&mut self) {
         self.context.clear();
-        match &mut self.open {
-            Some(open) => open
-                .session
-                .clear_transcript_soft(&open.config.project_root, false),
-            None => Ok(()),
+        self.continues = None;
+        if let Some(open) = &mut self.open {
+            open.session.clear_transcript_soft();
         }
     }
 
@@ -365,6 +370,8 @@ impl SessionHost {
         self.close();
         let spec = SessionSpec {
             id: Uuid::new_v4(),
+            // The planner works from this conversation when there is one.
+            continues: self.context_id.filter(|_| !self.context.is_empty()),
             model,
             plan_mode: true,
             context: self.context.clone(),
@@ -381,12 +388,14 @@ impl SessionHost {
         }
         if self.context_id != Some(config.session_id) {
             self.context.clear();
+            self.continues = None;
         }
         self.assign_custom_audit_log(&mut config);
         let id = config.session_id;
         let model = config.model_name.clone();
         let spec = SessionSpec {
             id,
+            continues: self.continues,
             model: &model,
             plan_mode: false,
             context: self.context.clone(),
@@ -430,6 +439,7 @@ impl SessionHost {
         {
             self.context = tui_messages_to_model_messages(messages);
             self.context_id = Some(config.session_id);
+            self.continues = None;
         }
     }
 
@@ -450,15 +460,12 @@ impl SessionHost {
         };
         if self.context_id == Some(old) {
             self.context_id = Some(config.session_id);
+            // The agent session tells the user about this when its first turn starts.
+            if !self.context.is_empty() {
+                self.continues = Some(old);
+            }
         }
         let _ = self.bridge_tx.send(BridgeMsg::SessionChanged);
-        if !self.context.is_empty() {
-            let _ = self.bridge_tx.send(BridgeMsg::StatusInfo(format!(
-                "Recording continues in session {}; session {} is closed.",
-                short_id(config.session_id),
-                short_id(old)
-            )));
-        }
         config
     }
 }

@@ -913,11 +913,8 @@ fn handle_key(
         } else {
             // Desync (e.g. resumed session): deny so the agent run cannot hang with a dead UI.
             if let Some(tx) = app.ui_command_tx.as_ref() {
-                let _ = tx.send(UiCommand::Confirm {
-                    allow: false,
-                    remember_for_session: false,
-                    allow_all_writes_session: false,
-                    shell_allow_prefix: None,
+                let _ = tx.send(UiCommand::DenyUnattended {
+                    reason: "the permission prompt was not shown".into(),
                 });
             }
             app.mark_confirmation_answered(false);
@@ -1900,7 +1897,7 @@ mod input_mouse_tests {
     use ratatui::layout::Rect;
     use uuid::Uuid;
 
-    use super::handle_input_left_click;
+    use super::*;
     use crate::TuiApp;
     use crate::config::TuiLaunchConfig;
 
@@ -1941,6 +1938,33 @@ mod input_mouse_tests {
             journal_resume: false,
             model_estimates: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_missing_permission_prompt_is_denied_as_unattended() {
+        let config = cfg();
+        let mut app = TuiApp::new(config.clone());
+        app.overlays.awaiting_confirmation = true;
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        app.set_ui_command_tx(ui_tx);
+        let (task_tx, _task_rx) = mpsc::unbounded_channel();
+        let (project_tx, _project_rx) = mpsc::unbounded_channel();
+        let handled = handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            80,
+            24,
+            &task_tx,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(config)),
+            project_tx,
+        );
+        assert!(matches!(handled, Ok(true)));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(UiCommand::DenyUnattended { .. })
+        ));
+        assert!(!app.overlays.awaiting_confirmation);
     }
 
     #[test]

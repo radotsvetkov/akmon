@@ -543,7 +543,7 @@ fn concrete_permissions_relativize_in_root_and_absolutize_outside() {
 
 /// Evaluates every concrete permission of a call with the built-in Dev profile: the call is
 /// allowed only when all of them are (the dispatch loop's semantics).
-fn dev_allows(tool: &dyn Tool, name: &str, args: &Value, root: &Path) -> bool {
+fn dev_allows(tool: &dyn Tool, name: &str, args: &Value, root: &std::path::Path) -> bool {
     let cfg = akmon_core::built_in_policy_profile(akmon_core::PolicyProfileName::Dev);
     concrete_permissions(tool, name, args, root)
         .iter()

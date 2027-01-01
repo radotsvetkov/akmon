@@ -21,6 +21,12 @@ pub enum UiCommand {
         /// When `allow` and set, shell commands starting with this prefix skip further prompts.
         shell_allow_prefix: Option<String>,
     },
+    /// Deny a pending policy prompt that the user was never shown, so that the run cannot hang. It is
+    /// recorded as an automatic denial and not as the user's decision.
+    DenyUnattended {
+        /// Why nobody could be asked.
+        reason: String,
+    },
     /// Request a graceful stop after the in-flight tool batch completes.
     Interrupt,
     /// Answer a pending `ask_followup` tool (interactive TUI only).

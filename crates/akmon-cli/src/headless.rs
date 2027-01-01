@@ -102,7 +102,11 @@ impl HeadlessContext<'_> {
             ..spec.config
         };
         let journal = match open_default_journal_handle(config.session_id) {
-            Ok(j) => j,
+            Ok(mut journal) => {
+                // Recorded in the evidence; the session also tells the user.
+                journal.continues = self.resumed_session_id;
+                journal
+            }
             Err(e) => exit_early_config_error(cli, format!("journal: {e}"), 2),
         };
         let mut session = match AgentSession::new(
@@ -384,10 +388,7 @@ pub(crate) async fn run_headless(
     let session_id = uuid::Uuid::new_v4();
     let started_at = UtcTimestamp::now();
     let (resumed_session_id, context) = match resumed {
-        Some((resumed, messages)) => {
-            eprintln!("akmon: continuing session {resumed} as new session {session_id}");
-            (Some(resumed), messages)
-        }
+        Some((resumed, messages)) => (Some(resumed), messages),
         None => (None, Vec::new()),
     };
 

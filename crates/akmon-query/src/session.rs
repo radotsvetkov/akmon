@@ -1,7 +1,7 @@
 //! Agent session: owns FSM state, provider, tools, and the main query loop.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -252,7 +252,7 @@ where
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .session_id();
             format!(
-                "Session {ended} has ended and its record is closed. This run is recorded as a new session: {}",
+                "Continuing session {ended}. Its record stays as it is; this run is recorded as a new session: {}",
                 config.session_id
             )
         });
@@ -383,14 +383,7 @@ where
 
     /// Clears chat context and per-turn counters. Touches no file, does not reload `AKMON.md` and
     /// does not change the tool registry.
-    ///
-    /// Both parameters are unused: nothing ever asked for the specs directory to be cleared. They
-    /// stay until the callers stop passing them.
-    pub fn clear_transcript_soft(
-        &mut self,
-        _project_root: &Path,
-        _delete_specs: bool,
-    ) -> std::io::Result<()> {
+    pub fn clear_transcript_soft(&mut self) {
         self.context.clear();
         self.result_text.clear();
         self.tool_call_summaries.clear();
@@ -399,7 +392,6 @@ where
         self.modified_paths.clear();
         self.last_assistant_snippet = None;
         self.user_turns_finished = 0;
-        Ok(())
     }
 
     fn record_run_finished_success(&mut self) {

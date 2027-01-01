@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use akmon_core::{
-    AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyVerdict, save_plan_markdown,
+    AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, save_plan_markdown,
     write_audit_jsonl,
 };
 use akmon_models::OllamaProbe;
@@ -159,6 +159,28 @@ impl TurnRunner {
     }
 }
 
+/// The answer to a pending policy prompt that `cmd` stands for, if it is one.
+fn policy_reply(cmd: UiCommand) -> Option<InteractivePolicyReply> {
+    match cmd {
+        UiCommand::Confirm {
+            allow: true,
+            remember_for_session,
+            allow_all_writes_session,
+            shell_allow_prefix,
+        } => Some(InteractivePolicyReply {
+            remember_for_session,
+            allow_all_writes_session,
+            shell_allow_prefix,
+            ..InteractivePolicyReply::allow_once()
+        }),
+        UiCommand::Confirm { allow: false, .. } => Some(InteractivePolicyReply::deny()),
+        UiCommand::DenyUnattended { reason } => {
+            Some(InteractivePolicyReply::deny_unattended(reason))
+        }
+        UiCommand::QuestionAnswer { .. } | UiCommand::Interrupt => None,
+    }
+}
+
 /// Owns the long-lived agent session and executes each user task sequentially.
 ///
 /// `shared_config` is updated by the TUI (`/reset`, `/model`, `/resume`); `reload_notify` replaces
@@ -180,28 +202,6 @@ pub async fn run_agent_loop(
     tokio::spawn(async move {
         while let Some(cmd) = ui_cmd_rx.recv().await {
             match cmd {
-                UiCommand::Confirm {
-                    allow,
-                    remember_for_session,
-                    allow_all_writes_session,
-                    shell_allow_prefix,
-                } => {
-                    let reply = InteractivePolicyReply {
-                        verdict: if allow {
-                            PolicyVerdict::Allow
-                        } else {
-                            PolicyVerdict::Deny
-                        },
-                        remember_for_session: allow && remember_for_session,
-                        allow_all_writes_session: allow && allow_all_writes_session,
-                        shell_allow_prefix: if allow { shell_allow_prefix } else { None },
-                        denial_reason: None,
-                    };
-                    let guard = slot_for_ui.lock().await;
-                    if let Some(tx) = guard.as_ref() {
-                        let _ = tx.send(reply).await;
-                    }
-                }
                 UiCommand::QuestionAnswer { answer } => {
                     let guard = q_slot_for_ui.lock().await;
                     if let Some(tx) = guard.as_ref() {
@@ -209,6 +209,12 @@ pub async fn run_agent_loop(
                     }
                 }
                 UiCommand::Interrupt => interrupt_ui.store(true, Ordering::SeqCst),
+                verdict => {
+                    let guard = slot_for_ui.lock().await;
+                    if let (Some(tx), Some(reply)) = (guard.as_ref(), policy_reply(verdict)) {
+                        let _ = tx.send(reply).await;
+                    }
+                }
             }
         }
     });
@@ -239,13 +245,11 @@ pub async fn run_agent_loop(
                         let _ =
                             write_handoff_file(&open.session, &cfg.project_root, &cfg.model_name);
                     }
-                    match host.clear_conversation() {
-                        Ok(()) => runner.status(
-                            "Agent context cleared. AKMON.md and .akmon/specs notes are unchanged."
-                                .into(),
-                        ),
-                        Err(e) => report_error(&bridge_tx, format!("/clear: {e}")),
-                    }
+                    host.clear_conversation();
+                    runner.status(
+                        "Agent context cleared. AKMON.md and .akmon/specs notes are unchanged."
+                            .into(),
+                    );
                 }
             },
             recv = task_rx.recv() => {

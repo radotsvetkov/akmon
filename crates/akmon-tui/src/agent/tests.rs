@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use akmon_journal::{EventKind, SessionGraph};
+use akmon_journal::{EventKind, ObjectStore, SessionGraph};
 use akmon_query::{default_journal_dir, open_journal_read_only};
 use uuid::Uuid;
 
@@ -215,6 +215,45 @@ fn verified_user_turns(session: Uuid) -> usize {
         .count()
 }
 
+/// The earlier session that the record of `session` says it goes on from.
+fn continued_session(session: Uuid) -> Option<Uuid> {
+    let dir = default_journal_dir().expect("journal dir");
+    let journal = open_journal_read_only(&dir, session).expect("journaled session");
+    let graph = journal.graph.lock().expect("graph");
+    let history = graph.history().expect("history");
+    let EventKind::SessionStart { config_hash, .. } = &history[0].1.kind else {
+        panic!("first event must be SessionStart");
+    };
+    let config = journal
+        .store
+        .get(config_hash)
+        .expect("store")
+        .expect("config");
+    // Canonical CBOR: the key, a two-byte text header, then the 36 characters of the id.
+    let key = b"akmon_continues_session";
+    let at = config.windows(key.len()).position(|w| w == key)? + key.len() + 2;
+    let id = std::str::from_utf8(&config[at..at + 36]).expect("utf-8");
+    Some(id.parse().expect("uuid"))
+}
+
+#[test]
+fn a_prompt_that_was_never_shown_is_denied_automatically_and_not_by_the_user() {
+    let reply = policy_reply(UiCommand::DenyUnattended {
+        reason: "not shown".into(),
+    });
+    assert_eq!(
+        reply,
+        Some(InteractivePolicyReply::deny_unattended("not shown"))
+    );
+    let by_user = policy_reply(UiCommand::Confirm {
+        allow: false,
+        remember_for_session: true,
+        allow_all_writes_session: true,
+        shell_allow_prefix: Some("git".into()),
+    });
+    assert_eq!(by_user, Some(InteractivePolicyReply::deny()));
+}
+
 #[test]
 fn slash_commands_that_replace_the_session_record_every_turn() {
     in_fresh_home(
@@ -237,6 +276,11 @@ fn slash_commands_that_replace_the_session_record_every_turn() {
                 assert_eq!(verified_user_turns(*id), 1, "turn {i}");
                 assert!(default_audit_log_path(project, *id).is_file(), "turn {i}");
             }
+            // /model and /architect go on with the conversation, /reset does not.
+            assert_eq!(continued_session(first), None);
+            assert_eq!(continued_session(other_model), Some(first));
+            assert_eq!(continued_session(architect), Some(other_model));
+            assert_eq!(continued_session(reset), None);
             // Model and conversation of: first, second, planner, implementer, after /reset.
             let requests = requests.lock().expect("requests");
             let sent: Vec<(String, bool)> = requests
@@ -273,12 +317,20 @@ fn slash_resume_continues_the_conversation_in_a_verifiable_session() {
             assert_ne!(first, second);
             ui.slash(&format!("/resume {first}"));
             let resumed = ui.turn("what was it?", false).await;
+            let notices = ui.app.messages.iter().filter(|m| {
+                matches!(m, TuiMessage::SystemInfo { content }
+                    if content.contains(&first.to_string()[..8])
+                        && content.contains(&resumed.to_string()[..8]))
+            });
+            assert_eq!(notices.count(), 1, "{:?}", ui.app.messages);
             // A resumed transcript must not come back after /reset.
             ui.slash("/reset");
             ui.turn("anything?", false).await;
             assert_eq!(ui.quit().await, Vec::<String>::new());
             // Resuming leaves the earlier session closed and verifiable.
             assert_ne!(first, resumed);
+            assert_eq!(continued_session(resumed), Some(first));
+            assert_eq!(continued_session(second), None);
             for id in [first, second, resumed] {
                 assert_eq!(verified_user_turns(id), 1);
             }
@@ -338,6 +390,8 @@ fn a_continued_conversation_becomes_the_last_one_for_the_next_continue() {
             ui.slash("/reset");
             ui.quit().await;
             assert_eq!(last_session(project), other_model);
+            assert_eq!(continued_session(continued), Some(headless));
+            assert_eq!(continued_session(other_model), Some(continued));
         },
     );
 }
