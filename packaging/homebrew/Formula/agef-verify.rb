@@ -1,24 +1,24 @@
 class AgefVerify < Formula
   desc "Standalone offline verifier for AGEF agent-evidence bundles"
   homepage "https://github.com/radotsvetkov/akmon"
-  version "3.1.0"
+  version "3.1.1"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.0/agef-verify-darwin-arm64"
-      sha256 "84ae0860f1ee7392ebfe72e4b4c3aa35a2d6ab47be2574e58ac2b017641f078f"
+      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.1/agef-verify-darwin-arm64"
+      sha256 "a031c4948d5308e0d4a41f85d6e048f6602eae9ac7eb725d5f7acf8059844c34"
     end
     on_intel do
-      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.0/agef-verify-darwin-x86_64"
-      sha256 "b006377760f974e4569996b6aec6c845ff1e97477d5d2c234c71197ac6401523"
+      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.1/agef-verify-darwin-x86_64"
+      sha256 "177fb705da7d9b140982f8bb217c32e600b68eebea8bec875d48b096ccb735dc"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.0/agef-verify-linux-x86_64"
-      sha256 "bbc808e2d01c96c2764da2b913bdc11c3446883bc62a4e029186201851ea336f"
+      url "https://github.com/radotsvetkov/akmon/releases/download/v3.1.1/agef-verify-linux-x86_64"
+      sha256 "3d26c0d24e6838e4647e51690ac515dc9faffd9c588513a17bf16c60633a60d1"
     end
   end
 
