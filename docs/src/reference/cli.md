@@ -179,7 +179,7 @@ Example (`akmon --output json --task "..."`):
 Fields that appear when they apply:
 
 - `unattended_denials[]`: requests that were denied because nobody could approve them, each with `request` and `reason`.
-- `resumed_session_id`: the earlier session whose conversation this run continued.
+- `resumed_session_id`: the earlier session whose conversation this run continued. The sealed bundle has it too ([Headless mode](../usage/headless.md#continuing-a-conversation)).
 - `planner_session_id`: the planning session of an `--architect` run. The totals include the planner.
 
 The `provider_resolution` field is additive (automation may ignore it). When present, `candidates` lists every resolver branch in priority order with human-readable reasons; it is safe to log (no secret values).

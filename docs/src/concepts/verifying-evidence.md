@@ -71,7 +71,8 @@ If the bundle holds timestamps, `prove-openssl` exports those too and prints an 
 | Headline | What to conclude |
 | --- | --- |
 | `verified bundle: integrity OK; signature verified by key_id=<id>` | Intact and signed by a key you trust. |
-| `…; signature present but NOT verified (…integrity only)` | Signed, but not by any key you supplied. Get the right key out of band, or treat as unsigned. |
+| `KEY MISMATCH: the supplied --verify-key did NOT sign this bundle; …` | The key you hold did not sign this. Do not rely on it until you know why. The exit code is `0` unless you pass `--require-signature`. |
+| `…; signature present but NOT verified (…integrity only)` | Signed, but you supplied no key. Get it out of band, or treat the bundle as unsigned. |
 | `…; UNSIGNED (integrity only)` | No signature. Integrity alone proves little. |
 | `bundle verification FAILED` | Do not rely on it. The violations list says what broke. |
 

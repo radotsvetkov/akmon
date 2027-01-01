@@ -65,10 +65,10 @@ GenAI message content is opt-in in OpenTelemetry, so many traces carry metadata 
 | Level | Meaning |
 | --- | --- |
 | `full` | Every slot holds real captured content. |
-| `partial` | Some slots do, or some content was seen that could not be imported. |
+| `partial` | Some slots do, or a recorded call or an unrecognized operation had content that could not be imported. |
 | `structural` | None do: the shape of the session (calls, tools, timing, models) without content. |
 
-`full` is about the calls that were imported. It does not say that the trace was complete. [Capture levels](../concepts/capture-levels.md) explains what lowers a level, what is reported as an omission, and what cannot be detected.
+`full` is about the calls that were imported. It does not say that the trace was complete. Known operations that Akmon skips, such as speech, do not lower the level, even when they carried content. They are listed as omissions, so read those too. [Capture levels](../concepts/capture-levels.md) explains what lowers a level, what is reported as an omission, and what cannot be detected.
 
 The importer prints a warning on stderr when something is missing, for example a span whose parent is not in the input. The same facts go into the signed record and appear in verification reports.
 

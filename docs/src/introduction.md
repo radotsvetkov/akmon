@@ -2,7 +2,7 @@
 
 Akmon does one job: it **seals an AI agent session into one signed file that a stranger can verify offline**.
 
-You hand over a single `.akmon` bundle and a public key. The person on the other end, an auditor, a regulator, a customer, or your own incident team, checks it with the small `agef-verify` binary or with stock OpenSSL 3. They do not need an Akmon install or a cloud account, and they do not have to take your word for the contents.
+You hand over a single `.akmon` bundle and a public key. The person on the other end, an auditor, a regulator, a customer, or your own incident team, checks it with the small `agef-verify` binary. They do not need an Akmon install or a cloud account, and they do not have to take your word that the record is unchanged since you sealed it.
 
 ```bash
 akmon bundle keygen --out signer.pk8 --public-out signer.pub
@@ -25,8 +25,8 @@ Akmon turns a session into evidence that survives that test:
 - **Tamper-evident.** Every event and payload is content-addressed and hash-linked. One value, the session head, commits to the whole record. Changing, adding, or removing anything breaks verification.
 - **Signed.** An Ed25519 signature over the head says which key sealed the record. A separate operator attestation can record the person who approved it.
 - **Dated, if you want it.** A trusted timestamp from an independent authority shows that the signature existed no later than a given time.
-- **Offline-verifiable.** The bundle is one portable file. Verification needs only the file, the public key, and `agef-verify` or OpenSSL 3.
-- **Honest about what it captured.** An imported session carries a capture level (`full`, `partial`, or `structural`) and a list of known omissions inside the signed record. Verification reports show both.
+- **Offline-verifiable.** The bundle is one portable file. Verification needs only the file, the public key and `agef-verify`. Stock OpenSSL 3 can check the signature too, but not the contents.
+- **Honest about what it captured.** An imported session carries a capture level (`full`, `partial` or `structural`) and a list of known omissions inside the signed record. Verification reports show both.
 
 ## Where sessions come from
 

@@ -49,7 +49,7 @@ The same verification flags as [`akmon bundle verify`](./bundle-verify.md):
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Passed. Without `--require-signature` this means **integrity only**, also when your `--verify-key` did not match. Check `signature_verified` in JSON. |
+| `0` | Passed. Without `--require-signature` this means **integrity only**, also when your `--verify-key` did not sign the bundle (headline `KEY MISMATCH`). Check `signature_verified` in JSON. |
 | `1` | Failed, including a malformed, corrupt, truncated, or oversized archive. |
 | `2` | Usage error. |
 | `3` | I/O or environment error: bundle, key or CA file missing or unreadable, invalid key file, or a `--tsa-ca` file without a CA certificate. |

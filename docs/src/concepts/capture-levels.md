@@ -11,7 +11,7 @@ Akmon counts **content slots**: the request and the response of every provider (
 | Level | Meaning | Typical source |
 | --- | --- | --- |
 | `full` | Every slot holds real captured content. | The bundled reference agent; an OpenTelemetry trace with message content enabled. |
-| `partial` | Some slots hold content, some do not, or content was seen that could not be imported. | A trace where content was captured for some calls, or cut off. |
+| `partial` | Some slots hold content and some do not, or a recorded call or an unrecognized operation had content that could not be imported. | A trace where content was captured for some calls, or cut off. |
 | `structural` | No slot holds content. The record shows which models and tools were called, in what order, when, and with what outcome. | An OpenTelemetry trace with default settings (content capture off). |
 | `unknown` | The record of how the session was captured is missing, redacted or not recognized. | A bundle from another producer, or one whose capture record was redacted. |
 
@@ -36,9 +36,11 @@ No tool can prove that everything an agent did was recorded. Verification report
 ### What is reported without changing the level
 
 - Spans whose parent is not in the input. The trace may be cut off.
-- Skipped operations, by name and count, for example an agent wrapper span or a speech recording.
+- Operations that Akmon knows and skips, by name and count, for example an agent wrapper span or a speech recording. **This holds even when the skipped span carried content.** The import warning and the report then say how many of the skipped spans had content.
 - Attributes or events the source says it dropped.
 - Log records that match no imported call.
+
+So a `full` bundle can still lack content that the importer saw. Read the known omissions as well as the level.
 
 These appear as warnings on import and seal, in `known_omissions` in the JSON output of `akmon seal`, and under "known omissions" in verification reports. They are part of the signed record.
 
@@ -60,7 +62,7 @@ These appear as warnings on import and seal, in `known_omissions` in the JSON ou
 agef-verify audit.akmon --verify-key signer.pub --require-signature --require-capture full
 ```
 
-`--require-capture full` fails on `partial`, `structural` and `unknown`. It also fails when content was redacted, for reference-agent sessions too. The reported level stays what it was at capture; the report lists the redacted objects separately.
+`--require-capture full` fails on `partial`, `structural` and `unknown`. It also fails when content was redacted, for reference-agent sessions too. The reported level stays what it was at capture, so a redacted copy can still show `FULL`. The headline and the list of redacted objects say what was removed.
 
 Decide up front which kinds of evidence need full content, and gate on it.
 

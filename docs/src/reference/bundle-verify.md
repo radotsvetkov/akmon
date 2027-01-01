@@ -54,7 +54,8 @@ The human headline states exactly what was established:
 | Headline | Meaning |
 | --- | --- |
 | `verified bundle: integrity OK; signature verified by key_id=<id>` | Contents match the head, and a trusted key signed it. |
-| `verified bundle: integrity OK; signature present but NOT verified (…integrity only)` | Signed, but not by any key you supplied. |
+| `KEY MISMATCH: the supplied --verify-key did NOT sign this bundle; integrity OK; …` | You supplied a key, and it did not sign this bundle. The exit code is still `0` unless you pass `--require-signature`. The same applies to `--operator-key`. |
+| `verified bundle: integrity OK; signature present but NOT verified (…integrity only)` | Signed, but you supplied no key. |
 | `verified bundle: integrity OK; UNSIGNED (integrity only)` | No signature at all. |
 | `bundle verification FAILED` | Something does not match, or a requirement is not met. The headline names the first reason; the violations list has all of them. |
 
@@ -111,6 +112,7 @@ None of these is a trusted time. The body also shows the **unsigned metadata** (
 | | `timestamp_invalid` | A token from a CA you trust fails a check. |
 | | others, such as `object_hash_mismatch` | The contents do not match the head. |
 | `warnings` | `key_id_mismatch`, `key_id_malformed` | The unsigned key label is wrong. |
+| | `verify_key_did_not_sign`, `operator_key_did_not_sign` | You supplied a key, and it did not sign this bundle. |
 | | `manifest_created_at_mismatch`, `manifest_ended_at_mismatch` | Unsigned metadata disagrees with the events. |
 | | `activity_window_mismatch`, `import_record_field_ignored` | The import record is odd or has fields that could not be read. |
 | | `malformed_redaction_sentinel` | An object looks like a sentinel but is not a valid one. |
@@ -122,7 +124,7 @@ Errors that stop verification before a report exists (unreadable file, bad key f
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Passed: integrity plus any `--require-*` requirements. |
+| `0` | Passed: integrity plus any `--require-*` requirements. Also on `KEY MISMATCH` without `--require-signature`. |
 | `1` | Failed, including a malformed, corrupt, truncated, or oversized archive. |
 | `2` | Usage error. |
 | `3` | I/O or environment error, for example a missing bundle, an invalid key file, or a `--tsa-ca` file without a CA certificate. |

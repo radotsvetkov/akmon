@@ -24,7 +24,7 @@ None of the projects below proves that every action was captured. Neither does A
 | Project | What is recorded | Who signs | Check by a third party |
 | --- | --- | --- | --- |
 | **Akmon** 3.1.0 | A whole session: model requests and responses, tool inputs and outputs, as far as the trace holds them. The capture level is in the signed record. | The holder of an Ed25519 key you create. Optional separate signature by an operator. | Offline, with `agef-verify` and a public key the verifier supplies. The signature and timestamps can be checked with OpenSSL. |
-| [Microsoft Agent Governance Toolkit](https://microsoft.github.io/agent-governance-toolkit/tutorials/33-offline-verifiable-receipts/) | One receipt per MCP tool call: the policy decision and a hash of the arguments. | The toolkit's receipt signer (Ed25519). An external authorizer is optional. | Offline, with a [Python script](https://raw.githubusercontent.com/microsoft/agent-governance-toolkit/main/agent-governance-python/agentmesh-integrations/mcp-receipt-governed/scripts/verify_receipts.py). The script checks each receipt against the key inside it and has no option to pin the receipt signer. The library accepts trusted keys. |
+| [Microsoft Agent Governance Toolkit](https://microsoft.github.io/agent-governance-toolkit/tutorials/33-offline-verifiable-receipts/) | One hash-chained receipt per MCP tool call: the policy decision and a hash of the arguments. | The toolkit's receipt signer (Ed25519). An external authorizer is optional. | Offline, with a [Python script](https://raw.githubusercontent.com/microsoft/agent-governance-toolkit/main/agent-governance-python/agentmesh-integrations/mcp-receipt-governed/scripts/verify_receipts.py). The script checks each receipt against the key inside it and has no option to pin the receipt signer. The library accepts trusted keys. |
 | [TRACE](https://raw.githubusercontent.com/agentrust-io/trace-spec/main/README.md) | A signed summary per run: model, platform, policy, data class, transcript hash and call count. Not the events. | The producer of the record. | Offline, with the public key. |
 | [NovaFabric](https://raw.githubusercontent.com/MSKazemi/novafabric/HEAD/README.md) | A whole run with prompts and replies, with replay, diff and redaction. | The exporter of the signed evidence ZIP. | Offline, with `sha256sum` and an Ed25519 verifier, without NovaFabric. |
 | [Asqav](https://raw.githubusercontent.com/jagmarques/asqav-sdk/HEAD/README.md) | One receipt per action. In cloud mode, hashes only. | Asqav's commercial signing service (ML-DSA-65), or a local key (Ed25519, ES256). | Offline, with a snapshot of the keys. |
@@ -39,20 +39,22 @@ None of the projects below proves that every action was captured. Neither does A
 
 ## Time, omissions, input and maturity
 
+The omissions column says what shows that something was removed after it was recorded, or never handed over. The same rule applies to every project, Akmon included: a hash chain or one signature over a whole record reveals a removal from inside it. It does not reveal a cut-off end or a record that was never shown, unless the table names something that does.
+
 | Project | Trusted time | Help against omissions | OpenTelemetry input | Maturity (1 January 2027) |
 | --- | --- | --- | --- | --- |
-| **Akmon** | RFC 3161, optional, stored in the bundle and checked offline against a CA the verifier supplies. Revocation is not checked. | Reports gaps it can see in the trace, such as missing parents. **No external checkpoint, and no numbering across sessions.** | Yes: a trace file you already have (OTLP/JSON). **No live collector.** | 37 stars |
-| Microsoft toolkit | None found | None found | None found | v4.1.0, 6,886 stars |
+| **Akmon** | RFC 3161, optional, stored in the bundle and checked offline against a CA the verifier supplies. Revocation is not checked. | Removing anything from a sealed session breaks the signed head. Reports gaps it can see in the trace, such as missing parents. **No external checkpoint, and no numbering across sessions.** | Yes: a trace file you already have (OTLP/JSON). **No live collector.** | 37 stars |
+| Microsoft toolkit | None found | Hash-chained receipts: removing one from the middle is detected. We found nothing for a cut-off end | None found | v4.1.0, 6,886 stars |
 | TRACE | Anchoring is a field the producer fills in | Call count in the record | None found | Developer preview, v0.11.0, 49 stars, Linux Foundation project |
-| NovaFabric | RFC 3161, optional. Sealing is marked experimental | None found | Records and emits GenAI spans. We did not find a way to seal someone else's trace | Formats before 1.0, v0.129.0, 10 stars |
-| Asqav | Independent witnesses | None found | None found | Commercial service, source-available SDK, 618 stars |
-| Pipelock | Optional anchoring of checkpoints in Rekor | Its evidence report has a completeness score, with the limits stated | None found (it can send events as OTLP) | v3.10.0, 1,081 stars |
+| NovaFabric | RFC 3161, optional. Sealing is marked experimental | Signed digests of the exported bundle. A Merkle log for its seals, marked experimental | Records and emits GenAI spans. We did not find a way to seal someone else's trace | Formats before 1.0, v0.129.0, 10 stars |
+| Asqav | Independent witnesses | Hash-chained receipts | None found | Commercial service, source-available SDK, 618 stars |
+| Pipelock | Optional anchoring of checkpoints in Rekor | Hash-chained log with signed checkpoints. Its evidence report has a completeness score, with the limits stated | None found (it can send events as OTLP) | v3.10.0, 1,081 stars |
 | Chainloop | Timestamp authority, optional | None found | None found | v1.144.1, 636 stars |
-| halo-record | RFC 3161, optional | External checkpoints with a record count | Yes, an adapter for GenAI spans | v0.2.47, 86 stars |
-| Trail | None found | None found | Records through OpenTelemetry itself. We did not find an import for finished traces | v1.0.1, 4 stars |
+| halo-record | RFC 3161, optional | Hash-chained records, and external checkpoints with a record count | Yes, an adapter for GenAI spans | v0.2.47, 86 stars |
+| Trail | None found | One signature over a Merkle root: spans removed from a signed session are detected. We found nothing for a missing session | Records through OpenTelemetry itself. We did not find an import for finished traces | v1.0.1, 4 stars |
 | OpenWright | None found | Merkle log with checkpoints | Yes, a [live collector](https://raw.githubusercontent.com/allthingsN/openwright/HEAD/docs/ARCHITECTURE.md) | No GitHub release, 2 stars |
 | Tellproof | None found | Numbered batches, and a coverage figure against billed usage. It says that deleting the newest batches cannot be seen from the local log alone | Yes, live or from a file | v0.5.2, 2 stars |
-| Erebus | RFC 3161 | Transparency log and inclusion proofs | None found | v0.6.3, 6 stars |
+| Erebus | RFC 3161 | Hash-chained receipts, transparency log and inclusion proofs | None found | v0.6.3, 6 stars |
 | Obsigna | None found | Numbered, chained receipts. It documents that a cut-off end of an open chain cannot be detected | None found | v0.32.0, 23 stars |
 
 ## Where Akmon is behind
