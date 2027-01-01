@@ -8,13 +8,14 @@ Teams generating sanitized derivative bundles for external review without exposi
 
 ## What you will have at the end
 
-- A derivative `.akmon` bundle with selected objects replaced by redaction sentinels.
+- A derivative `.akmon` bundle with selected objects replaced by redaction sentinels. Verifiers see how many objects were redacted, and the reason you gave.
 - A reproducible command trail with explicit rationale (`--reason`).
 
 ## Prerequisites
 
 - Source session UUID.
-- Object hashes to redact (typically found via `akmon inspect --resolve`).
+- Object hashes to redact (find them with `akmon inspect <session-id> --resolve`).
+- Your signing key, because the derivative has to be signed again.
 - Writable destination path for `--output`.
 
 ## Steps
@@ -41,13 +42,35 @@ akmon redact <session-id> \
   --reason "PII removal"
 ```
 
-2. For multiple objects, repeat `--object`.
+2. For multiple objects, repeat `--object`. **The same text is often stored in more than one object.** A user's question, for example, is in the user turn, in the request of every later model call, and perhaps in a tool input. Redact each of them.
 
-3. Verify derivative bundle before sharing:
+3. Check that the text is really gone:
 
 ```bash
-akmon bundle import sanitized.akmon --verify-only
+mkdir check
+zstd -dc sanitized.akmon | tar -xf - -C check
+grep -rl "text that must not be there" check && echo "STILL PRESENT"
 ```
+
+Text inside JSON can be escaped (quotes, line breaks), so search for short, plain pieces of it.
+
+4. Sign the derivative, add a timestamp if the date matters, and verify it:
+
+```bash
+akmon bundle sign sanitized.akmon --key signer.pk8
+agef-verify sanitized.akmon --verify-key signer.pub --require-signature
+```
+
+The derivative is a new record with a new head. Signatures, operator attestations and timestamps of the original do not carry over.
+
+## What cannot be redacted
+
+The session's **config object** is refused (`config_object_protected`, exit `2`). It says how the session was captured, and without it a verifier could not tell a full recording from an empty one. For imported traces it can also hold sensitive data: differing copies of messages (`content_variants`), stack traces (`calls[].exceptions`) and links. If you need those gone, clean the trace and import it again.
+
+## What verifiers see
+
+- The headline says how many objects were redacted, and the report lists each one with your reason. Do not put the sensitive text into `--reason`.
+- The capture level stays what it was at capture, but `--require-capture full` fails when content was redacted.
 
 ## Exit codes
 
@@ -55,7 +78,7 @@ akmon bundle import sanitized.akmon --verify-only
 | --- | --- |
 | `0` | Derivative bundle written successfully |
 | `1` | Reserved (not currently emitted by `redact`) |
-| `2` | Usage error (output exists, invalid hash format, object not in session, missing required flag) |
+| `2` | Usage error (output exists, invalid hash format, object not in session, the protected config object, missing required flag) |
 | `3` | I/O or environment error (journal/session not found, write failure, unreadable referenced object) |
 
 ## Verification
@@ -82,10 +105,10 @@ Redacted objects are replaced by canonical-CBOR sentinel objects with this paylo
 
 ## Personal data: what redaction does and does not do
 
-`akmon redact` produces a redacted **derivative** bundle. It can support data-minimisation or erasure handling, for example sharing a copy with personal data removed. It does not by itself make you GDPR compliant:
+`akmon redact` produces a redacted **derivative** bundle. It can support data-minimisation or erasure handling, for example sharing a copy with personal data removed. It does not settle your data protection duties by itself:
 
 - The source journal session and the original bundle are unchanged and still hold the data. Any copies already handed out do too. Handle them separately under your own retention and erasure process.
-- Each sentinel keeps the original object's `original_hash` and `original_size`. A hash of personal data may itself still be personal data, so treat the derivative bundle accordingly.
+- Each sentinel keeps the original object's `original_hash` and `original_size`. A hash of personal data may itself still be personal data, so treat the derivative bundle accordingly. Short or guessable content can be confirmed from its hash.
 
 ## Troubleshooting
 

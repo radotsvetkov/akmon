@@ -39,7 +39,7 @@ Verify:
 
 ```bash
 akmon --version
-# e.g. akmon 3.0.0
+# e.g. akmon 3.1.0
 agef-verify --version
 ```
 
@@ -119,7 +119,7 @@ Use the correct asset name for your platform, and verify the checksum before fir
 
 ```bash
 akmon --version
-# e.g. akmon 3.0.0
+# e.g. akmon 3.1.0
 ```
 
 ## Option 3: From source

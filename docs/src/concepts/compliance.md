@@ -96,7 +96,7 @@ We could not confirm the last two rows on the CEN-CENELEC and ISO sites. Refer t
 
 | Framework | What Akmon evidence helps with | What it does not cover |
 | --- | --- | --- |
-| **NIST AI RMF**, MEASURE 2.8 (transparency and accountability) and related traceability practices | A verifiable, traceable record of agent sessions with an honest capture level. | The risk measurement programme, thresholds, and conclusions. The AI RMF is voluntary. |
+| **NIST AI RMF**, MEASURE 2.8 (transparency and accountability) and related traceability practices | A verifiable, traceable record of agent sessions with a stated capture level. | The risk measurement programme, thresholds, and conclusions. The AI RMF is voluntary. |
 | **SOC 2**, CC7.x (system operations, monitoring) and CC8.1 (change management) | Signed evidence of agent-driven activity and changes, with optional operator sign-off. | Control design and operating effectiveness, completeness of monitoring, key management. Whether an auditor accepts the evidence is decided in your audit. |
 
 ## Practical guidance

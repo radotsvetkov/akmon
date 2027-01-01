@@ -66,6 +66,8 @@ akmon bundle import /path/to/audit.akmon --verify-only --format json
 | `2` | Usage error: session id collision without `--rename-to`, or the target journal uses a different hash algorithm (`hash_algorithm_mismatch`, checked before anything is written) |
 | `3` | I/O or environment error (bundle not found, unwritable journal) |
 
+A journal created by the import is readable by its owner only (directory `0700`, database `0600` on Unix).
+
 ## Verification
 
 ```bash
@@ -86,6 +88,7 @@ Import validation aligns with AGEF structural/integrity requirements, including:
 - Head consistency (`manifest.session.head` matches terminal event hash)
 - Session boundary invariants (`SessionStart` first, `SessionEnd` terminal)
 - Sequence continuity (`0..n-1`)
+- No data after the end of the archive, and no extra text in tar headers
 - Strict unknown-content handling by default (unknown event tags/statuses/extra archive files rejected unless flags permit)
 
 ## Troubleshooting

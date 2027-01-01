@@ -4,8 +4,8 @@ Documented for Akmon `3.1.0`.
 
 ## Who this is for
 
-Auditors, regulators, and counterparties who want to verify an Akmon bundle's Ed25519 signature
-**with stock `openssl` alone**, no Akmon binary, no cloud, no lock-in. The signature format is a standard
+Auditors, regulators, and counterparties who want to check an Akmon bundle's Ed25519 signature, and
+its trusted timestamps, **with stock `openssl`** and without an Akmon binary. The signature format is a standard
 PureEd25519 detached signature over a canonical ASCII statement, so any third party can check it.
 
 ## What you will have at the end
@@ -25,6 +25,8 @@ re-encode the public key.
 **What the `openssl` check proves:** the holder of the key signed session head H. What ties H to the
 bundle's events and objects is the AGEF hash chain, which `agef-verify` checks. A careful verifier
 runs both.
+
+If the bundle has [trusted timestamps](#trusted-timestamps), it also writes two files for each of them.
 
 With the optional `--operator-key` flag it additionally emits three operator-attestation artifacts
 (`operator_statement.bin`, `operator_signature.bin`, `operator_pubkey.pem`) so the bundle's
@@ -98,6 +100,31 @@ Verify the operator attestation offline with OpenSSL 3.x (also printed by the st
 openssl pkeyutl -verify -pubin -inkey ./proof/operator_pubkey.pem -rawin -in ./proof/operator_statement.bin -sigfile ./proof/operator_signature.bin
 ```
 
+## Trusted timestamps
+
+For every timestamp in the bundle, the command writes:
+
+- `timestamp_<n>_statement.bin`: the exact bytes the time-stamping authority (TSA) stamped,
+- `timestamp_<n>_token.der`: the token.
+
+It prints a matching command. Replace `tsa-ca.pem` with the TSA's CA certificate, which you get from the
+TSA and not from the bundle:
+
+```bash
+openssl ts -verify -data ./proof/timestamp_1_statement.bin -in ./proof/timestamp_1_token.der \
+  -token_in -CAfile tsa-ca.pem -partial_chain -attime 1798816123
+```
+
+A good token prints `Verification: OK`. `-partial_chain` is there because public TSA CA files are often
+certificates signed by another CA. `-attime` is the time the token claims, so the check still works after
+the TSA's certificate expires. OpenSSL does not check revocation here. This check also works for tokens
+that Akmon reports as `unsupported`.
+
+In JSON the timestamps are in `timestamps[]`, with `target`, `key_id`, `statement_path`, `token_path` and
+`openssl_command`. `needs_tsa_certificate: true` means the token does not carry the TSA's certificate. The
+printed command then has `-untrusted tsa-cert.pem`; get that file from the TSA too. Entries that could not
+be exported are listed in `timestamps_skipped`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -121,5 +148,5 @@ trusts.
 - [akmon bundle attest](./bundle-attest.md)
 - [akmon bundle verify](./bundle-verify.md)
 - [akmon bundle sign](./bundle-sign.md)
-- [Trusted timestamps](../guides/trusted-timestamps.md) (timestamp `statement.bin` with an RFC 3161 authority)
+- [Trusted timestamps](../guides/trusted-timestamps.md) (how to add and check them)
 - [agef-verify](./agef-verify.md)

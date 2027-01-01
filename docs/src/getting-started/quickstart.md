@@ -64,12 +64,25 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem -rawin \
 
 `Signature Verified Successfully` means the key holder signed session head H. `agef-verify` is what ties H to the bundle's contents, so a careful verifier runs both.
 
+## 6. Optional: prove when it was sealed
+
+Ask a timestamp authority (TSA) to countersign the signature. This step needs the network:
+
+```bash
+akmon bundle timestamp audit.akmon --tsa-url <TSA URL> --tsa-ca tsa-ca.pem
+agef-verify audit.akmon --verify-key signer.pub --require-signature \
+  --tsa-ca tsa-ca.pem --require-timestamp
+```
+
+`tsa-ca.pem` is the authority's CA certificate. Get it from the authority. [Trusted timestamps](../guides/trusted-timestamps.md) shows where to find one.
+
 ## What you just proved, and what you did not
 
 - Proved: the bundle has not been altered since it was sealed, and the holder of `signer.pk8` sealed it.
-- Not proved: when it was sealed, who holds the key, or that the agent was right. See [What verification proves](../concepts/verifying-evidence.md) and [Trusted timestamps](../guides/trusted-timestamps.md).
+- Proved with step 6: the signature existed no later than the time the authority states.
+- Not proved: that everything was recorded, who holds the key, or that the agent was right. See [What verification proves](../concepts/verifying-evidence.md) and [Trusted timestamps](../guides/trusted-timestamps.md).
 
-The capture level tells the verifier how much of the session was recorded. A trace is `full` only when every content slot (each request, response, tool input and output) holds real content; a trace with some content is `partial`, and a metadata-only trace is `structural`. See [Capture levels](../concepts/capture-levels.md).
+The capture level tells the verifier how much of the session was recorded. A trace is `full` only when every content slot (each request, response, tool input and output) holds real content; a trace with some content is `partial`, and a metadata-only trace is `structural`. `full` does not mean that every call is in the trace. See [Capture levels](../concepts/capture-levels.md).
 
 ## Next steps
 

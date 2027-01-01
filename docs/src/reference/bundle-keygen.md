@@ -7,7 +7,7 @@ Documented for Akmon `3.1.0`.
 Anyone who needs to sign an Akmon bundle. `akmon bundle sign` requires an Ed25519 private key in
 raw **PKCS#8 v2 DER** form, and this command is the supported way to create one. Without it there is
 no first-class way to make a usable signing key, and `openssl genpkey` does **not** fill the gap
-(see the honesty note below).
+(see the note below).
 
 ## What you will have at the end
 
@@ -83,7 +83,7 @@ Errors in `--format json` use the shared error object `{tool, akmon_version, pas
 - On Windows there is no `0600` enforcement; the file inherits the parent directory's NTFS ACLs.
   Store the key in a directory that only you can read.
 
-## Honesty note: openssl is not a substitute
+## Note: openssl is not a substitute
 
 `openssl genpkey -algorithm ed25519` (even with `-outform DER`) emits a PKCS#8 **v1** key, which the
 `ring` library Akmon uses **rejects**, so such a key cannot sign an Akmon bundle. Use

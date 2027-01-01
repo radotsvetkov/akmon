@@ -14,7 +14,7 @@ The session itself is produced separately (by Akmon's reference agent or importe
 - A `.akmon` bundle carrying a signed `AGEF-OPERATOR-v1` attestation that binds your `operator_id` and `role` to the session head.
 - A public key a verifier can use, out of band, to confirm that the holder of your operator key approved the session, with `akmon bundle verify --require-operator-key`.
 
-## The honest boundary: trust attaches to the key, not the name
+## Trust attaches to the key, not the name
 
 An operator attestation is a signature over four self-asserted identity fields (`operator_id`, `display_name`, `role`, `org`) plus the session head. Verifying it proves only that the holder of a particular private key signed those fields. It does not prove that the person is who the `operator_id` string says. The name is a claim; the key is the trust anchor.
 
@@ -22,7 +22,7 @@ A verifier establishes which key belongs to which person out of band, through yo
 
 What this does prove: the holder of operator key `K` approved this exact session, with the role they stated, and the attestation is bound to this bundle's head so it cannot be transplanted onto a different session.
 
-What it does not prove: that the named person physically pressed a button, when they signed (no trusted time is signed yet), that the agent's work was correct, or that any obligation was met. An attestation helps evidence oversight and sign-off; it does not by itself satisfy a human-oversight requirement, which also covers how oversight is designed and whether the overseer can intervene.
+What it does not prove: that the named person physically pressed a button, when they signed, that the agent's work was correct, or that any obligation was met. An attestation helps evidence oversight and sign-off; it does not by itself satisfy a human-oversight requirement, which also covers how oversight is designed and whether the overseer can intervene.
 
 ## Steps
 
@@ -54,6 +54,10 @@ akmon bundle verify /path/to/session.akmon \
 ```
 
 This exits `0` only when the named key has a cryptographically valid attestation on the bundle. With `--require-operator` instead, any one trusted operator key satisfies the gate; with `--require-operator-key` the gate names a specific key. Without any trusted key supplied, an attested bundle reports `unverified_no_key`, which is informational rather than a failure. A verifier who does not run Akmon can use the standalone `agef-verify` with the same flags.
+
+## When was it approved?
+
+The attestation holds no trusted time. `akmon bundle timestamp` can timestamp the head signature or the session head, but not the attestation. If the time of approval matters, keep a record of it in your approval system. See [Trusted timestamps](../guides/trusted-timestamps.md).
 
 ## In one step with `akmon seal`
 

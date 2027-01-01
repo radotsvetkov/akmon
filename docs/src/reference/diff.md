@@ -69,7 +69,7 @@ When diff cannot run, `--format json` prints a `DiffErrorV1` object on stdout an
 
 ```json
 {
-  "akmon_version": "3.0.0",
+  "akmon_version": "3.1.0",
   "category": "session_not_found",
   "error": "source session not found: 550e8400-e29b-41d4-a716-446655440000"
 }
@@ -90,7 +90,9 @@ Besides event kinds and fields, diff compares every provider-call attempt:
 | `provider_call_attempt_status_difference` | `attempts[i].status` | `success`, `rate_limited`, `network_error`, `server_error`, `client_error`, `cancelled`, `other:<s>` |
 | `provider_call_attempt_error_difference` | `attempts[i].error_message` | Error text, or `none` |
 
-Two sessions that differ only in a retried request or an attempt outcome now diverge (exit `1`); before v3.0.0 they could report `matches: yes`.
+Since 3.1.0 diff also compares `attempt_number`, `response_hash` and `stream_hash` of every attempt, not just the final response. Attempt start and end times are not compared.
+
+Sessions that an older version called matching can therefore diverge now (exit `1`).
 
 ## See also
 

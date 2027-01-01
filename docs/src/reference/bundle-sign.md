@@ -25,9 +25,9 @@ akmon bundle sign audit.akmon --key signer.pk8 --format json
 3. Appends the detached signature to `manifest.signatures[]`.
 4. Prints the signer's public key in hex and the `agef-verify` command to give to verifiers.
 
-Signing is additive. Existing signatures and operator attestations stay valid; `agef_version` is only stamped on a bundle that has no signatures and no attestations yet. Several parties can co-sign the same bundle.
+Signing is additive. Existing signatures, operator attestations and timestamps stay valid; `agef_version` is only stamped on a bundle that has no signatures and no attestations yet. Several parties can co-sign the same bundle.
 
-The signature covers the session head. It does not cover the manifest's `created_at`, `ended_at`, or producer fields, and it does not cover a time. See [Trusted timestamps](../guides/trusted-timestamps.md).
+The signature covers the session head. It does not cover the manifest's `created_at`, `ended_at`, or producer fields, and it does not say when it was made. Add a [trusted timestamp](../guides/trusted-timestamps.md) for that.
 
 ## Keys
 
@@ -49,4 +49,5 @@ Errors in `--format json` use the shared error object `{tool, akmon_version, pas
 - [akmon bundle keygen](./bundle-keygen.md)
 - [akmon bundle verify](./bundle-verify.md)
 - [akmon bundle attest](./bundle-attest.md)
+- [akmon bundle timestamp](./bundle-timestamp.md)
 - [akmon seal](./seal.md)

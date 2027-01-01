@@ -2,28 +2,29 @@
 
 Documented for Akmon `3.1.0`.
 
-An overview of every command in `akmon` 3.0.0, with links to the per-command pages. When this page and your binary disagree, `akmon <command> --help` is the source of truth.
+An overview of every command in `akmon`, with links to the per-command pages. When this page and your binary disagree, `akmon <command> --help` is the source of truth.
 
 ## Evidence commands
 
-These work on traces, journals, and bundles. None of them needs a model provider or network access.
+These work on traces, journals, and bundles. None of them needs a model provider. The network is used in two cases, and when you ask for it: `--tsa-url` on `akmon seal` and on `akmon bundle timestamp`.
 
 | Command | What it does | Reference |
 | --- | --- | --- |
-| `akmon seal <trace.json\|session-id> --key <pk8>` | Import or select, export, sign, optionally attest, and self-verify in one step | [seal](./seal.md) |
+| `akmon seal <trace.json\|session-id> --key <pk8>` | Import or select, export, sign, optionally attest and timestamp, and self-verify in one step | [seal](./seal.md) |
 | `akmon otel import <trace.json>` | Import an OpenTelemetry GenAI trace into a new session | [otel import](./otel-import.md) |
 | `akmon bundle keygen --out <pk8>` | Generate an Ed25519 signing key | [bundle keygen](./bundle-keygen.md) |
 | `akmon bundle export <session-id>` | Export a session as a `.akmon` bundle | [bundle export](./bundle-export.md) |
 | `akmon bundle sign <bundle> --key <pk8>` | Sign the session head | [bundle sign](./bundle-sign.md) |
 | `akmon bundle attest <bundle> --key <pk8> --operator-id <id>` | Add a signed operator attestation | [bundle attest](./bundle-attest.md) |
-| `akmon bundle verify <bundle>` | Verify integrity, signatures, operators, capture level | [bundle verify](./bundle-verify.md) |
+| `akmon bundle timestamp <bundle> --tsa-url <url>` | Add an RFC 3161 trusted timestamp. Also works offline with `--query-out` and `--token`. | [bundle timestamp](./bundle-timestamp.md) |
+| `akmon bundle verify <bundle>` | Verify integrity, signatures, operators, capture level, trusted timestamps | [bundle verify](./bundle-verify.md) |
 | `akmon bundle prove-openssl <bundle> --verify-key <hex>` | Write artifacts for verification with stock OpenSSL 3 | [bundle prove-openssl](./bundle-prove-openssl.md) |
 | `akmon bundle import <bundle>` | Import a bundle into the local journal | [bundle import](./bundle-import.md) |
 | `akmon verify <session-id>` | Verify a session in the local journal | [verify](./verify.md) |
 | `akmon inspect <session-id>` | Show a session's events and contents | [inspect](./inspect.md) |
 | `akmon redact <session-id> --object <hash> --reason <text> --output <bundle>` | Write a redacted derivative bundle | [redact](./redact.md) |
 | `akmon diff <session-a> <session-b>` | Compare two sessions | [diff](./diff.md) |
-| `akmon replay <session-id>` | Replay a full-capture session deterministically | [replay](./replay.md) |
+| `akmon replay <session-id>` | Replay a reference-agent session from its record | [replay](./replay.md) |
 
 The standalone verifier is a separate binary: [`agef-verify`](./agef-verify.md).
 
@@ -63,17 +64,17 @@ These agent flags are global and also work after a subcommand: `--audit-log`, `-
 
 ## Agent options
 
-Shown under "Agent options" in `akmon --help`. They only affect the bundled agent.
+Shown under "Agent options" in `akmon --help`. They only affect the bundled agent. The help of evidence commands does not list them, but they are still accepted there.
 
 - `--task <TEXT>`: headless task run.
 - `--model <MODEL>`: model id (Ollama tag, or a Claude id when an Anthropic key is set).
-- `--yes`: auto-approve read-only tools. Writes and `shell` still ask.
-- `--audit-log <PATH>`, `--evidence-path <PATH>`: override the agent's audit and evidence output paths.
+- `--yes`: auto-approve read-only tools. Writes and `shell` still ask on a terminal. With `--output json`, or when stdin is not a terminal, nobody can answer, so they are denied. Allow them with a policy. See [Headless mode](../usage/headless.md).
+- `--audit-log <PATH>`, `--evidence-path <PATH>`: override the agent's audit and evidence output paths. In the terminal UI, `--audit-log` receives the first session that records something; later sessions use `.akmon/audit/<session-id>.jsonl`.
 - `--policy-profile <dev|staging|prod>`, `--policy-pack <PATH>` (repeatable), `--policy-override <PATH>`.
 - `--shell-allow <PATTERN>` (repeatable), `--web-fetch`, `--yes-web`, `--mcp-server <URL>` (repeatable).
 - `--auto-commit`, `--plan`, `--architect`, `--planner-model <MODEL>`.
-- `--continue`, `--session <ID_OR_PREFIX>`, `--name <TEXT>`.
-- `--max-budget-usd <USD>`, `--fallback-model <MODEL>` (headless only), `--add-dir <DIR>` (repeatable).
+- `--continue`, `--session <ID_OR_PREFIX>`, `--name <TEXT>`. Continuing records a **new** session with its own id; the earlier one stays closed and verifiable. If the conversation cannot be loaded or belongs to another project, the run stops (exit `1`, or `2` with `--output json`).
+- `--max-budget-usd <USD>` (with `--architect` it covers planning and implementation together), `--fallback-model <MODEL>` (headless only), `--add-dir <DIR>` (repeatable).
 - Provider flags: `--anthropic-key`, `--openrouter-key`, `--openai-key`, `--groq-key`, `--azure-endpoint`, `--azure-key`, `--azure-api-version`, `--bedrock`, `--aws-region`, `--openai-compatible-url`, `--openai-compatible-key`, `--ollama-url`.
 
 ## Setup and governance commands
@@ -122,17 +123,22 @@ Example (`akmon --output json --task "..."`):
 ```json
 {
   "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "completed",
+  "status": "success",
   "exit_reason": "completed",
-  "result": "Done",
-  "tool_calls": 6,
-  "files_written": ["src/main.rs"],
+  "result": "Done.",
+  "tool_calls": [
+    { "name": "list_directory", "success": true, "message": "..." }
+  ],
+  "error": null,
+  "audit_log_path": "/work/project/.akmon/audit/550e8400-e29b-41d4-a716-446655440000.jsonl",
+  "files_written": [],
   "usage": {
     "total_input_tokens": 12100,
     "total_output_tokens": 830,
     "total_cache_read_tokens": 2100
   },
   "cost_usd": 0.04,
+  "cache_read_tokens": 2100,
   "replay_metadata": {
     "hash_algorithm": "sha256",
     "provider_name": "ollama",
@@ -144,12 +150,12 @@ Example (`akmon --output json --task "..."`):
     "prompt_assembly_hash": "..."
   },
   "reliability_metrics": {
-    "tool_calls_total": 6,
-    "tool_calls_success": 6,
+    "tool_calls_total": 1,
+    "tool_calls_success": 1,
     "tool_calls_failure": 0,
-    "tool_latency_ms_total": 132,
-    "tool_latency_ms_avg": 22,
-    "tool_latency_ms_p95": 40,
+    "tool_latency_ms_total": 13,
+    "tool_latency_ms_avg": 13,
+    "tool_latency_ms_p95": 13,
     "policy_denials_total": 0,
     "retries_total": 0,
     "timeouts_total": 0
@@ -169,6 +175,12 @@ Example (`akmon --output json --task "..."`):
   }
 }
 ```
+
+Fields that appear when they apply:
+
+- `unattended_denials[]`: requests that were denied because nobody could approve them, each with `request` and `reason`.
+- `resumed_session_id`: the earlier session whose conversation this run continued.
+- `planner_session_id`: the planning session of an `--architect` run. The totals include the planner.
 
 The `provider_resolution` field is additive (automation may ignore it). When present, `candidates` lists every resolver branch in priority order with human-readable reasons; it is safe to log (no secret values).
 

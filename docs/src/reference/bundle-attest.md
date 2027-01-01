@@ -11,7 +11,7 @@ operator attestation in `manifest.operator_attestations[]`. Verifiers later chec
 [`akmon bundle verify --operator-key`](./bundle-verify.md) or
 [`agef-verify --operator-key`](./agef-verify.md).
 
-## The honesty point: trust attaches to the KEY, not the name
+## Trust attaches to the key, not the name
 
 An attestation is a signature over the four self-asserted identity fields (`operator_id`,
 `display_name`, `role`, `org`) plus the session head. Verification proves only that **the holder of
@@ -20,7 +20,9 @@ a particular private key signed those fields**. It does **not** prove the person
 `key_id` (public key) they trust, by some external process (an HR directory, a key-distribution
 ceremony, a signed roster), and only then does the self-asserted name carry weight. Verification
 surfaces the name verbatim but the trust signal is `operator_key_verified` against a key the
-verifier supplied. Akmon never claims the name is true on its own.
+verifier supplied. The `key_id` stored next to an attestation is a label and is not signed. Reports
+show the id of the key that verified the entry, and `--require-operator-key` compares that one. Akmon
+never claims the name is true on its own.
 
 ## What you will have at the end
 
@@ -35,7 +37,7 @@ verifier supplied. Akmon never claims the name is true on its own.
 - A `.akmon` bundle on disk (signed or unsigned).
 - An Ed25519 private key in raw **PKCS#8 v2 DER** form, as produced by
   [`akmon bundle keygen --out`](./bundle-keygen.md). (`openssl genpkey` emits PKCS#8 v1, which the
-  signing path rejects. See the keygen honesty note.)
+  signing path rejects. See the keygen page.)
 - A stable `--operator-id` (an email, employee id, or service account). It is required and must not
   contain a newline or carriage return.
 
@@ -70,7 +72,7 @@ The bundle must pass integrity verification first; a bundle that fails is refuse
 `integrity_failed`, exit `1`) and left untouched. If the bundle already carries a head signature or
 an earlier operator attestation, `attest` leaves `agef_version` untouched so those stay valid; on a
 bundle with neither it stamps the current spec version. Either way the attestation is built from the manifest's current `agef_version`, so it is
-self-consistent. Attesting never invalidates a previously verifiable head signature.
+self-consistent. Attesting never invalidates a previously verifiable head signature or timestamp.
 
 ## Exit codes
 

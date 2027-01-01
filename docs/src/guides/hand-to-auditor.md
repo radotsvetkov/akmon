@@ -58,7 +58,9 @@ Use this when a court, an authority or the other party asks for records, and the
 ```bash
 mkdir pack
 
-# 1. The redacted derivative, signed and timestamped again
+# 1. The redacted derivative, signed and timestamped again.
+#    The same text can be in several objects: pass --object for each, and check the result
+#    (see the redact reference).
 akmon redact <session-id> --object <object-hash> --reason "trade secret" \
   --output pack/session-redacted.akmon
 akmon bundle sign pack/session-redacted.akmon --key signer.pk8

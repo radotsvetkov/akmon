@@ -2,7 +2,7 @@
 
 Documented for Akmon `3.1.0`.
 
-Akmon is a producer-agnostic, tamper-evident evidence and verification layer for AI agents. It sits on top of whatever agent you run, an OpenTelemetry-instrumented agent of your own or Akmon's bundled reference agent, and turns each session into a portable, content-addressed, cryptographically signed record. A third party can verify that record offline with `agef-verify` or stock OpenSSL 3: no Akmon agent, no cloud, no need to trust whoever produced it.
+Akmon is a producer-agnostic, tamper-evident evidence and verification layer for AI agents. It sits on top of whatever agent you run, an OpenTelemetry-instrumented agent of your own or Akmon's bundled reference agent, and turns each session into one signed file. A third party can check offline that the file has not changed since it was signed, and which key signed it, with `agef-verify`. Stock OpenSSL 3 can check the signature on its own. Neither shows that everything was recorded.
 
 These tutorials are organized by perspective of usage. Find the role you are working in and start there. The trust chain is the same across roles; what differs is what you produce, what you sign, and what you check.
 
@@ -22,7 +22,7 @@ akmon --version
 
 ## The developer producing evidence
 
-You run an agent and want a verifiable record of what it did. If your agent is OpenTelemetry-instrumented, you import its trace; if you use Akmon's reference agent, you get a full-capture, replayable recording. Either way you end with a signed bundle a reviewer can check.
+You run an agent and want a verifiable record of what it did. If your agent is OpenTelemetry-instrumented, you import its trace; if you use Akmon's reference agent, you get a `full` capture recording that can be replayed. Either way you end with a signed bundle a reviewer can check.
 
 | Tutorial | Outcome |
 | --- | --- |
@@ -40,7 +40,7 @@ You are accountable for a change and must put your name, backed by a key, behind
 
 ## The auditor verifying
 
-You received a `.akmon` bundle and a public key, possibly on an air-gapped machine, and you do not run Akmon. You check integrity, signature, operator attestation, and capture level, and you read the outcome honestly.
+You received a `.akmon` bundle and a public key, possibly on an air-gapped machine, and you do not run Akmon. You check integrity, signature, operator attestation, capture level any trusted timestamp, and you read what the outcome does and does not show.
 
 | Page | Outcome |
 | --- | --- |
@@ -54,11 +54,11 @@ You gather the sessions for a regulated release, sign them, capture operator sig
 | --- | --- |
 | [Assemble a signed evidence pack for a regulated release](../use-cases/release-evidence-pack.md) | Produce or import sessions, seal them with operator sign-off, and verify with `--require-signature` and `--require-capture`. |
 | [CI headless governance flow](./ci-headless-governance.md) | Make CI fail unless a sealed bundle verifies against the team's published key. |
-| [Enterprise policy rollout](./enterprise-policy-rollout.md) | Stage `dev`, `staging`, then `prod` policy profiles, tie the recorded `policy_hash` to evidence, and hand reviewers a signed bundle. |
+| [Enterprise policy rollout](./enterprise-policy-rollout.md) | Stage `dev`, `staging`, then `prod` policy profiles, compare the `policy_hash` of runs, and hand reviewers a signed bundle. |
 
-## Honest scope
+## What Akmon does not do
 
-Akmon helps you produce evidence. A session run under the bundled reference agent is `full` capture and replays. An OpenTelemetry import is `full`, `partial`, or `structural` depending on the trace's content, and is never replayable. Akmon can help you produce evidence for obligations such as the EU AI Act's logging and documentation requirements, NIST AI RMF, and SOC 2, but it is not a certification and does not make anything compliant. Validate any regulatory use with your own legal and compliance teams. See the [Compliance crosswalk](../concepts/compliance.md).
+Akmon helps you produce evidence. A session run under the bundled reference agent is `full` capture and can be replayed. An OpenTelemetry import is `full`, `partial`, or `structural` depending on the trace's content, and is never replayable. Akmon can help you produce evidence for obligations such as the EU AI Act's logging and documentation requirements, NIST AI RMF, and SOC 2, but it is not a certification and does not make anything compliant. Validate any regulatory use with your own legal and compliance teams. See the [Compliance crosswalk](../concepts/compliance.md).
 
 ## Troubleshooting prerequisites
 

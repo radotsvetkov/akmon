@@ -2,7 +2,7 @@
 
 Documented for Akmon `3.1.0`.
 
-`agef-verify` is a small, standalone verifier for `.akmon` bundles. It is what you give an auditor. It does not include the agent, the journal, or any network code, and it runs fully offline.
+`agef-verify` is a small, standalone verifier for `.akmon` bundles. It is what you give an auditor. It does not include the agent or any network code, and it runs offline.
 
 ## Install
 
@@ -19,6 +19,10 @@ or download the `agef-verify-*` binary from a GitHub release and check it agains
 agef-verify audit.akmon --verify-key signer.pub --require-signature
 agef-verify audit.akmon --verify-key signer.pub --require-signature --format markdown > report.md
 agef-verify audit.akmon --format json
+
+# also require a trusted time; tsa-ca.pem comes from the time-stamping authority
+agef-verify audit.akmon --verify-key signer.pub --require-signature \
+  --tsa-ca tsa-ca.pem --require-timestamp
 ```
 
 ## Options
@@ -32,19 +36,23 @@ The same verification flags as [`akmon bundle verify`](./bundle-verify.md):
 | `--operator-key <HEX_FILE>` | Trusted operator public key. Repeatable. |
 | `--require-operator` | Fail unless an operator attestation verifies. |
 | `--require-operator-key <HEX_FILE>` | Fail unless this specific key attested. Repeatable. |
-| `--require-capture full` | Fail unless the session captured full message content. |
+| `--require-capture full` | Fail unless every recorded call has its content. Rejects `partial`, `structural`, `unknown` and redacted content. |
+| `--tsa-ca <PEM>` | CA certificate of a time-stamping authority you trust. Repeatable. There are no built-in roots. |
+| `--tsa-cert <PEM>` | Extra TSA certificate for tokens that do not carry their own. Not trusted by itself. Repeatable. |
+| `--require-timestamp` | Fail unless a trusted timestamp is established. |
 | `--allow-extra-files` | Tolerate unknown files in the archive. |
 | `--max-decoded-bytes <BYTES>` | Decompression limit. Default `1073741824` (1 GiB). |
+| `--max-events <N>` | Refuse bundles with more events. Default `1000000`. |
 | `--format human\|json\|markdown` | `human` on stderr (default), `json` on stdout, or a Markdown auditor report on stdout. |
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Passed. Without `--require-signature` this means **integrity only**; check `signature_verified` in JSON. |
+| `0` | Passed. Without `--require-signature` this means **integrity only**, also when your `--verify-key` did not match. Check `signature_verified` in JSON. |
 | `1` | Failed, including a malformed, corrupt, truncated, or oversized archive. |
 | `2` | Usage error. |
-| `3` | I/O or environment error: bundle or key file missing or unreadable, invalid key file. |
+| `3` | I/O or environment error: bundle, key or CA file missing or unreadable, invalid key file, or a `--tsa-ca` file without a CA certificate. |
 
 ## Output
 
@@ -55,14 +63,14 @@ Errors use the shared error object:
 ```json
 {
   "tool": "agef-verify",
-  "akmon_version": "3.0.0",
+  "akmon_version": "3.1.0",
   "passed": false,
-  "error": "cannot resolve bundle path audit.akmon: No such file or directory (os error 2)",
+  "error": "<message>",
   "category": "io_error"
 }
 ```
 
-In v3.0.0 the field `tool_version` was renamed to `akmon_version`, and every error now carries `tool` and `passed: false`. Update any automation that parsed the old name.
+Match on `category` and the exit code. The text in `error` can change between releases.
 
 ## See also
 

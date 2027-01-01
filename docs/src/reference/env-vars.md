@@ -21,7 +21,7 @@ Users configuring Akmon via environment (shell, CI, secret managers) instead of 
 
 ## Evidence commands
 
-The evidence commands (`seal`, `otel import`, `bundle …`, `verify`, `inspect`, `redact`, `diff`, `replay`) and `agef-verify` need no provider keys and no network. They read only:
+The evidence commands (`seal`, `otel import`, `bundle …`, `verify`, `inspect`, `redact`, `diff`, `replay`) and `agef-verify` need no provider keys. They need no network either, except `akmon seal` and `akmon bundle timestamp` when you pass `--tsa-url`. They read only:
 
 ```bash
 XDG_STATE_HOME    # default journal location: $XDG_STATE_HOME/akmon/journal

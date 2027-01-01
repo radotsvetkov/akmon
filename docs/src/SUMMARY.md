@@ -39,6 +39,7 @@
 - [akmon bundle keygen](./reference/bundle-keygen.md)
 - [akmon bundle sign](./reference/bundle-sign.md)
 - [akmon bundle attest](./reference/bundle-attest.md)
+- [akmon bundle timestamp](./reference/bundle-timestamp.md)
 - [akmon bundle verify](./reference/bundle-verify.md)
 - [agef-verify](./reference/agef-verify.md)
 - [akmon bundle prove-openssl](./reference/bundle-prove-openssl.md)
@@ -93,6 +94,7 @@
 
 # Releases
 
+- [v3.1.0](./releases/v3.1.0.md)
 - [v3.0.0](./releases/v3.0.0.md)
 - [v2.2.1](./releases/v2.2.1.md)
 - [v2.2.0](./releases/v2.2.0.md)

@@ -6,7 +6,19 @@ Documented for Akmon `3.1.0`.
 
 Engineers replaying sessions recorded by the bundled reference agent to detect divergences and regressions.
 
-Replay needs a full recording of every provider response and tool output, so it only works on reference-agent sessions. Sessions imported from OpenTelemetry are evidence records, not executions; replaying one is refused with exit `2`.
+Replay needs a full recording of every provider response and tool output, so it only works on reference-agent sessions. Sessions imported from OpenTelemetry are evidence records, not executions; replaying one is refused with exit `2` (`otel_import_not_replayable`).
+
+## What replay does
+
+Replay runs the agent loop again with everything that came from outside taken from the record:
+
+- Model responses and tool results are the recorded ones. No model is called and no tool runs, so nothing on your machine changes and nothing is committed to git.
+- Recorded permission decisions are played back. Replay does not check your current policy. It shows that the recorded session is consistent, not that the policy would allow it today.
+- The working directory is the recorded one, so you can replay from any directory.
+
+Replay then compares the events. A divergence means that this version of the agent would handle the same inputs differently.
+
+Journals from 3.0.0 and earlier, which lack token counts in the recorded stream, still replay.
 
 ## What you will have at the end
 
@@ -65,7 +77,7 @@ akmon replay <session-id> --persist --persist-to /path/to/replay-journal
 | `0` | Replay completed with no divergences (`passed: true`) |
 | `1` | Replay completed with divergences (`passed: false`) |
 | `2` | Usage error (invalid arguments, invalid flag combinations, `--persist-to` pointing at the source journal, or an OpenTelemetry-imported source session) |
-| `3` | I/O or environment error (missing source session, malformed source, unwritable persist target, etc.) |
+| `3` | I/O or environment error: `session_not_found`, `journal_not_found`, `journal_locked` (another `akmon` process is using the journal), malformed source, unwritable persist target |
 
 ## Verification
 

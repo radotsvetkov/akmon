@@ -129,7 +129,6 @@ deny = ["shell_force", "write_secret"]
 
 [mcp.servers]
 allow = ["github-prod", "jira-main"]
-deny = ["*"]
 
 [mcp.tools]
 allow = ["search_*"]
@@ -140,7 +139,9 @@ Engine behavior is deterministic:
 
 - explicit deny beats allow,
 - most specific rule wins in a rule list,
-- no matching allow means deny.
+- no matching allow means deny, so a `deny = ["*"]` next to an allow list blocks everything.
+
+Shell prefixes, network hosts and MCP names have matching rules of their own. See [Policy profiles and packs](../features/policy-profiles.md) and [MCP](../features/mcp.md).
 
 For MCP actions, fail-closed behavior also applies:
 

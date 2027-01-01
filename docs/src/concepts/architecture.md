@@ -13,7 +13,7 @@ page describes the model. For the security boundaries, read
 
 Akmon is an evidence and verification layer that sits on top of whatever agent you run. There are two
 ways a session becomes an Akmon record, and they differ in fidelity. Akmon labels the difference
-honestly with a `capture_level` so a reader is never misled.
+with a `capture_level`.
 
 | Producer | How it enters Akmon | `capture_level` | Replayable | Notes |
 | --- | --- | --- | --- | --- |
@@ -95,7 +95,7 @@ These stages are exposed by [`akmon bundle verify`](../reference/bundle-verify.m
 
 ## The standalone verifier and the openssl path
 
-Verification does not require a full Akmon install, and the strongest form does not require Akmon at
+Verification does not require a full Akmon install. Checking a signature does not require Akmon at
 all.
 
 - **`agef-verify`.** A standalone binary that performs the bundle integrity, signature, operator,
@@ -104,7 +104,7 @@ all.
 - **Plain `openssl`.** [`akmon bundle prove-openssl`](../reference/bundle-prove-openssl.md) writes the
   exact signed statement bytes, the raw signature, and the public key in PEM form, plus the precise
   `openssl pkeyutl -verify` command. A third party then verifies the Ed25519 signature with stock
-  `openssl` alone: no Akmon binary, no cloud, no need to trust the producer. This step needs OpenSSL
+  `openssl` alone. This step needs OpenSSL
   3.x; the macOS LibreSSL `openssl` cannot verify Ed25519.
 
 The OpenSSL path shows that the key holder signed head H. Tying H to the bundle's contents is what the

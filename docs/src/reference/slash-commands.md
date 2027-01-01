@@ -10,10 +10,14 @@ In `akmon chat`, type `/` then command name. Use `/help` in-session as runtime s
 | --- | --- |
 | `/help` | Show command list |
 | `/exit` (`/quit`, `/q`) | Save and exit |
-| `/clear` | Clear UI + chat context (`--hard` also clears spec markdown cache) |
-| `/reset` | Start a new session (saves current first) |
+| `/clear` | Clear the screen and the chat context. Never touches files on disk. |
+| `/reset` | Save the current session and start a new one |
 | `/sessions` | Session picker |
-| `/resume <id-prefix>` | Resume by session ID prefix |
+| `/resume <id-prefix>` | Continue an earlier conversation, by session ID prefix |
+
+A conversation can span several sessions. `/resume`, `/model` and `/architect` continue it under a **new session ID**, and the UI shows the new one. The earlier session is closed, so it can be verified and sealed on its own. To seal a whole conversation, seal each of its sessions.
+
+The `--hard` option of `/clear` was removed in 3.1.0. Akmon does not delete or move notes in `.akmon/specs`.
 
 ## Project memory
 
@@ -27,9 +31,9 @@ In `akmon chat`, type `/` then command name. Use `/help` in-session as runtime s
 
 | Command | Description |
 | --- | --- |
-| `/model` | Show/set model for next turns |
+| `/model` | Show or set the model. Setting it starts a new session with the same conversation. |
 | `/models` | Alias for `/model` |
-| `/architect` | Next message uses planner then main model |
+| `/architect` | Next message runs a planner, then the main model. Recorded as two sessions. |
 
 ## Planning & specs
 
@@ -39,7 +43,7 @@ In `akmon chat`, type `/` then command name. Use `/help` in-session as runtime s
 | `/implement` | Run the last captured plan |
 | `/edit-plan` | Edit latest plan in `$EDITOR` |
 | `/view-plan` | View latest plan in overlay |
-| `/spec` | List feature specs under `.akmon/specs` |
+| `/spec` | List the `.akmon/specs/*.md` notes that are sent with every prompt |
 
 ## Insight & diagnostics
 

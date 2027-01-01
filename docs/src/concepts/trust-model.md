@@ -86,7 +86,7 @@ the `ring` crate, and the certificate chain of a timestamp is checked with `rust
 - **Transplanting an attestation onto another session.** The operator attestation binds the head and
   the session id, so an attestation lifted from one bundle does not verify against a different
   session. Accountability claims cannot be moved between records.
-- **Stripping signatures, attestations or timestamps (honest limitation).** All three are additive
+- **Stripping signatures, attestations or timestamps (a real limitation).** All three are additive
   manifest metadata. An intermediary who controls the file can remove them and the
   remaining record still verifies for integrity. Cryptography cannot prove the absence of something
   that was removed. The mitigation is policy, not math: a verifier that cares must pass

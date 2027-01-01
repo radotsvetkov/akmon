@@ -23,7 +23,8 @@ In scope:
 
 - Verification-layer integrity. Any way to make `akmon bundle verify`, `agef-verify`, or the `openssl` proof path accept a tampered AGEF bundle, a broken hash chain, or a forged or mismatched Ed25519 signature.
 - Operator-attestation trust. Any way to make a self-asserted operator identity read as key-verified without a matching trusted key, or to attach a valid attestation to a session it did not authorize.
-- Capture-honesty bypass. Any way to make a `structural` import pass `--require-capture full`, or to make a non-replayable session report as replayable.
+- Timestamp bypass. Any way to make a token read as verified without a valid chain to the CA certificate the verifier supplied, or to make it count for a different signature or head.
+- Capture-level bypass. Any way to make a `partial`, `structural`, `unknown` or redacted bundle pass `--require-capture full`, to hide redactions or data from a report, or to make a non-replayable session report as replayable.
 - Sandbox bypass or path traversal outside the repository root in the reference agent.
 - SSRF bypasses in `web_fetch`.
 - Secret leakage through logs, errors, or persistence.

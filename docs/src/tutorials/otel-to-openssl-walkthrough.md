@@ -15,13 +15,10 @@ Complexity: Intermediate
 ## Who this is for
 
 Teams whose agents are **already** instrumented with a third-party OpenTelemetry GenAI
-instrumentation, who want a signed, **standalone-verifiable** audit record of a session, and
-auditors who must check that record **with stock `openssl` alone**: no Akmon binary, no cloud,
-no vendor lock-in.
+instrumentation, who want a signed record of a session, and
+auditors who want to check its signature with stock `openssl`.
 
-This is the headline trust loop, end to end, on what real agents emit **today**: a real-framework
-OTLP trace becomes an AGEF bundle that a counterparty verifies offline. It is producer-agnostic; it
-does not require Akmon's own agent at all.
+The input is a trace in the shape a real framework emits. Akmon's own agent is not involved.
 
 ## What you will have at the end
 
@@ -67,14 +64,14 @@ The JSON report (abridged) records the capture level, how many content slots hel
 
 ```json
 {
-  "akmon_version": "3.0.0",
+  "akmon_version": "3.1.0",
   "session_id": "8b994320-e80e-4651-9896-3b1fc3d622b5",
   "capture_level": "structural",
   "content_slots_real": 0,
   "content_slots_total": 4,
   "provider_calls": 1,
   "tool_calls": 1,
-  "semconv_version": "1.42.0",
+  "semconv_version": "genai-0.1.0",
   "source_semconv": "undeclared",
   "source_form": "none",
   "trace_id": "9f1b2c3d4e5f60718293a4b5c6d7e8f9"
@@ -115,9 +112,12 @@ A valid signature prints `Signature Verified Successfully` and exits `0`. Tamper
 `statement.bin` (or using the wrong signature) makes `openssl` print `Signature Verification
 Failure` and exit non-zero.
 
+This checks the signature over the session head. It does not open the bundle. Step 4, or
+`agef-verify`, ties that head to the contents.
+
 ## Optional: bind an operator identity
 
-The head signature proves the bundle's integrity is authentic, but says nothing about **who**
+The head signature shows which key sealed the record. It says nothing about **who**
 operated the session. To attach a named operator (and have it verify offline too), generate an
 operator key, attest, and pass `--operator-key` to verify and to `prove-openssl`.
 
@@ -162,7 +162,7 @@ signature still verify (the **evidence** is intact and authentic); what is *abse
 verbatim message content, so **no byte-level or full replay is implied** from imported telemetry.
 
 A note on versions: the fixture declares no schema URL, so Akmon records `source_semconv:
-"undeclared"`. `semconv_version` is the version the importer supports (1.42.0). Because the fixture
+"undeclared"`. `semconv_version` is the version the importer supports (GenAI conventions v0.1.0). Because the fixture
 carries no message content, `source_form` is `none`.
 
 ## How a reviewer validates this

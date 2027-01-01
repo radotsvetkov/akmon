@@ -8,7 +8,7 @@ Akmon’s agent invokes **tools** the model chooses from a fixed registry. Avail
 
 - **read_file**: read a file inside the sandbox.
 - **list_directory**: list directory entries.
-- **search**: ripgrep-style content search.
+- **search**: content search. Skips `.git` and environment files (`.env`, `.env.local`, `.envrc` and similar, not `.env.example`) unless you name them or a policy decides. `files_skipped` counts files left out.
 
 ### Edit
 
@@ -40,19 +40,29 @@ Practical flow:
 
 ### Git
 
-- **git**: status, diff, log, add, commit, etc. (see [Git integration](../features/git.md)).
+- **git**: status, diff, log, add, commit, branch, restore, stash. Accepts a fixed list of flags and withholds files that policy denies reading. See [Git integration](../features/git.md).
+
+### Shell
+
+- **shell**: run a command without a shell interpreter. Present only with `--shell-allow <PATTERN>` (repeatable). On top of the patterns, a command needs your approval or a policy rule.
+
+### Notes and questions
+
+- **todo_write**: keeps the task list in `.akmon/todos/current.json`.
+- **memory_write**: saves notes under `~/.akmon/memory`. This is a file write outside the project, so it asks or needs a policy rule.
+- **ask_followup**: asks you a question.
 
 ### Network
 
-- **web_fetch**: HTTPS fetch with SSRF protections (optional via flag).
+- **web_fetch**: fetches a public URL. Present only with `--web-fetch`. Refuses private and reserved addresses. Follows at most five redirects and checks each one; a redirect to another host needs its own approval unless a policy or `--yes-web` allows it. The result has `final_url` and `redirects`.
 
 ### MCP
 
-Dynamic tools from configured MCP servers ([MCP](../features/mcp.md)).
+Tools from configured MCP servers. They need policy rules ([MCP](../features/mcp.md)).
 
 ## Permissions
 
-The [security model](../features/security.md) and policy engine decide auto-approval vs confirmation. Writes and dangerous operations require explicit approval unless your mode says otherwise.
+The [security model](../features/security.md) and policy engine decide auto-approval vs confirmation. Writes and shell commands need your approval or a policy rule. Without a terminal they are denied unless a policy allows them.
 
 ## Schema
 
