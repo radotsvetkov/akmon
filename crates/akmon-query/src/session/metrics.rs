@@ -54,10 +54,7 @@ pub(super) fn summarize_policy_decisions(audit: &[AuditEvent]) -> PolicyDecision
                 PolicyVerdict::Deny => deny = deny.saturating_add(1),
             }
             let lowered = reason.to_ascii_lowercase();
-            if lowered.contains("interactive")
-                || lowered.contains("user approved")
-                || lowered.contains("user denied")
-            {
+            if lowered.contains("user approved") || lowered.contains("user denied") {
                 prompted = prompted.saturating_add(1);
             }
             if samples.len() < 20 {

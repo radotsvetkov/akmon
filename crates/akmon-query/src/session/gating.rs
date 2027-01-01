@@ -1,7 +1,7 @@
 //! Validates requested tool calls and resolves policy for them.
 
 use akmon_core::{
-    AgentError, AgentEvent, InteractivePolicyReply, Permission, PolicyEngineError,
+    AgentError, AgentEvent, InteractivePolicyReply, Permission, PolicyDecision, PolicyEngineError,
     PolicyEngineMode, PolicyVerdict, Sandbox,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
@@ -57,6 +57,15 @@ async fn file_change_diff_preview(
             Some(unified_diff_text(&content, &new_content, path))
         }
         _ => None,
+    }
+}
+
+/// `decision` value of a journaled permission gate.
+fn decision_label(decision: &PolicyDecision) -> &'static str {
+    if decision.allowed {
+        "allowed"
+    } else {
+        "denied"
     }
 }
 
@@ -358,11 +367,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                 self.audit_log.push(decision.audit.clone());
                 self.warn_emit_permission_gate(
                     "mcp:auto",
-                    if decision.allowed {
-                        "allowed"
-                    } else {
-                        "denied"
-                    },
+                    decision_label(&decision),
                     name.as_str(),
                     &args,
                     "evaluate_mcp_automatic (MCP server/tool context)",
@@ -383,11 +388,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                 self.audit_log.push(decision.audit.clone());
                 self.warn_emit_permission_gate(
                     "mcp:auto",
-                    if decision.allowed {
-                        "allowed"
-                    } else {
-                        "denied"
-                    },
+                    decision_label(&decision),
                     name.as_str(),
                     &args,
                     "evaluate_mcp_automatic (mcp_tool without MCP context)",
@@ -442,11 +443,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                 self.audit_log.push(decision.audit.clone());
                 self.warn_emit_permission_gate(
                     "tool:name",
-                    if decision.allowed {
-                        "allowed"
-                    } else {
-                        "denied"
-                    },
+                    decision_label(&decision),
                     name.as_str(),
                     &args,
                     "evaluate_tool_name_gate (tool-name policy, once per call)",
@@ -482,11 +479,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                     self.audit_log.push(decision.audit.clone());
                     self.warn_emit_permission_gate(
                         "remembered:write",
-                        if decision.allowed {
-                            "allowed"
-                        } else {
-                            "denied"
-                        },
+                        decision_label(&decision),
                         name.as_str(),
                         &args,
                         "allow-all-writes session shortcut (resolve_interactive Allow)",
@@ -521,11 +514,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                     self.audit_log.push(decision.audit.clone());
                     self.warn_emit_permission_gate(
                         "remembered:shell-prefix",
-                        if decision.allowed {
-                            "allowed"
-                        } else {
-                            "denied"
-                        },
+                        decision_label(&decision),
                         name.as_str(),
                         &args,
                         "shell command prefix session shortcut (resolve_interactive Allow)",
@@ -555,11 +544,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                     self.audit_log.push(decision.audit.clone());
                     self.warn_emit_permission_gate(
                         "remembered:session",
-                        if decision.allowed {
-                            "allowed"
-                        } else {
-                            "denied"
-                        },
+                        decision_label(&decision),
                         name.as_str(),
                         &args,
                         "session allowlist identical permission (resolve_interactive Allow)",
@@ -587,11 +572,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                                 self.audit_log.push(decision.audit.clone());
                                 self.warn_emit_permission_gate(
                                     "tool:auto",
-                                    if decision.allowed {
-                                        "allowed"
-                                    } else {
-                                        "denied"
-                                    },
+                                    decision_label(&decision),
                                     name.as_str(),
                                     &args,
                                     "evaluate_automatic_for_tool (interactive or auto-read modes)",
@@ -649,15 +630,25 @@ Complete and verify the current file(s), then continue in the next turn.";
                                             .await;
                                     }
                                 };
-                                let reason: String = match reply.verdict {
-                                    PolicyVerdict::Allow => {
-                                        if reply.remember_for_session {
-                                            "user approved; remembered for this session".into()
-                                        } else {
-                                            "user approved (interactive)".into()
-                                        }
+                                let (gate, reason) = match (reply.verdict, &reply.denial_reason) {
+                                    (PolicyVerdict::Allow, _) if reply.remember_for_session => (
+                                        "interactive",
+                                        "user approved; remembered for this session".to_string(),
+                                    ),
+                                    (PolicyVerdict::Allow, _) => {
+                                        ("interactive", "user approved (interactive)".to_string())
                                     }
-                                    PolicyVerdict::Deny => "user denied (interactive)".into(),
+                                    (PolicyVerdict::Deny, None) => {
+                                        ("interactive", "user denied (interactive)".to_string())
+                                    }
+                                    (PolicyVerdict::Deny, Some(why)) => {
+                                        ("unattended", format!("denied: {why}"))
+                                    }
+                                };
+                                let decision_path = if gate == "unattended" {
+                                    reason.clone()
+                                } else {
+                                    "resolve_interactive after user confirmation".to_string()
                                 };
                                 let decision = self.policy.resolve_interactive(
                                     session_id.as_str(),
@@ -675,15 +666,11 @@ Complete and verify the current file(s), then continue in the next turn.";
                                 };
                                 self.audit_log.push(decision.audit.clone());
                                 self.warn_emit_permission_gate(
-                                    "interactive",
-                                    if decision.allowed {
-                                        "allowed"
-                                    } else {
-                                        "denied"
-                                    },
+                                    gate,
+                                    decision_label(&decision),
                                     name.as_str(),
                                     &args,
-                                    "resolve_interactive after user confirmation",
+                                    &decision_path,
                                 );
                                 if reply.remember_for_session
                                     && decision.allowed
@@ -729,11 +716,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                         self.audit_log.push(decision.audit.clone());
                         self.warn_emit_permission_gate(
                             "tool:auto",
-                            if decision.allowed {
-                                "allowed"
-                            } else {
-                                "denied"
-                            },
+                            decision_label(&decision),
                             name.as_str(),
                             &args,
                             "evaluate_automatic_for_tool (configured or deny-all mode)",

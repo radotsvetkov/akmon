@@ -542,7 +542,9 @@ async fn run_event_printer(
                         request: description,
                         reason,
                     });
-                    let _ = policy_tx.send(InteractivePolicyReply::deny()).await;
+                    let _ = policy_tx
+                        .send(InteractivePolicyReply::deny_unattended(reason))
+                        .await;
                     continue;
                 }
                 let line: String = tokio::task::spawn_blocking(|| {
@@ -561,6 +563,7 @@ async fn run_event_printer(
                         remember_for_session: true,
                         allow_all_writes_session: false,
                         shell_allow_prefix: None,
+                        denial_reason: None,
                     }
                 } else if t.eq_ignore_ascii_case("y") {
                     InteractivePolicyReply::allow_once()

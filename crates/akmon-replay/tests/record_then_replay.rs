@@ -277,6 +277,7 @@ async fn record_with_end(
                 remember_for_session: false,
                 allow_all_writes_session: false,
                 shell_allow_prefix: None,
+                denial_reason: None,
             })
             .expect("queue reply");
     }

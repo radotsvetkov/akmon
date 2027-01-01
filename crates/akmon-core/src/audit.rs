@@ -48,6 +48,10 @@ pub struct InteractivePolicyReply {
     /// When set with allow for shell, commands with this prefix are auto-approved (session-wide).
     #[serde(default)]
     pub shell_allow_prefix: Option<String>,
+    /// Why a [`PolicyVerdict::Deny`] was given without asking anyone, for example "no interactive
+    /// approver". When set, the denial is recorded with this reason and not as a user's decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_reason: Option<String>,
 }
 
 impl InteractivePolicyReply {
@@ -58,16 +62,26 @@ impl InteractivePolicyReply {
             remember_for_session: false,
             allow_all_writes_session: false,
             shell_allow_prefix: None,
+            denial_reason: None,
         }
     }
 
-    /// Deny this action.
+    /// Deny this action because nobody could be asked; `reason` says why.
+    pub fn deny_unattended(reason: impl Into<String>) -> Self {
+        Self {
+            denial_reason: Some(reason.into()),
+            ..Self::deny()
+        }
+    }
+
+    /// Deny this action, as decided by the user.
     pub fn deny() -> Self {
         Self {
             verdict: PolicyVerdict::Deny,
             remember_for_session: false,
             allow_all_writes_session: false,
             shell_allow_prefix: None,
+            denial_reason: None,
         }
     }
 }
