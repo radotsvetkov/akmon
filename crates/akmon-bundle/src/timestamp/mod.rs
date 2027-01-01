@@ -8,7 +8,9 @@
 //! checked, and a token says nothing about when the recorded events happened. Timestamps never
 //! affect the integrity result.
 
-pub(crate) mod check;
+mod certificate;
+mod chain;
+mod check;
 mod der;
 mod manifest;
 mod request;
@@ -20,7 +22,7 @@ mod tests;
 use serde::Serialize;
 use time::{Duration, OffsetDateTime};
 
-pub use check::TsaTrust;
+pub use chain::TsaTrust;
 pub use manifest::{
     ManifestTimestamp, SCHEME_RFC3161, TIMESTAMP_STATEMENT_VERSION, TIMESTAMPS_FIELD,
     TimestampTarget,
@@ -208,6 +210,16 @@ pub struct TimestampVerification {
 /// Fails when the token cannot be read.
 pub fn token_gen_time(token: &[u8]) -> Result<OffsetDateTime, TokenError> {
     token::parse(token).map(|t| t.info.gen_time)
+}
+
+/// Whether a DER token carries the certificate that it names as its signer. If not, a verifier has to
+/// get that certificate from the TSA.
+///
+/// # Errors
+///
+/// Fails when the token cannot be read.
+pub fn token_carries_signer(token: &[u8]) -> Result<bool, TokenError> {
+    token::parse(token).map(|t| check::carries_signer(&t))
 }
 
 fn rfc3339(time: OffsetDateTime) -> String {

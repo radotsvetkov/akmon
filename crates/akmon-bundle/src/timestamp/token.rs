@@ -24,9 +24,6 @@ const OID_SIGNING_CERTIFICATE_V2: &[u8] = &[
 pub(super) const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
-const OID_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
-const OID_SUBJECT_KEY_ID: &[u8] = &[0x55, 0x1d, 0x0e];
-const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 
 /// Most certificates read from one token. Real tokens carry up to four.
 const MAX_CERTIFICATES: usize = 16;
@@ -43,6 +40,8 @@ pub(super) enum SignerId<'a> {
 pub(super) struct CertificateHash<'a> {
     pub(super) algorithm: &'static digest::Algorithm,
     pub(super) value: &'a [u8],
+    /// The issuer (content of a `GeneralNames`) and serial number stated next to the hash.
+    pub(super) issuer_serial: Option<(&'a [u8], &'a [u8])>,
 }
 
 /// A parsed `TimeStampToken`. Nothing in here has been authenticated.
@@ -76,21 +75,11 @@ pub(super) struct TstInfo<'a> {
     pub(super) gen_time: OffsetDateTime,
     pub(super) accuracy: Option<Duration>,
     pub(super) nonce: Option<&'a [u8]>,
+    /// The TSA's name for itself, as an encoded `GeneralName`.
+    pub(super) tsa: Option<&'a [u8]>,
 }
 
-/// The certificate fields that decide whether it may sign timestamps.
-#[derive(Debug, Default)]
-pub(super) struct CertificateFields<'a> {
-    pub(super) issuer: &'a [u8],
-    pub(super) serial: &'a [u8],
-    pub(super) subject_key_id: Option<&'a [u8]>,
-    /// The extended key usage extension: whether it is critical, and the purposes listed.
-    pub(super) extended_key_usage: Option<(bool, Vec<&'a [u8]>)>,
-    /// Modulus size for RSA keys.
-    pub(super) rsa_bits: Option<usize>,
-}
-
-fn malformed<T>(what: impl Into<String>) -> Result<T, TokenError> {
+pub(super) fn malformed<T>(what: impl Into<String>) -> Result<T, TokenError> {
     Err(TokenError::Malformed(what.into()))
 }
 
@@ -252,20 +241,51 @@ fn signer_hash<'a>(
 ) -> Result<CertificateHash<'a>, TokenError> {
     let what = "one signing-certificate value";
     let mut attribute = Reader::new(der::single(values, der::SEQUENCE, what)?.value);
-    let mut first = attribute
-        .enter(der::SEQUENCE, "certificate identifiers")?
-        .enter(der::SEQUENCE, "a certificate identifier")?;
+    let mut identifiers = attribute.enter(der::SEQUENCE, "certificate identifiers")?;
+    let signer = certificate_identifier(&mut identifiers, default)?;
+    // Further entries name CA certificates of the chain, which is built and checked without them.
+    while !identifiers.is_empty() {
+        certificate_identifier(&mut identifiers, default)?;
+    }
+    attribute.optional(der::SEQUENCE)?; // Policies.
+    attribute.finish("the signing-certificate attribute")?;
+    Ok(signer)
+}
+
+/// Reads one `ESSCertID` or `ESSCertIDv2`.
+fn certificate_identifier<'a>(
+    identifiers: &mut Reader<'a>,
+    default: &'static digest::Algorithm,
+) -> Result<CertificateHash<'a>, TokenError> {
+    let what = "a certificate identifier";
+    let mut identifier = identifiers.enter(der::SEQUENCE, what)?;
     // ESSCertID (version 1) starts with the hash itself and has no algorithm field.
-    let algorithm = if first.peek_tag() == Some(der::SEQUENCE) && *default == digest::SHA256 {
+    let algorithm = if identifier.peek_tag() == Some(der::SEQUENCE) && *default == digest::SHA256 {
         digest_algorithm(
-            plain_algorithm(&mut first, "a certificate hash algorithm")?,
+            plain_algorithm(&mut identifier, "a certificate hash algorithm")?,
             "certificate hash algorithm",
         )?
     } else {
         default
     };
-    let value = first.expect(der::OCTET_STRING, "a certificate hash")?.value;
-    Ok(CertificateHash { algorithm, value })
+    let value = identifier
+        .expect(der::OCTET_STRING, "a certificate hash")?
+        .value;
+    let issuer_serial = if identifier.is_empty() {
+        None
+    } else {
+        let mut stated = identifier.enter(der::SEQUENCE, "an issuer and serial number")?;
+        let issuer = stated.expect(der::SEQUENCE, "an issuer")?.value;
+        let serial = stated.integer("a serial number")?;
+        stated.finish("the serial number")?;
+        Some((issuer, serial))
+    };
+    identifier.finish(what)?;
+    Ok(CertificateHash {
+        algorithm,
+        value,
+        issuer_serial,
+    })
 }
 
 fn tst_info(bytes: &[u8]) -> Result<TstInfo<'_>, TokenError> {
@@ -297,7 +317,15 @@ fn tst_info(bytes: &[u8]) -> Result<TstInfo<'_>, TokenError> {
     } else {
         None
     };
-    tst.optional(der::context(0))?; // The TSA's name for itself; the certificate is what counts.
+    let tsa = match tst.optional(der::context(0))? {
+        Some(tsa) => {
+            let mut name = Reader::new(tsa.value);
+            let full = name.any()?.full;
+            name.finish("the TSA name")?;
+            Some(full)
+        }
+        None => None,
+    };
     if let Some(extensions) = tst.optional(der::context(1))? {
         let mut list = Reader::new(extensions.value);
         while !list.is_empty() {
@@ -318,6 +346,7 @@ fn tst_info(bytes: &[u8]) -> Result<TstInfo<'_>, TokenError> {
         gen_time,
         accuracy,
         nonce,
+        tsa,
     })
 }
 
@@ -352,7 +381,7 @@ fn generalized_time(value: &[u8]) -> Result<OffsetDateTime, TokenError> {
         .ok_or_else(|| TokenError::Malformed("genTime is not a valid UTC time".to_owned()))
 }
 
-fn parse_generalized_time(value: &[u8]) -> Option<OffsetDateTime> {
+pub(super) fn parse_generalized_time(value: &[u8]) -> Option<OffsetDateTime> {
     let text = std::str::from_utf8(value).ok()?.strip_suffix('Z')?;
     let (whole, fraction) = match text.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),
@@ -376,77 +405,6 @@ fn parse_generalized_time(value: &[u8]) -> Option<OffsetDateTime> {
     .ok()?;
     let time = Time::from_hms_nano(part(8..10)?, part(10..12)?, part(12..14)?, nanosecond).ok()?;
     Some(OffsetDateTime::new_utc(date, time))
-}
-
-/// Reads the fields of an X.509 certificate that [`super::check`] compares itself. webpki validates
-/// the certificate as a whole.
-pub(super) fn certificate_fields(bytes: &[u8]) -> Result<CertificateFields<'_>, TokenError> {
-    let mut tbs = Reader::new(der::single(bytes, der::SEQUENCE, "a certificate")?.value)
-        .enter(der::SEQUENCE, "a TBSCertificate")?;
-    tbs.optional(der::context(0))?;
-    let serial = tbs.integer("a certificate serial number")?;
-    tbs.expect(der::SEQUENCE, "a signature algorithm")?;
-    let issuer = tbs.expect(der::SEQUENCE, "an issuer name")?.full;
-    tbs.expect(der::SEQUENCE, "a validity period")?;
-    tbs.expect(der::SEQUENCE, "a subject name")?;
-    let mut key = tbs.enter(der::SEQUENCE, "a public key")?;
-    let mut fields = CertificateFields {
-        issuer,
-        serial,
-        ..CertificateFields::default()
-    };
-    let key_algorithm = key
-        .enter(der::SEQUENCE, "a key algorithm")?
-        .expect(der::OID, "a key algorithm")?
-        .value;
-    if key_algorithm == OID_RSA_ENCRYPTION
-        && let [0, rsa @ ..] = key.expect(der::BIT_STRING, "a key")?.value
-    {
-        let modulus = Reader::new(der::single(rsa, der::SEQUENCE, "an RSA key")?.value)
-            .integer("a modulus")?;
-        let modulus = modulus.strip_prefix(&[0]).unwrap_or(modulus);
-        let unused = modulus.first().map_or(0, |b| b.leading_zeros() as usize);
-        fields.rsa_bits = Some(modulus.len() * 8 - unused);
-    }
-    tbs.optional(der::context(1))?;
-    tbs.optional(der::context(2))?;
-    let Some(extensions) = tbs.optional(der::context(3))? else {
-        return Ok(fields);
-    };
-    let mut list = Reader::new(der::single(extensions.value, der::SEQUENCE, "extensions")?.value);
-    while !list.is_empty() {
-        let mut extension = list.enter(der::SEQUENCE, "an extension")?;
-        let oid = extension.expect(der::OID, "an extension type")?.value;
-        let critical = extension
-            .optional(der::BOOLEAN)?
-            .is_some_and(|b| b.value == [0xff]);
-        let value = extension
-            .expect(der::OCTET_STRING, "an extension value")?
-            .value;
-        match oid {
-            OID_EXTENDED_KEY_USAGE => {
-                let mut purposes =
-                    Reader::new(der::single(value, der::SEQUENCE, "key purposes")?.value);
-                let mut found = Vec::new();
-                while !purposes.is_empty() {
-                    found.push(purposes.expect(der::OID, "a key purpose")?.value);
-                }
-                if fields
-                    .extended_key_usage
-                    .replace((critical, found))
-                    .is_some()
-                {
-                    return malformed("duplicate extended key usage extension");
-                }
-            }
-            OID_SUBJECT_KEY_ID => {
-                fields.subject_key_id =
-                    Some(der::single(value, der::OCTET_STRING, "a key identifier")?.value);
-            }
-            _ => {}
-        }
-    }
-    Ok(fields)
 }
 
 #[cfg(test)]

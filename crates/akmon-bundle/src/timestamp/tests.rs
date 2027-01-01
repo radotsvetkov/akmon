@@ -1,11 +1,16 @@
 //! Token-level tests: real tokens from public TSAs, forged ones from a local test TSA.
 
 use super::check::{Checked, check};
+use super::check_new_token;
 use super::{MAX_TOKEN_BYTES, TimestampOutcome, TokenError, TsaTrust, token, token_from_response};
 
+mod certificates;
 #[path = "../../tests/support/tsa.rs"]
 mod tsa;
-use tsa::{EKU_CODE_SIGNING, EKU_TIME_STAMPING, Identity, Profile, message_digest_attribute};
+use tsa::{
+    EKU_CODE_SIGNING, EKU_TIME_STAMPING, Identity, Profile, directory_name, issuer_serial,
+    message_digest_attribute,
+};
 
 const DATA: &[u8] = b"the stamped statement";
 
@@ -97,8 +102,8 @@ fn t_ecdsa_sha512_is_unsupported_never_invalid() {
     );
     // It can still be stored and exported, so that openssl can check it.
     let none = TsaTrust::default();
-    super::check_new_token(token, fixture!("data.txt"), &none).expect("can be stored");
-    assert!(super::check_new_token(token, b"other", &none).is_err());
+    check_new_token(token, fixture!("data.txt"), &none).expect("can be stored");
+    assert!(check_new_token(token, b"other", &none).is_err());
 }
 
 #[test]
@@ -172,7 +177,7 @@ fn t_injected_certificates_do_not_lend_their_rights_to_the_signer() {
     let trusted = trust(&[&root.certificate]);
     let profile = Profile {
         serial: 9,
-        key_usage: Some((true, vec![EKU_CODE_SIGNING])),
+        extended_key_usage: Some((true, vec![EKU_CODE_SIGNING])),
         ..Profile::tsa()
     };
     let code_signer = root.issue("Code signer", &profile);
@@ -227,18 +232,18 @@ fn t_same_name_ca_is_not_the_trusted_ca() {
 }
 
 #[test]
-fn t_key_usage_must_be_critical_and_only_time_stamping() {
+fn t_extended_key_usage_must_be_critical_and_only_time_stamping() {
     let root = Identity::root("Test CA");
     let trusted = trust(&[&root.certificate]);
-    for key_usage in [
+    for extended_key_usage in [
         None,
         Some((false, vec![EKU_TIME_STAMPING])),
         Some((true, vec![EKU_TIME_STAMPING, EKU_CODE_SIGNING])),
         Some((true, vec![EKU_CODE_SIGNING])),
     ] {
-        let shown = format!("{key_usage:?}");
+        let shown = format!("{extended_key_usage:?}");
         let profile = Profile {
-            key_usage,
+            extended_key_usage,
             ..Profile::tsa()
         };
         let token = root.issue("TSA", &profile).token(DATA).build();
@@ -317,7 +322,10 @@ fn t_only_strict_der_is_read() {
 fn t_no_mutation_of_a_minimal_token_verifies() {
     let (root, signer) = local_tsa();
     let trusted = trust(&[&root.certificate]);
-    let token = signer.token(DATA).build();
+    let mut builder = signer.token(DATA);
+    builder.tsa_name = Some(directory_name(&signer.subject));
+    builder.issuer_serial = issuer_serial(&signer.issuer, 7);
+    let token = builder.build();
     assert_eq!(outcome(&token, DATA, &trusted), TimestampOutcome::Verified);
     for cut in 0..token.len() {
         assert_ne!(
@@ -395,7 +403,7 @@ fn t_unusable_trust_files_are_refused() {
 
 #[test]
 fn t_new_tokens_are_checked_before_they_are_stored() {
-    use super::{TimestampRequest, check_new_token};
+    use super::TimestampRequest;
     let (_, signer) = local_tsa();
     let none = TsaTrust::default();
     let request = TimestampRequest::new(DATA).expect("request");
