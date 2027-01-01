@@ -138,6 +138,8 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 
 ### Known limits
 
+- **Read approval prompts with care.** Keys typed before a prompt appears can answer it. In text mode, a long preview can push the real request off the screen, and its last lines can imitate another request, so scroll up before you answer. Previews of file and memory content do not warn about every invisible character, and replacing a file that is not UTF-8 looks like creating a new one. Policy rules, not prompts, are the stronger control.
+- In JSON reports, `created_at` of an operator entry is not covered by any signature, even when the entry is verified.
 - No tool can prove that everything was recorded. Akmon lists only the gaps that the trace or the importer shows. Truncated plain text in a tool value cannot be detected.
 - A session imported from a bundle cannot be replayed, because bundles do not carry the raw model stream. Keep the original journal if you may want to replay it.
 - `akmon diff` lists different model requests as informational. They do not change `matches` or the exit code. Check `informational_divergence_count` too.
