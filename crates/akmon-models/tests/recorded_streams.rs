@@ -301,3 +301,38 @@ async fn credentials_echoed_in_an_error_reach_neither_the_user_nor_the_journal()
         }
     }
 }
+
+/// A password in the base URL is sent percent-decoded, as basic authentication.
+#[tokio::test]
+async fn url_credentials_echoed_in_an_error_are_redacted_in_every_form() {
+    let echo = r#"{"error":"bad auth: [\"Basic Ym9iOnBAc3MvdzByZA==\"] user bob pw p@ss/w0rd or p%40ss%2Fw0rd raw Ym9iOnBAc3MvdzByZA== other Basic eHl6OnNlY3JldA=="}"#;
+    let mut server = mockito::Server::new_async().await;
+    let _mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .with_status(400)
+        .with_body(echo)
+        .create_async()
+        .await;
+    let url = server.url().replace("http://", "http://bob:p%40ss%2Fw0rd@");
+    let providers: Vec<Arc<dyn LlmProvider + Send + Sync>> = vec![
+        Arc::new(OllamaBackend::new(url.clone(), "qwen")),
+        Arc::new(OpenAiCompatBackend::custom(
+            url.clone(),
+            "sk-key".into(),
+            "gpt-4o".into(),
+        )),
+        Arc::new(AnthropicBackend::with_base_url(
+            Secret::new("sk-key".into()),
+            "claude-x",
+            url,
+        )),
+    ];
+    for provider in providers {
+        let name = provider.name().to_owned();
+        let seen = failure(provider).await;
+        assert!(seen.contains("user bob pw [REDACTED]"), "{name}: {seen}");
+        for secret in ["Ym9iOn", "p@ss", "p%40ss", "w0rd", "eHl6"] {
+            assert!(!seen.contains(secret), "{name}: {seen}");
+        }
+    }
+}

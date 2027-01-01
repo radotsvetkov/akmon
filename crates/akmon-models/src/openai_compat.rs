@@ -77,7 +77,10 @@ fn host_only(base_url: &str) -> String {
     let base = base_url
         .trim_start_matches("https://")
         .trim_start_matches("http://");
-    base.split('/')
+    let authority = base.split('/').next().unwrap_or("");
+    // The result names the provider in the record: credentials must not be part of it.
+    authority
+        .rsplit('@')
         .next()
         .unwrap_or("")
         .split(':')
@@ -304,8 +307,8 @@ impl OpenAiCompatBackend {
         Self {
             inner: Arc::new(OpenAiCompatInner {
                 display_name,
+                redactor: SecretRedactor::new(&post_url, [api_key.expose_secret().as_str()]),
                 post_url,
-                redactor: SecretRedactor::new([api_key.expose_secret().as_str()]),
                 api_key,
                 model,
                 client,
@@ -1394,6 +1397,18 @@ mod tests {
             matches!(&result, Err(ModelError::StreamInterrupted { message }) if message.contains("exceeded")),
             "expected a cap-exceeded error, got {result:?}"
         );
+    }
+
+    #[test]
+    fn credentials_in_the_base_url_are_not_part_of_the_provider_name() {
+        for user in ["sk-token", "bob:pw"] {
+            let b = OpenAiCompatBackend::custom(
+                format!("https://{user}@api.example.com/v1"),
+                "k".into(),
+                "m".into(),
+            );
+            assert_eq!(b.name(), "example/m");
+        }
     }
 
     #[test]

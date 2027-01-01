@@ -76,7 +76,7 @@ impl AnthropicBackend {
         };
         Self {
             inner: Arc::new(AnthropicInner {
-                redactor: SecretRedactor::new([api_key.expose_secret().as_str()]),
+                redactor: SecretRedactor::new(&base_url, [api_key.expose_secret().as_str()]),
                 api_key,
                 model,
                 base_url,

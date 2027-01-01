@@ -8,6 +8,10 @@ use std::sync::Arc;
 
 use akmon_core::Secret;
 use akmon_journal::{AttemptRecord, AttemptStatus, Hash, JournalError};
+use base64::Engine as _;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::prelude::BASE64_STANDARD;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
@@ -18,7 +22,7 @@ const PLACEHOLDER: &str = "[REDACTED]";
 /// Shorter values are not credentials; replacing them would only garble the message.
 const MIN_SECRET_LEN: usize = 4;
 
-/// Replaces a backend's configured credentials, and any bearer token, in error text.
+/// Replaces a backend's configured credentials, and any bearer or basic credentials, in error text.
 #[derive(Clone)]
 pub(crate) struct SecretRedactor {
     /// Each credential in the spellings a reply may use, longest first.
@@ -26,9 +30,13 @@ pub(crate) struct SecretRedactor {
 }
 
 impl SecretRedactor {
-    pub(crate) fn new<'a>(secrets: impl IntoIterator<Item = &'a str>) -> Self {
+    /// A redactor for `secrets` and for the user name and password in `url`, which are sent as
+    /// basic authentication.
+    pub(crate) fn new<'a>(url: &str, secrets: impl IntoIterator<Item = &'a str>) -> Self {
         let mut spellings: Vec<String> = Vec::new();
-        for secret in secrets {
+        let from_url = url_credentials(url);
+        let secrets = secrets.into_iter().map(str::to_owned);
+        for secret in secrets.chain(from_url) {
             let secret = secret.trim();
             if secret.len() < MIN_SECRET_LEN {
                 continue;
@@ -59,7 +67,8 @@ impl SecretRedactor {
         for secret in self.secrets.iter() {
             out = out.replace(secret.expose_secret().as_str(), PLACEHOLDER);
         }
-        redact_bearer_tokens(&out)
+        let out = redact_scheme(&out, "bearer", |_| true);
+        redact_scheme(&out, "basic", is_basic_credential)
     }
 
     fn redact_error(&self, error: ModelError) -> ModelError {
@@ -123,17 +132,55 @@ impl AttemptObserver for RedactingObserver {
     }
 }
 
-/// Replaces the token of every `Bearer <token>`, whoever it belongs to.
-fn redact_bearer_tokens(text: &str) -> String {
-    const SCHEME: &str = "bearer";
+/// The secrets in the user part of `url`, as written, decoded, and as the `Authorization` header
+/// carries them. A user name without a password is a token.
+fn url_credentials(url: &str) -> Vec<String> {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return Vec::new();
+    };
+    if url.username().is_empty() && url.password().is_none() {
+        return Vec::new();
+    }
+    let decoded = |s: &str| urlencoding::decode(s).map_or_else(|_| s.to_owned(), Into::into);
+    let user = decoded(url.username());
+    let secret = url.password().unwrap_or(url.username());
+    let password = url.password().map(decoded).unwrap_or_default();
+    vec![
+        secret.to_owned(),
+        decoded(secret),
+        BASE64_STANDARD.encode(format!("{user}:{password}")),
+    ]
+}
+
+/// Whether `token` is base64 of `user:password`, and not a word as in "basic authentication".
+fn is_basic_credential(token: &str) -> bool {
+    let config = GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true);
+    // A token may be JSON- or URL-encoded, or cut off.
+    let token = token.replace('\\', "");
+    let token = urlencoding::decode(&token).unwrap_or_else(|_| token.as_str().into());
+    let token = token.trim_end_matches(['=', '.']);
+    let whole = &token[..token.len() - usize::from(token.len() % 4 == 1)];
+    [&alphabet::STANDARD, &alphabet::URL_SAFE]
+        .into_iter()
+        .any(|alphabet| {
+            GeneralPurpose::new(alphabet, config)
+                .decode(whole)
+                .is_ok_and(|bytes| bytes.contains(&b':'))
+        })
+}
+
+/// Replaces the token of every `<scheme> <token>` that `is_secret` accepts, whoever it belongs to.
+fn redact_scheme(text: &str, scheme: &str, is_secret: impl Fn(&str) -> bool) -> String {
     // Same byte offsets as `text`: only ASCII letters change.
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut from = 0;
-    while let Some(found) = lower[from..].find(SCHEME) {
+    while let Some(found) = lower[from..].find(scheme) {
         let start = from + found;
-        let after_scheme = start + SCHEME.len();
+        let after_scheme = start + scheme.len();
         from = after_scheme;
         if lower[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
             continue;
@@ -146,7 +193,7 @@ fn redact_bearer_tokens(text: &str) -> String {
             .unwrap_or(token.len());
         // The backslash is there for `\/`; one that escapes a closing quote is not part of it.
         let token_len = token[..token_len].trim_end_matches('\\').len();
-        if token_start == after_scheme || token_len == 0 {
+        if token_start == after_scheme || token_len == 0 || !is_secret(&token[..token_len]) {
             continue;
         }
         out.push_str(&text[copied..token_start]);
@@ -164,7 +211,7 @@ mod tests {
 
     #[test]
     fn configured_secrets_are_replaced_in_every_spelling() {
-        let redactor = SecretRedactor::new(["ab/cd+ef", "", "x"]);
+        let redactor = SecretRedactor::new("", ["ab/cd+ef", "", "x"]);
         assert_eq!(
             redactor.redact(r#"raw ab/cd+ef json ab\/cd+ef url ab%2Fcd%2Bef x"#),
             "raw [REDACTED] json [REDACTED] url [REDACTED] x"
@@ -172,8 +219,46 @@ mod tests {
     }
 
     #[test]
+    fn credentials_in_a_url_are_replaced_as_written_decoded_and_as_sent() {
+        let redactor = SecretRedactor::new("http://bob:p%40ss%2Fw0rd@host/v1", []);
+        assert_eq!(
+            redactor.redact("Ym9iOnBAc3MvdzByZA== bob p@ss/w0rd p%40ss%2Fw0rd p%40ss/w0rd"),
+            "[REDACTED] bob [REDACTED] [REDACTED] p%40ss/w0rd"
+        );
+        let token_only = SecretRedactor::new("https://sk%2Dtoken@host", []);
+        assert_eq!(
+            token_only.redact("sk-token c2stdG9rZW46"),
+            "[REDACTED] [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn basic_credentials_are_replaced_and_ordinary_words_are_kept() {
+        let redactor = SecretRedactor::new("", []);
+        assert_eq!(
+            redactor.redact(
+                r#"["Basic Ym9iOnBAc3MvdzByZA=="] basic Ym9iOnBAc3M\/dzByZA Basic%20Ym9iOnBAc3MvdzByZA%3D%3D"#
+            ),
+            r#"["Basic [REDACTED]"] basic [REDACTED] Basic%20[REDACTED]"#
+        );
+        // Cut off by the server, at every length that still holds part of the password.
+        let token = "Ym9iOnBAc3MvdzByZA";
+        for len in 7..token.len() {
+            let text = format!("Basic {}", &token[..len]);
+            assert_eq!(redactor.redact(&text), "Basic [REDACTED]", "{text}");
+        }
+        for untouched in [
+            "Basic authentication required",
+            "the basic plan does not include this model",
+            "Basic",
+        ] {
+            assert_eq!(redactor.redact(untouched), untouched);
+        }
+    }
+
+    #[test]
     fn bearer_tokens_are_replaced_whoever_they_belong_to() {
-        let redactor = SecretRedactor::new([]);
+        let redactor = SecretRedactor::new("", []);
         assert_eq!(
             redactor.redact(
                 r#"é {"m":"bad key Bearer sk-1.2_3~+/= ","h":"authorization: bearer  abc"} \"BEARER xyz\" Bearer%20tok"#

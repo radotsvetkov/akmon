@@ -244,6 +244,7 @@ impl BedrockBackend {
         let name_buf = format!("bedrock/{model_id}");
         let context_window = infer_context_window_tokens(&model_id);
         let redactor = SecretRedactor::new(
+            "",
             [access_key_id.as_str(), secret_access_key.as_str()]
                 .into_iter()
                 .chain(session_token.as_deref()),

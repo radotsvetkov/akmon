@@ -233,11 +233,8 @@ impl OllamaBackend {
             base_url.pop();
         }
         let client = build_http_client();
-        // The only credential Ollama can be configured with is a password in the URL.
-        let password = reqwest::Url::parse(&base_url)
-            .ok()
-            .and_then(|url| url.password().map(str::to_owned));
-        let redactor = SecretRedactor::new(password.as_deref());
+        // The only credential Ollama can be configured with is in the URL.
+        let redactor = SecretRedactor::new(&base_url, []);
         let model = model.into();
         let context_window_tokens =
             infer_ollama_capability_hint(&model, None).context_window_tokens_hint;
