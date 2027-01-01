@@ -6,6 +6,120 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.0] - 2027-01-01
+
+**This is a security release. Upgrade from 3.0.0, and ask anyone who verifies your bundles to upgrade `agef-verify` too.** It also adds RFC 3161 trusted timestamps, and fixes losses when importing traces. Existing bundles still verify: we checked bundles written by 2.0.0 and 3.0.0.
+
+### Security
+
+We found these problems in our own review and reproduced most of them on 3.0.0. We did not test older releases, so assume that 2.x is affected too.
+
+**Verifier and bundles** (`agef-verify`, `akmon bundle`, `akmon redact`)
+
+- **A report could name the wrong signer.** The `key_id` in a bundle is a label that no signature covers, and 3.0.0 printed it as the verified signer. Someone who edits the file could make a real signature appear under another name or key id. With several trusted operator keys, a relabelled attestation could also satisfy `--require-operator-key` for a person who never signed. The signature check itself was not broken. Now reports show, and requirements compare, only the key that verified. The label appears separately as `claimed_key_id`.
+- **Redacted bundles could be shown as full capture.** Reports did not mention redaction, and `--require-capture full` accepted bundles with content removed. Redacting the session's config object could even make a metadata-only import look like a full native recording. Now every report lists redacted objects, `--require-capture full` rejects redacted content and unknown capture, and `akmon redact` refuses to remove the config object.
+- **An archive could carry hidden data and still pass.** Strict mode ignored data after the end of the archive and in archive metadata, and accepted some malformed object names. The signed contents were not changed, but the file could hold something the report did not mention. Strict mode now refuses all of this.
+- **A small hostile bundle could use gigabytes of memory.** Event count, manifest size and the number of reported violations are now limited.
+- **A failed write could be reported as success.** With a full disk, `akmon bundle sign` could replace a bundle with an empty file and exit `0`. Commands that write bundles now check the final write, and `sign` and `attest` re-verify the new file before they replace the old one.
+
+**Bundled agent.** These matter if you ran the agent on untrusted input, or relied on its policy rules.
+
+- **The `git` tool could write outside the sandbox (critical).** Some read-only git commands accept an output option, and policy treated them as reads. A misled model could write files anywhere the user can, without being asked. The tool now accepts a fixed list of options per command. The `shell` tool refuses git options that write files, start programs or read outside the workspace.
+- **`search` returned text from files that read rules deny,** such as `.env`. That text went to the model provider and into the journal. Each file is now checked. `.git` is never searched unless you name it. If you have no policy rules, environment files are skipped too. The `git` tool also withholds denied files.
+- **`web_fetch` could reach internal addresses** through redirects and alternative spellings of an address. Every redirect and every resolved address is now checked.
+- **Network rules could be bypassed** with a URL that places an allowed host name in front of the real one. Rules now match the host that is contacted.
+- **Shell rules could be bypassed with extra spaces,** and an allow rule for `git` also matched longer command names. Allow rules now match whole words, and deny rules ignore extra spaces.
+- **`memory_write` skipped policy,** including profiles that deny it. It is now checked as a file write.
+- **`todo_write` could follow a symlink out of the sandbox.** It no longer does.
+- **MCP server URLs, including any key in them, could be written to the journal** and sent to the model provider when a request failed. They are now redacted, also in `akmon config` output.
+- **The journal was readable by other local users** under common default permissions. The directory is now `0700` and the database `0600`. An existing default journal is tightened the next time it is opened.
+
+**Dependencies.** `serde_json` is now 1.0.158 and `url` 2.5.9. This covers RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and RUSTSEC-2026-0592. We did not find a way to reach these through 3.0.0: the `serde_json` feature behind the first two was not enabled there.
+
+**What to do after upgrading**
+
+1. Verify again any bundle you accepted because of a signer name, `--require-operator-key` or `--require-capture full`.
+2. If the agent worked in a project with secrets that you had protected by read rules, treat those secrets as exposed and replace them. Do the same for keys in MCP server URLs.
+3. If the agent handled untrusted input, check for files you did not expect outside the project.
+
+### Added
+
+- **Trusted timestamps (RFC 3161).** `akmon bundle timestamp` stores a token from a TSA you choose, with `--tsa-url`, or with `--query-out` and `--token` on offline machines. `akmon seal` takes `--tsa-url` and `--tsa-ca`. By default the timestamp covers a signature. `--target head-statement` covers the session head instead.
+- `akmon bundle verify` and `agef-verify` check timestamps with `--tsa-ca`, `--tsa-cert` and `--require-timestamp`. There are no built-in roots. Each timestamp is reported as `verified`, `invalid`, `untrusted_no_anchor`, `unsupported` or `malformed`.
+- `akmon bundle prove-openssl` also exports each token and the exact bytes it covers, and prints the matching `openssl ts -verify` command.
+- **Reports say what is missing.** `akmon seal` and every report list known omissions: spans whose parent is not in the file, skipped operations, and data dropped by the source. Reports show when the agent ran, as the source claims, apart from when the trace was imported.
+- **OpenTelemetry GenAI v0.1.0.** The importer now reads JSON Lines files, content sent as log records, references to externally stored content, MCP tool calls, and retrieval, memory and planning spans.
+- `--max-events` on both verifiers (default 1,000,000).
+- New JSON fields in verification reports: `claimed_key_id`, `violations_total`, `violations_truncated`, `capture_origin`, `activity_window`, `redacted_objects`, `completeness_note`, `timestamps` and `timestamp_verified`. In `seal`: `known_omissions`, `timestamp_gen_time`, `timestamp_tsa_verified` and `timestamp_error`.
+- `unattended_denials`, `planner_session_id` and `resumed_session_id` in the JSON run report.
+
+### Fixed
+
+**Agent, replay and diff**
+
+- **The bundled agent could not start on a fresh machine.** It now creates its journal. A journal left half-made by 3.0.0 opens too.
+- **`akmon replay` failed for any session in which a tool had needed permission.** Replay now plays back the recorded decisions. It runs no real tool and does not apply today's policy.
+- `akmon diff` could report a match when retries had different responses or streams.
+- Recordings lacked token counts, and sometimes the final provider attempt or Ollama tool calls.
+- `--output json` was corrupted by a confirmation prompt when a tool needed approval.
+- `--architect` could not get past planning. Its totals and `--max-budget-usd` now cover both phases.
+- `--continue` and `--session` added a second end to a closed session, which then failed `akmon verify`. A resumed conversation is now a new session.
+- In the terminal UI, `/reset`, `/model`, `/resume` and `/architect` failed because the journal was still open.
+- `/clear --hard` deleted your notes in `.akmon/specs`. Nothing deletes or moves them now.
+
+**Importing traces**
+
+- Model, token usage, response id, parameters and tool call ids were dropped when content was captured. They are now always recorded.
+- Truncated message JSON, and messages with no content, counted as captured. They no longer do.
+- An earlier assistant message could be recorded as the answer to a call that had failed.
+- Structured message bodies were dropped without a word. Content that fits nowhere is now kept and counted.
+- Tool arguments and results were changed by number parsing, for example `"1.10"` became `1.1`. They are kept as sent.
+- Nested spans for one MCP tool call are counted once.
+- Some failed calls were recorded as successful.
+
+**Messages**
+
+- A failed check now says which requirement was not met and why.
+- The Markdown report no longer contradicts itself when a signature matches but the contents do not.
+
+### Changed: check your scripts
+
+**Verifying**
+
+- **Exit code `4` is new.** It means that the TSA gave no usable timestamp. `akmon seal` has still written the signed bundle. `akmon bundle timestamp` has changed nothing.
+- **Strict mode refuses more.** Bundles packed again with ordinary `tar` can fail because of user names, extended headers or extra files. So can third-party writers that emit several zstd frames. Write numeric owners and no extra headers.
+- **`capture_level` and `capture.level` can be `unknown`.** `--require-capture full` rejects it, along with any redacted content.
+- **More JSON.** `violations` now also holds unmet requirements and invalid signatures. It lists at most 1,000 integrity violations, and `violations_total` has the full count. `key_id` of a verified entry is the key that verified.
+- Report wording changed. Use exit codes or JSON, not text.
+
+**Importing**
+
+- The same trace gives a different session head than in 3.0.0, and can get a lower capture level or a different number of tool calls. Existing bundles are not affected.
+- `semconv_version` is now `genai-0.1.0`. Warnings about incomplete traces go to stderr.
+
+**Running the agent**
+
+- Unattended runs never read approvals from piped input. Use a policy profile or pack. Prompts go to stderr.
+- `--continue` and `--session` start a new session id. An unknown session is now an error and not an empty start.
+- `web_fetch` does not follow a redirect to another host unless a policy or `--yes-web` allows it.
+- URLs without a scheme, or with a user name in them, are denied. MCP server URLs with a user name or password no longer work.
+- The `git` tool refuses options that are not on its list, for example `log --follow`.
+- `memory_write` asks for approval, or needs a policy rule.
+- Policy rules for `todo_write` must match `.akmon/todos/current.json`.
+- `akmon replay` reports a missing session or journal as `session_not_found`, `journal_not_found` or `journal_locked`.
+- Evidence commands no longer list agent options in their help. The options still parse.
+
+### Known limits
+
+- No tool can prove that everything was recorded. Akmon lists only the gaps that the trace or the importer shows. Truncated plain text in a tool value cannot be detected.
+- Timestamps: revocation is not checked, and Akmon does not say whether a timestamp is qualified. Some valid certificate chains are reported as `unsupported`. Check those with OpenSSL.
+- A redacted copy loses its signatures and timestamps. Sign and timestamp it again.
+- The config object of an imported session can hold message text and stack traces, and it cannot be redacted. Remove sensitive data before you import.
+- Spans with no `gen_ai.operation.name` are not imported, apart from MCP tool calls. A trace made only of such spans is refused. Claude Code's [documented spans](https://code.claude.com/docs/en/monitoring-usage) appear to be of this kind. We tested a made-up example, not a real trace.
+- Policy checks on git commands run through `shell` work on names and known options. They are not a sandbox. A command over the whole tree can still print a committed file that read rules deny. Use the `git` tool where that matters.
+- `web_fetch` cannot check resolved addresses when an HTTP proxy does the lookup.
+- Release binaries have checksums and an SBOM, but are not signed.
+
 ## [3.0.0] - 2026-11-01
 
 **The focus release.** Akmon now does one job: seal any AI agent session into a signed, tamper-evident AGEF bundle that a stranger can verify offline. Everything that didn't serve that job has been archived (it is not deleted, and can be restored from the tag `archive/pre-focus-v2.2.1`, or equivalently `v2.2.1`, which is the same commit). This is a major version because commands, flags, config keys, JSON shapes and library APIs changed. The AGEF format is unchanged (v0.1.3), and every bundle produced by 2.x still verifies.
