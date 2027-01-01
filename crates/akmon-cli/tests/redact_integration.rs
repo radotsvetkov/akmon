@@ -723,3 +723,66 @@ fn t_redact_human_and_json_describe_same_outcome() {
     assert_eq!(report.events_rewritten_count, events_h);
     assert_eq!(report.objects_redacted_count, objects_h);
 }
+
+/// The config object records how the session was captured: redacting it would let a metadata-only
+/// import pass for something else.
+#[test]
+fn t_redact_refuses_the_session_config_object() {
+    let tmp = tempdir().expect("tempdir");
+    let sid = Uuid::new_v4();
+    let fixture = create_clean_session(tmp.path(), sid);
+    let store =
+        Arc::new(RedbObjectStore::open(journal_db_path(tmp.path()).as_path()).expect("open store"));
+    let graph = RedbSessionGraph::reopen(Arc::clone(&store), sid).expect("reopen graph");
+    let config = graph
+        .history()
+        .expect("history")
+        .iter()
+        .find_map(|(_, ev)| match &ev.kind {
+            EventKind::SessionStart { config_hash, .. } => Some(config_hash.to_hex()),
+            _ => None,
+        })
+        .expect("config hash");
+    drop(graph);
+    drop(store);
+    let out_path = tmp.path().join("redacted.akmon");
+    let out = run_redact_with(
+        tmp.path(),
+        sid,
+        &out_path,
+        &[&fixture.prompt_hash.to_hex(), &config],
+        "r",
+        &["--format", "json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err: RedactError = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(err.category, "config_object_protected");
+    assert!(!out_path.exists());
+}
+
+#[test]
+fn t_redacted_bundle_says_so_when_verified() {
+    let tmp = tempdir().expect("tempdir");
+    let sid = Uuid::new_v4();
+    let fixture = create_clean_session(tmp.path(), sid);
+    let out_path = tmp.path().join("redacted.akmon");
+    let out = run_redact_with(
+        tmp.path(),
+        sid,
+        &out_path,
+        &[&fixture.prompt_hash.to_hex()],
+        "PII removal",
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let verified = Command::new(akmon_bin_path())
+        .args(["bundle", "verify"])
+        .arg(&out_path)
+        .output()
+        .expect("run verify");
+    assert_eq!(verified.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&verified.stderr).into_owned()
+        + &String::from_utf8_lossy(&verified.stdout);
+    assert!(text.contains("1 object(s) REDACTED"), "{text}");
+    assert!(text.contains("PII removal"), "{text}");
+}

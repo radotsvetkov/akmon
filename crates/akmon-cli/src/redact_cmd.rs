@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use akmon_bundle::{
-    Manifest, Producer, SessionMetadata, WriteBundleOptions, sentinel_from_original,
-    sentinel_to_canonical_cbor, write_bundle,
+    Manifest, Producer, SessionMetadata, sentinel_from_original, sentinel_to_canonical_cbor,
 };
 use akmon_journal::{
     AGEF_SPEC_VERSION, Event, EventKind, Hash, HashAlgorithm, ObjectStore, SessionGraph,
@@ -239,6 +238,26 @@ pub(crate) fn run_redact(
         }
     }
 
+    // The config object is the signed record of how the session was captured. Replacing it would
+    // erase the capture level (a structural import would no longer say it is one), so it stays.
+    for (_, event) in &history {
+        if let EventKind::SessionStart { config_hash, .. } = &event.kind
+            && requested_hashes.contains(config_hash)
+        {
+            emit_redact_error(
+                format,
+                "config_object_protected",
+                format!(
+                    "refusing to redact {}: it is the session config object, which records how the session was captured; choose the content objects instead",
+                    config_hash.to_hex()
+                ),
+                None,
+                None,
+            );
+            return ExitCode::from(2);
+        }
+    }
+
     let mut replacement_map: HashMap<Hash, Hash> = HashMap::new();
     let mut sentinel_by_hash: HashMap<Hash, Vec<u8>> = HashMap::new();
     let mut redacted_entries: Vec<RedactedObjectEntry> = Vec::new();
@@ -446,35 +465,11 @@ pub(crate) fn run_redact(
         extra: BTreeMap::new(),
     };
 
-    let mut file = match std::fs::File::create(&output) {
-        Ok(f) => f,
-        Err(err) => {
-            emit_redact_error(
-                format,
-                "io_error",
-                format!("cannot create bundle file {}: {err}", output.display()),
-                None,
-                None,
-            );
-            return ExitCode::from(3);
-        }
-    };
-    if let Err(err) = write_bundle(
-        &mut file,
-        &manifest,
-        &rewritten_events,
-        &derivative_objects,
-        &WriteBundleOptions::default(),
-    ) {
-        let _ = std::fs::remove_file(&output);
-        emit_redact_error(
-            format,
-            "bundle_error",
-            format!("bundle write failed: {err}"),
-            None,
-            None,
-        );
-        return ExitCode::from(3);
+    if let Err((category, msg, code)) =
+        bundle_cmd::write_bundle_file(&output, &manifest, &rewritten_events, &derivative_objects)
+    {
+        emit_redact_error(format, category, msg, None, None);
+        return ExitCode::from(code);
     }
     let size_bytes = match std::fs::metadata(&output) {
         Ok(m) => m.len(),
