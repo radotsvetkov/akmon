@@ -289,6 +289,8 @@ dependencies = [
  "akmon-tools",
  "chrono",
  "crossterm",
+ "dirs 6.0.0",
+ "dunce",
  "ratatui",
  "regex",
  "serde",

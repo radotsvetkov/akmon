@@ -1,4 +1,5 @@
-//! Last session id per project path (`~/.akmon/last_session.json`).
+//! Last session id per project path (`~/.akmon/last_session.json`), which `akmon --continue` reads.
+//! Headless runs and the terminal UI both record the session of every finished turn here.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,11 @@ pub struct SessionIndex {
 pub struct SessionEntry {
     /// Full session UUID string.
     pub session_id: String,
+    /// Model the session ran on.
     pub model: String,
+    /// RFC3339 start time.
     pub started_at: String,
+    /// User turns in the session.
     pub turn_count: u32,
 }
 

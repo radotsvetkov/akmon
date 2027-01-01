@@ -19,6 +19,7 @@ mod paths;
 mod render;
 mod runner;
 mod session_host;
+mod session_index;
 mod session_persist;
 mod slash;
 mod slash_exec;
@@ -35,6 +36,7 @@ pub use cost_estimate::estimate_cost_usd;
 pub use message::TuiMessage;
 pub use render::{message_line_count, message_to_lines, paint_message_viewport};
 pub use runner::{TuiRunError, run_blocking, run_interactive};
+pub use session_index::{SessionEntry, SessionIndex, canonical_key};
 pub use session_persist::{
     LoadedSession, SessionSummary, default_audit_log_path, latest_dot_akmon_plan,
     load_session_file, load_session_summaries, save_session_snapshot,

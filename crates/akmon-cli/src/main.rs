@@ -27,7 +27,6 @@ mod redact_cmd;
 mod replay_cmd;
 mod run_report;
 mod seal_cmd;
-mod session_index;
 mod session_transcript;
 mod timestamp_proof;
 mod tsa_client;

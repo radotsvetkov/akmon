@@ -91,8 +91,8 @@ pub fn load_resume_messages(session_id: Uuid, project_root: &Path) -> Result<Vec
     let path = dir.join(format!("{session_id}.json"));
     let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let doc: SessionFile = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let canon = crate::session_index::canonical_key(project_root);
-    let file_root = crate::session_index::canonical_key(Path::new(&doc.project_root));
+    let canon = akmon_tui::canonical_key(project_root);
+    let file_root = akmon_tui::canonical_key(Path::new(&doc.project_root));
     if canon != file_root {
         return Err(format!(
             "session file project_root mismatch (expected {canon}, file has {file_root})",

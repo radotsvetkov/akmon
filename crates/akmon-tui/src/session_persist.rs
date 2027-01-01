@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::TuiApp;
 use crate::config::TuiLaunchConfig;
 use crate::message::TuiMessage;
+use crate::session_index::{SessionEntry, SessionIndex};
 
 #[derive(Debug, Serialize)]
 struct PersistedSession {
@@ -238,6 +239,33 @@ pub fn save_session_snapshot(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("session json: {e}")))?;
     fs::write(&path, json)?;
     Ok(path)
+}
+
+/// Saves the transcript after a turn and makes this session the one `akmon --continue` picks up.
+///
+/// Only turns count as the last conversation: saving on exit must not replace the session of a
+/// run that happened meanwhile in the same project.
+pub(crate) fn save_finished_turn(
+    app: &TuiApp,
+    config: &TuiLaunchConfig,
+    started_at: DateTime<Utc>,
+) -> io::Result<()> {
+    save_session_snapshot(app, config, started_at, None)?;
+    let user_turns = app
+        .messages
+        .iter()
+        .filter(|m| matches!(m, TuiMessage::User { .. }))
+        .count();
+    SessionIndex::load().record(
+        &config.project_root,
+        SessionEntry {
+            session_id: config.session_id.to_string(),
+            model: config.model_name.clone(),
+            started_at: started_at.to_rfc3339(),
+            turn_count: u32::try_from(user_turns).unwrap_or(u32::MAX),
+        },
+    );
+    Ok(())
 }
 
 /// Expected snapshot path for tests when `HOME` is set.

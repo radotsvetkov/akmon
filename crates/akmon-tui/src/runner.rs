@@ -40,7 +40,9 @@ use crate::render::{
     paint_terminal_too_small, render_confirmation_overlay, render_context_bar, render_header_bar,
     render_question_overlay, render_status_bar,
 };
-use crate::session_persist::{save_session_snapshot, saved_sessions_directory_empty};
+use crate::session_persist::{
+    save_finished_turn, save_session_snapshot, saved_sessions_directory_empty,
+};
 use crate::slash::{matching_commands, slash_command_name_prefix};
 use crate::slash_exec::{
     SlashEnv, SlashHandled, commit_model_estimate_editor, handle_slash_line, model_picker_enter,
@@ -415,7 +417,7 @@ fn run_loop(
     Ok(())
 }
 
-fn drain_bridge_messages(
+pub(crate) fn drain_bridge_messages(
     app: &mut TuiApp,
     bridge_rx: &std::sync::mpsc::Receiver<BridgeMsg>,
     msg_h: usize,
@@ -442,7 +444,11 @@ fn drain_bridge_messages(
                 app.runtime.agent_activity_line.clear();
                 interrupt.store(false, Ordering::SeqCst);
                 let cfg = lock_config_clone(shared_config);
-                let _ = save_session_snapshot(app, &cfg, app.session_started_at, None);
+                if let Err(e) = save_finished_turn(app, &cfg, app.session_started_at) {
+                    app.push_system_info(format!(
+                        "Could not save this conversation; akmon --continue will not find it: {e}"
+                    ));
+                }
                 if let Some(p) = plan_saved_path {
                     app.latest_plan_path = Some(p.clone());
                     let rel = p.strip_prefix(&cfg.project_root).unwrap_or(&p);
@@ -500,9 +506,14 @@ fn lock_config_clone(shared: &Arc<Mutex<TuiLaunchConfig>>) -> TuiLaunchConfig {
     }
 }
 
-fn save_session_best_effort(app: &TuiApp, shared_config: &Arc<Mutex<TuiLaunchConfig>>) {
+pub(crate) fn save_session_best_effort(app: &TuiApp, shared_config: &Arc<Mutex<TuiLaunchConfig>>) {
     let cfg = lock_config_clone(shared_config);
-    let _ = save_session_snapshot(app, &cfg, app.session_started_at, None);
+    // Leaving in the middle of a turn: its end will not be seen any more.
+    let _ = if app.runtime.agent_running {
+        save_finished_turn(app, &cfg, app.session_started_at)
+    } else {
+        save_session_snapshot(app, &cfg, app.session_started_at, None).map(|_| ())
+    };
 }
 
 fn slash_env_for(

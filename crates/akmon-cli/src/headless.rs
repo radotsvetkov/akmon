@@ -31,7 +31,7 @@ use crate::run_report::{
     RunTotals, UnattendedDenial, build_run_report, exit_code_for_agent_error, print_run_report,
     write_evidence_artifact,
 };
-use crate::{policy_cmd, session_index, session_transcript};
+use crate::{policy_cmd, session_transcript};
 
 /// Everything the sessions of one headless invocation share.
 struct HeadlessContext<'a> {
@@ -647,11 +647,13 @@ fn headless_persist<S, G>(
         },
     ) {
         eprintln!("akmon: warning: could not save session snapshot: {e}");
+        // `--continue` must keep pointing at a conversation that can be loaded.
+        return;
     }
-    let mut index = session_index::SessionIndex::load();
+    let mut index = akmon_tui::SessionIndex::load();
     index.record(
         project_root,
-        session_index::SessionEntry {
+        akmon_tui::SessionEntry {
             session_id: session.session_id().to_string(),
             model: model.into(),
             started_at: started_str,

@@ -102,9 +102,14 @@ struct Ui {
 impl Ui {
     fn start(project: &Path, url: &str, model: &str) -> Self {
         let mut config = crate::app::tests::sample_config();
-        config.project_root = project.to_path_buf();
         config.session_id = Uuid::new_v4();
         config.audit_log_path = default_audit_log_path(project, config.session_id);
+        Self::start_with(config, project, url, model)
+    }
+
+    /// [`Self::start`] with the session, audit log and resumed conversation of `config`.
+    fn start_with(mut config: TuiLaunchConfig, project: &Path, url: &str, model: &str) -> Self {
+        config.project_root = project.to_path_buf();
         config.model_name = model.into();
         config.planner_model = "mock-planner".into();
         config.openai_compatible_url = Some(url.into());
@@ -164,11 +169,10 @@ impl Ui {
                 let cfg = self.env.shared_config.lock().expect("config").clone();
                 match msg {
                     BridgeMsg::RunFinished { .. } => {
-                        crate::save_session_snapshot(
+                        crate::session_persist::save_finished_turn(
                             &self.app,
                             &cfg,
                             self.app.session_started_at,
-                            None,
                         )
                         .expect("snapshot");
                         return self.app.session_id;
@@ -179,6 +183,7 @@ impl Ui {
                     BridgeMsg::Agent(AgentEvent::Error { error, .. }) => {
                         self.errors.push(error.to_string());
                     }
+                    BridgeMsg::StatusInfo(message) => self.app.push_system_info(message),
                     BridgeMsg::Agent(ev) => self.app.apply_agent_event(ev),
                     _ => {}
                 }
@@ -280,6 +285,103 @@ fn slash_resume_continues_the_conversation_in_a_verifiable_session() {
             let requests = requests.lock().expect("requests");
             let zebra: Vec<bool> = requests.iter().map(|r| r.contains("ZEBRA")).collect();
             assert_eq!(zebra, [true, false, true, false]);
+        },
+    );
+}
+
+/// The session `akmon --continue` would pick up in `project`.
+fn last_session(project: &Path) -> Uuid {
+    let index = crate::SessionIndex::load();
+    let entry = index.get_for_project(project).expect("recorded session");
+    entry.session_id.parse().expect("session id")
+}
+
+#[test]
+fn a_continued_conversation_becomes_the_last_one_for_the_next_continue() {
+    in_fresh_home(
+        "agent::tests::a_continued_conversation_becomes_the_last_one_for_the_next_continue",
+        async |project| {
+            // `akmon --task "remember ZEBRA"`, then `akmon --continue`.
+            let headless = Uuid::new_v4();
+            crate::SessionIndex::load().record(
+                project,
+                crate::SessionEntry {
+                    session_id: headless.to_string(),
+                    model: "mock-a".into(),
+                    started_at: "2026-01-01T00:00:00+00:00".into(),
+                    turn_count: 1,
+                },
+            );
+            let mut config = crate::app::tests::sample_config();
+            config.session_id = headless;
+            config.journal_resume = true;
+            config.resume_messages = Some(vec![TuiMessage::User {
+                content: "remember ZEBRA".into(),
+            }]);
+            let (url, _requests) = mock_provider();
+            let mut ui = Ui::start_with(config, project, &url, "mock-a");
+            let continued = ui.turn("now remember GIRAFFE", false).await;
+            assert_ne!(continued, headless);
+            assert_eq!(last_session(project), continued);
+            let saved = crate::session_file_path_for(continued).expect("home");
+            let saved = std::fs::read_to_string(saved).expect("transcript");
+            assert!(
+                saved.contains("ZEBRA") && saved.contains("GIRAFFE"),
+                "{saved}"
+            );
+            // The same holds for the session after an id change inside the UI.
+            ui.slash("/model mock-b");
+            let other_model = ui.turn("third", false).await;
+            assert_ne!(other_model, continued);
+            assert_eq!(last_session(project), other_model);
+            // A new session without a turn is not a conversation yet.
+            ui.slash("/reset");
+            ui.quit().await;
+            assert_eq!(last_session(project), other_model);
+        },
+    );
+}
+
+#[test]
+fn the_ui_records_the_last_session_at_the_end_of_a_turn_or_when_left_inside_one() {
+    in_fresh_home(
+        "agent::tests::the_ui_records_the_last_session_at_the_end_of_a_turn_or_when_left_inside_one",
+        async |project| {
+            let start = || {
+                let mut config = crate::app::tests::sample_config();
+                config.project_root = project.to_path_buf();
+                config.session_id = Uuid::new_v4();
+                let mut app = TuiApp::new(config.clone());
+                app.push_user("hello".into());
+                app.runtime.agent_running = true;
+                (app, Arc::new(Mutex::new(config)))
+            };
+            let (mut app, shared) = start();
+            let finished = app.session_id;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(BridgeMsg::RunFinished {
+                captured_plan: None,
+                plan_saved_path: None,
+            })
+            .expect("bridge");
+            crate::runner::drain_bridge_messages(
+                &mut app,
+                &rx,
+                10,
+                80,
+                &shared,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(Notify::new()),
+            );
+            assert_eq!(last_session(project), finished);
+
+            let (left_running, left_shared) = start();
+            crate::runner::save_session_best_effort(&left_running, &left_shared);
+            assert_eq!(last_session(project), left_running.session_id);
+
+            // Leaving the idle UI must not hide a conversation recorded since its last turn.
+            crate::runner::save_session_best_effort(&app, &shared);
+            assert_eq!(last_session(project), left_running.session_id);
         },
     );
 }

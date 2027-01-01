@@ -15,7 +15,7 @@ use akmon_tools::{
 
 use crate::cli_args::{Cli, OutputFormat};
 use crate::run_report::print_json_early_error_and_exit;
-use crate::{cli_project, journal_errors, session_index, session_transcript};
+use crate::{cli_project, journal_errors, session_transcript};
 
 /// Configuration / setup failure: stderr in text mode, JSON on stdout when `--output json`.
 pub(crate) fn exit_early_config_error(cli: &Cli, error: String, text_exit_code: i32) -> ! {
@@ -283,7 +283,7 @@ pub(crate) fn resolve_resume_session_id(
     project_root: &Path,
 ) -> Result<Option<uuid::Uuid>, String> {
     if cli.continue_last {
-        let index = session_index::SessionIndex::load();
+        let index = akmon_tui::SessionIndex::load();
         let Some(entry) = index.get_for_project(project_root) else {
             return Err("No previous session found for this directory.".into());
         };
