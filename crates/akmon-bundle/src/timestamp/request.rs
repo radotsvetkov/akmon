@@ -7,7 +7,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use super::der::{self, Reader};
 use super::token::{self, OID_SHA256};
 use super::{MAX_TOKEN_BYTES, TokenError, TsaTrust, check};
-use crate::sanitize::sanitize_bounded;
+use crate::sanitize::{MAX_SHOWN_CHARS, quote_untrusted};
 
 /// A `TimeStampReq` for some data. It carries the SHA-256 of the data, a random nonce, and
 /// `certReq`; nothing else leaves the machine.
@@ -107,7 +107,7 @@ pub fn token_from_response(bytes: &[u8]) -> Result<&[u8], TokenError> {
         return Err(TokenError::Invalid(format!(
             "the TSA refused the request (status {}): {}",
             hex::encode(code),
-            sanitize_bounded(String::from_utf8_lossy(&text).trim(), 200)
+            quote_untrusted(String::from_utf8_lossy(&text).trim(), MAX_SHOWN_CHARS)
         )));
     }
     let token = outer.expect(der::SEQUENCE, "a token in the response")?.full;

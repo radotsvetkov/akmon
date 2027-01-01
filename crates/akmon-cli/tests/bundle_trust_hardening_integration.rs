@@ -52,6 +52,7 @@ fn valid_bundle(algo: HashAlgorithm, agef_version: &str) -> BundleContents {
     };
     let end_hash = end.content_hash(algo).expect("hash");
     BundleContents {
+        unknown_manifest_fields: Default::default(),
         manifest: Manifest {
             agef_version: agef_version.to_owned(),
             producer: Producer {

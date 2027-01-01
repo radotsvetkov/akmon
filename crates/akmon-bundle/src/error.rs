@@ -1,6 +1,10 @@
 //! Error types for AGEF bundle parsing and validation.
 
+use crate::sanitize::{MAX_SHOWN_CHARS, plain_or_quoted, quote_untrusted};
+
 /// Errors emitted when reading, validating, or writing AGEF bundles.
+///
+/// Text from the bundle is quoted in the messages. Print them with [`crate::sanitize_line`].
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
     /// Underlying filesystem or stream I/O failure.
@@ -20,11 +24,11 @@ pub enum BundleError {
     InvalidManifest(String),
 
     /// Bundle declares unsupported AGEF version.
-    #[error("unsupported AGEF version: {0}")]
+    #[error("unsupported AGEF version: {}", plain_or_quoted(.0, 80))]
     UnsupportedAgefVersion(String),
 
     /// Bundle declares unsupported hash algorithm.
-    #[error("unsupported hash algorithm: {0}")]
+    #[error("unsupported hash algorithm: {}", plain_or_quoted(.0, 80))]
     UnsupportedHashAlgorithm(String),
 
     /// `events.bin` framing is malformed.
@@ -40,11 +44,11 @@ pub enum BundleError {
     NonCanonicalCbor,
 
     /// Event CBOR payload uses unknown EventKind variant.
-    #[error("unknown EventKind: {0}")]
+    #[error("unknown EventKind: {}", quote_untrusted(.0, MAX_SHOWN_CHARS))]
     UnknownEventKind(String),
 
     /// Event CBOR payload uses unknown AttemptStatus variant.
-    #[error("unknown AttemptStatus: {0}")]
+    #[error("unknown AttemptStatus: {}", quote_untrusted(.0, MAX_SHOWN_CHARS))]
     UnknownAttemptStatus(String),
 
     /// Bundle references an object that is not present.
@@ -60,7 +64,7 @@ pub enum BundleError {
     HeadMismatch { expected: String, found: String },
 
     /// Bundle contains unknown non-normative files while strict mode is active.
-    #[error("unknown file in bundle: {0}")]
+    #[error("unknown file in bundle: {}", plain_or_quoted(.0, MAX_SHOWN_CHARS))]
     UnknownBundleFile(String),
 
     /// The bundle's decompressed size exceeded the safety limit before it could be read.

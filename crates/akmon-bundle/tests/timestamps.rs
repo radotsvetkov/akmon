@@ -41,6 +41,7 @@ fn bundle(seed: &str) -> BundleContents {
         sequence: 1,
     };
     BundleContents {
+        unknown_manifest_fields: Default::default(),
         manifest: Manifest {
             agef_version: "0.1.3".to_owned(),
             producer: Producer {

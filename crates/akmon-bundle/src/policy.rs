@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::capture::{CaptureOrigin, UnknownCapture};
 use crate::redaction::RedactionSummary;
 use crate::report::{ContentFacts, ReportViolation};
-use crate::sanitize::{sanitize_bounded, sanitize_display};
+use crate::sanitize::{plain_or_quoted, quote_untrusted};
 use crate::signing::{
     OperatorVerificationReport, SignatureVerificationReport, key_id, parse_public_key_hex,
     public_key_from_pkcs8,
@@ -253,8 +253,8 @@ pub fn capture_requirement_unmet(
     };
     if level != "full" {
         return Some(format!(
-            "--require-capture full: session capture level is '{}', not 'full' ({why})",
-            sanitize_bounded(level, 80)
+            "--require-capture full: session capture level is {}, not \"full\" ({why})",
+            quote_untrusted(level, 80)
         ));
     }
     (redactions.content_count > 0).then(|| {
@@ -265,12 +265,12 @@ pub fn capture_requirement_unmet(
     })
 }
 
-/// Up to [`MAX_LISTED_KEY_IDS`] key ids, escaped, for an error message.
+/// Up to [`MAX_LISTED_KEY_IDS`] key ids, quoted unless plain, for an error message.
 fn key_id_list<'a>(ids: impl ExactSizeIterator<Item = &'a str>) -> String {
     let more = ids.len().saturating_sub(MAX_LISTED_KEY_IDS);
     let mut out = ids
         .take(MAX_LISTED_KEY_IDS)
-        .map(|id| sanitize_bounded(id, 80))
+        .map(|id| plain_or_quoted(id, 80))
         .collect::<Vec<_>>()
         .join(", ");
     if more > 0 {
@@ -406,7 +406,7 @@ pub fn policy_violations(
                 OPERATOR_REQUIREMENT_CATEGORY,
                 format!(
                     "--require-operator-key: no attestation was verified by the required key_id {}",
-                    sanitize_display(required)
+                    plain_or_quoted(required, 80)
                 ),
             ));
         }

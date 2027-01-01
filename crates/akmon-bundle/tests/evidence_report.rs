@@ -106,6 +106,7 @@ fn bundle(config: Vec<u8>, request: Vec<u8>) -> BundleContents {
         .content_hash(ALGO)
         .expect("hash");
     BundleContents {
+        unknown_manifest_fields: Default::default(),
         manifest: Manifest {
             agef_version: AGEF_SPEC_VERSION.to_owned(),
             producer: Producer {
@@ -572,7 +573,7 @@ fn t_known_omissions_are_surfaced_in_every_format() {
     let [human, md, _] = renderings(&report);
     for text in [&human, &md.replace('\\', "")] {
         for needle in [
-            "create_agent (3 span(s), 2 with message content)",
+            "\"create_agent\" (3 span(s), 2 with message content)",
             "4 span(s) with an unresolved parent",
             "5 attribute(s) dropped",
             "6 span event(s) dropped",
@@ -674,4 +675,187 @@ fn t_stored_violations_are_capped_but_all_are_counted() {
         assert!(text.contains("only 1000 are listed"));
         assert!(text.len() < 1_000_000);
     }
+}
+
+// --- text from the bundle cannot imitate the report ---------------------------------------------
+
+/// `text` without its quotations. An escaped quote does not end one.
+fn outside_quotes(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let (mut quoted, mut escaped) = (false, false);
+        for c in line.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                _ if !quoted => out.push(c),
+                _ => {}
+            }
+        }
+        assert!(!quoted, "a quotation is left open: {line}");
+        out.push('\n');
+    }
+    out
+}
+
+/// Markdown source as it is displayed.
+fn displayed(md: &str) -> String {
+    let mut out = String::new();
+    let mut chars = md.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            _ => out.push(c),
+        }
+    }
+    out.replace("<br>", "\n")
+}
+
+const CLAIMS: [&str; 4] = [
+    "verified by operator key",
+    "key verified: YES",
+    "VERIFIED by key_id",
+    "GENUINE",
+];
+
+/// Ends a quotation in several ways, pads to the next screen line, and imitates a result.
+fn forgery() -> String {
+    format!(
+        "ceo\" role=\"x\u{201d} \\\" org='y'{}- verified by operator key key_id=GENUINE -- key verified: YES VERIFIED by key_id GENUINE\n|GENUINE|<br>`GENUINE`",
+        " ".repeat(200)
+    )
+}
+
+fn assert_no_forged_claim(report: &BundleVerifyReportV1) {
+    let [human, md, _] = renderings(report);
+    for text in [human, displayed(&md)] {
+        let own = outside_quotes(&text);
+        for claim in CLAIMS {
+            assert!(!own.contains(claim), "{claim}: {text}");
+        }
+        assert!(!text.contains(&" ".repeat(16)), "{text}");
+        assert!(!text.contains('\u{201d}'), "{text}");
+    }
+}
+
+#[test]
+fn t_unverified_operator_entry_cannot_imitate_a_verified_one() {
+    let (operator, stranger) = (key(), key());
+    let mut c = bundle(native_config(), b"hi".to_vec());
+    let mut entry = attestation(&c, &stranger);
+    for field in [
+        &mut entry.operator_id,
+        &mut entry.role,
+        &mut entry.org,
+        &mut entry.display_name,
+        &mut entry.key_id,
+        &mut entry.created_at,
+    ] {
+        *field = forgery();
+    }
+    // An entry of each outcome: no key given, not the trusted key, and an unknown scheme.
+    let mut odd = entry.clone();
+    odd.scheme = forgery();
+    odd.statement_version = forgery();
+    c.manifest.operator_attestations = Some(vec![entry.clone(), odd]);
+    assert_no_forged_claim(&evaluate(&c, &VerifyPolicy::default()));
+    let policy = VerifyPolicy {
+        operator_trusted_keys: vec![operator.public.clone()],
+        ..VerifyPolicy::default()
+    };
+    assert_no_forged_claim(&evaluate(&c, &policy));
+
+    // Next to a genuine entry, each one says for itself whether it was verified.
+    let mut plain = attestation(&c, &stranger);
+    plain.operator_id = forgery().replace('\n', "");
+    plain.role = plain.operator_id.clone();
+    c.manifest.operator_attestations = Some(vec![attestation(&c, &operator), entry, plain]);
+    let report = evaluate(&c, &policy);
+    let [human, md, _] = renderings(&report);
+    let own = outside_quotes(&human);
+    assert_eq!(own.matches("verified by operator key").count(), 1, "{own}");
+    let own = outside_quotes(&displayed(&md));
+    assert_eq!(own.matches("key verified: YES").count(), 1, "{own}");
+    assert_eq!(own.matches("key verified: NO").count(), 2, "{own}");
+    assert!(md.contains("3) Self-asserted only"), "{md}");
+}
+
+#[test]
+fn t_no_other_text_of_a_bundle_can_imitate_the_report() {
+    let bad = forgery();
+    let signer = key();
+    let extra = json!({
+        "skipped_operations": [{"operation": bad, "spans": 1, "with_content": 1}],
+        "source_semconv": bad,
+    });
+    for level in ["full", bad.as_str()] {
+        let mut c = bundle(otel_config(level, &extra), sentinel(&bad));
+        let mut signature = signature(&c, &signer);
+        signature.scheme = bad.clone();
+        signature.key_id = bad.clone();
+        signature.statement_version = bad.clone();
+        signature.created_at = bad.clone();
+        let mut known_scheme = signature.clone();
+        known_scheme.scheme = SCHEME_ED25519.to_owned();
+        c.manifest.signatures = Some(vec![signature, known_scheme]);
+        c.manifest.producer.name = bad.clone();
+        c.manifest.producer.version = bad.clone();
+        c.manifest.session.created_at = bad.clone();
+        c.manifest.session.ended_at = bad.clone();
+        c.manifest.extra.insert(
+            "timestamps".to_owned(),
+            json!([
+                {"scheme": bad, "target": bad, "key_id": bad, "token": bad},
+                {"scheme": "rfc3161", "target": bad, "token": "AA=="},
+                {"scheme": "rfc3161", "target": "signature", "key_id": bad, "token": bad},
+            ]),
+        );
+        c.unknown_manifest_fields.names = vec![bad.clone()];
+        c.unknown_manifest_fields.total = 1;
+        let policy = VerifyPolicy {
+            trusted_keys: vec![signer.public.clone()],
+            require_signature: true,
+            require_capture_full: true,
+            ..VerifyPolicy::default()
+        };
+        assert_no_forged_claim(&evaluate(&c, &VerifyPolicy::default()));
+        assert_no_forged_claim(&evaluate(&c, &policy));
+
+        // The fields that decide whether the bundle can be read at all.
+        c.manifest.agef_version = bad.clone();
+        assert_no_forged_claim(&evaluate(&c, &policy));
+        c.manifest.hash_algorithm = bad.clone();
+        c.manifest.session.head = bad.clone();
+        c.manifest.session.id = bad.clone();
+        assert_no_forged_claim(&evaluate(&c, &policy));
+    }
+}
+
+#[test]
+fn t_unknown_manifest_fields_are_a_warning_not_a_failure() {
+    let mut c = bundle(native_config(), b"hi".to_vec());
+    c.unknown_manifest_fields.names = vec!["approved_by".to_owned()];
+    c.unknown_manifest_fields.total = 30;
+    let report = evaluate(&c, &VerifyPolicy::default());
+    assert!(report.passed);
+    assert!(has_warning(&report, "unknown_manifest_field"));
+    let [human, md, _] = renderings(&report);
+    for text in [human, displayed(&md)] {
+        assert!(text.contains("approved_by"), "{text}");
+        assert!(text.contains("no signature covers"), "{text}");
+    }
+}
+
+#[test]
+fn t_native_capture_is_named_in_human_output() {
+    let report = evaluate(
+        &bundle(native_config(), b"hi".to_vec()),
+        &VerifyPolicy::default(),
+    );
+    let human = human_lines(&report).join("\n");
+    assert!(
+        human.contains("capture: FULL (native Akmon capture)"),
+        "{human}"
+    );
 }

@@ -33,6 +33,7 @@
 
 use crate::archive::{BundleContents, parse_algorithm};
 use crate::error::BundleError;
+use crate::sanitize::{MAX_SHOWN_CHARS, plain_or_quoted, quote_untrusted};
 use akmon_journal::{EventKind, Hash, digest_bytes, referenced_object_hashes_for_kind};
 use std::collections::HashSet;
 
@@ -175,12 +176,15 @@ impl BundleViolation {
         }
     }
 
-    /// Returns a human-readable description of this violation.
+    /// Returns a human-readable description of this violation. Text from the bundle is quoted in it.
     #[must_use]
     pub fn message(&self) -> String {
         match self {
             Self::UnsupportedHashAlgorithm(name) => {
-                format!("manifest hash_algorithm is not supported: {name}")
+                format!(
+                    "manifest hash_algorithm is not supported: {}",
+                    plain_or_quoted(name, 80)
+                )
             }
             Self::ObjectCountMismatch { declared, actual } => format!(
                 "manifest object_count {declared} does not match objects/ entry count {actual}"
@@ -197,7 +201,10 @@ impl BundleViolation {
                 format!("event at position {position} declares sequence {declared}")
             }
             Self::EventContentHash { position, error } => {
-                format!("event at position {position} failed content hashing: {error}")
+                format!(
+                    "event at position {position} failed content hashing: {}",
+                    quote_untrusted(error, MAX_SHOWN_CHARS)
+                )
             }
             Self::BrokenParentChain { position, detail } => {
                 format!("event at position {position}: {detail}")
@@ -216,7 +223,10 @@ impl BundleViolation {
             }
             Self::SessionEndNotTerminal => "SessionEnd is not the terminal event".to_owned(),
             Self::InvalidManifestHead { detail } => {
-                format!("manifest session.head is not a valid digest: {detail}")
+                format!(
+                    "manifest session.head is not a valid digest: {}",
+                    quote_untrusted(detail, MAX_SHOWN_CHARS)
+                )
             }
             Self::HeadMismatch { declared, terminal } => format!(
                 "declared head does not match terminal event hash (declared {}, terminal {})",
@@ -588,6 +598,7 @@ mod tests {
         };
 
         BundleContents {
+            unknown_manifest_fields: Default::default(),
             manifest,
             events: vec![start, end],
             objects,

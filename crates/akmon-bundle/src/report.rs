@@ -18,7 +18,7 @@ use crate::capture::{CaptureOrigin, UnknownCapture, capture_origin};
 use crate::error::BundleError;
 use crate::import_facts::ImportFacts;
 use crate::redaction::{RedactionSummary, scan_redactions};
-use crate::sanitize::{sanitize_bounded, sanitize_display};
+use crate::sanitize::{escape_json_text, plain_or_quoted, quote_untrusted, sanitize_display};
 use crate::signing::{
     OperatorOutcome, OperatorVerificationReport, SignatureOutcome, SignatureVerificationReport,
     verify_manifest_signatures, verify_operator_attestations,
@@ -396,7 +396,7 @@ impl ToolErrorV1 {
     /// plain-string shape, and a failure is silently dropped rather than panicking).
     pub fn print_json(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            println!("{json}");
+            println!("{}", escape_json_text(&json));
         }
     }
 }
@@ -410,7 +410,7 @@ pub struct ReportViolation {
     pub event_hash: Option<String>,
     /// Object hash in hex when applicable.
     pub object_hash: Option<String>,
-    /// Human-readable explanation.
+    /// Human-readable explanation. Text from the bundle is quoted and escaped in it.
     pub message: String,
 }
 
@@ -463,6 +463,9 @@ pub const ACTIVITY_WINDOW_MISMATCH_CATEGORY: &str = "activity_window_mismatch";
 /// Warning category: an object looks like a redaction sentinel but is malformed.
 pub const MALFORMED_SENTINEL_CATEGORY: &str = "malformed_redaction_sentinel";
 
+/// Warning category: the manifest holds fields that this version does not know.
+pub const UNKNOWN_MANIFEST_FIELD_CATEGORY: &str = "unknown_manifest_field";
+
 /// Most key-id warnings listed; a manifest can hold any number of entries.
 const MAX_KEY_ID_WARNINGS: usize = 20;
 
@@ -510,7 +513,7 @@ pub fn metadata_warnings(contents: &BundleContents) -> Vec<ReportViolation> {
                 object_hash: None,
                 message: format!(
                     "unsigned manifest session.{field} ({}) disagrees with the {which} event timestamp ({}); the event timestamp is the one covered by integrity",
-                    sanitize_display(declared),
+                    plain_or_quoted(declared, 80),
                     rfc3339(event_ts)
                 ),
             });
@@ -542,22 +545,49 @@ fn key_id_warnings(
         if warnings.len() == MAX_KEY_ID_WARNINGS {
             break;
         }
-        let shown = sanitize_bounded(claimed, 80);
+        let shown = quote_untrusted(claimed, 80);
         match verified {
             Some(kid) if kid != claimed => warnings.push(ReportViolation::general(
                 KEY_ID_MISMATCH_CATEGORY,
                 format!(
-                    "a {what} entry claims key_id \"{shown}\" but was verified by key_id {kid}; the claimed value is unsigned and was disregarded"
+                    "a {what} entry claims key_id {shown} but was verified by key_id {kid}; the claimed value is unsigned and was disregarded"
                 ),
             )),
             None if !is_key_id(claimed) => warnings.push(ReportViolation::general(
                 KEY_ID_MALFORMED_CATEGORY,
-                format!("a {what} entry has a key_id that is not 64 lowercase hex characters: \"{shown}\""),
+                format!("a {what} entry has a key_id that is not 64 lowercase hex characters: {shown}"),
             )),
             _ => {}
         }
     }
     warnings
+}
+
+/// A warning naming the manifest fields that this version does not know. They are accepted so that
+/// later AGEF versions can add fields, but nothing checks them, and someone who reads the manifest
+/// next to a passing report could take them for verified.
+fn unknown_fields_warning(contents: &BundleContents) -> Option<ReportViolation> {
+    let unknown = &contents.unknown_manifest_fields;
+    if unknown.total == 0 {
+        return None;
+    }
+    let mut names = unknown
+        .names
+        .iter()
+        .map(|name| quote_untrusted(name, 120))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = unknown.total.saturating_sub(unknown.names.len() as u64);
+    if more > 0 {
+        names.push_str(&format!(" and {more} more"));
+    }
+    Some(ReportViolation::general(
+        UNKNOWN_MANIFEST_FIELD_CATEGORY,
+        format!(
+            "the manifest holds {} field(s) that this version does not know; no signature covers them and nothing here checked them: {names}",
+            unknown.total
+        ),
+    ))
 }
 
 /// Whether `value` has the form [`crate::signing::key_id`] produces.
@@ -703,6 +733,7 @@ pub fn build_verify_report(
             ));
         }
     }
+    warnings.extend(unknown_fields_warning(contents));
     if facts.redactions.malformed_count > 0 {
         warnings.push(ReportViolation::general(
             MALFORMED_SENTINEL_CATEGORY,

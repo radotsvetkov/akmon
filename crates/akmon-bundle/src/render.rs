@@ -2,8 +2,9 @@
 //!
 //! Rendered ONCE here so `akmon bundle verify` and `agef-verify` print identical wording. Every
 //! manifest-sourced string (signature `scheme`/`key_id`, operator identity, `created_at`, producer)
-//! is attacker-controlled and goes through [`sanitize_display`] (plus Markdown escaping for the
-//! Markdown report) before it reaches a terminal or a document.
+//! is attacker-controlled and is shown through [`quote_untrusted`] or [`plain_or_quoted`] (plus
+//! Markdown escaping for the Markdown report), so that it cannot pass for the report's own words. In
+//! every line, the result comes before the text that someone merely claims.
 //!
 //! The headline states only what was actually established: integrity alone, a signature verified
 //! by a named trusted key, a signature present but not checked, or no signature at all.
@@ -11,11 +12,41 @@
 use crate::policy::{OPERATOR_KEY_UNMATCHED_CATEGORY, VERIFY_KEY_UNMATCHED_CATEGORY};
 use crate::redaction::{RedactedObject, RedactedRole};
 use crate::report::{BundleVerifyReportV1, CaptureField, OperatorReport};
-use crate::sanitize::{sanitize_bounded, sanitize_display};
+use crate::sanitize::{
+    MAX_SHOWN_CHARS, plain_or_quoted, quote_sanitized, quote_untrusted, sanitize_line,
+};
 
 /// Most entries of one kind (skipped operations, redacted objects) spelled out in the human and
 /// Markdown reports; the JSON report lists more.
 pub(crate) const MAX_RENDERED_ITEMS: usize = 20;
+
+/// Longest key id, scheme, version, or time shown (in characters).
+const MAX_TOKEN_CHARS: usize = 80;
+
+/// Longest identity text shown when no trusted key signed it: shorter than [`MAX_SHOWN_CHARS`], so
+/// that it cannot fill terminal lines of its own.
+const MAX_UNVERIFIED_CHARS: usize = 80;
+
+/// Longest bundle path shown. A file name is whatever the sender chose.
+const MAX_PATH_CHARS: usize = 1024;
+
+/// Longest violation message repeated in the headline.
+const MAX_HEADLINE_REASON_CHARS: usize = 400;
+
+/// A key id, scheme, version, hash, or time from the bundle.
+pub(crate) fn token(value: &str) -> String {
+    plain_or_quoted(value, MAX_TOKEN_CHARS)
+}
+
+/// A self-asserted identity field of an operator attestation.
+pub(crate) fn identity(value: &str, verified: bool) -> String {
+    let limit = if verified {
+        MAX_SHOWN_CHARS
+    } else {
+        MAX_UNVERIFIED_CHARS
+    };
+    quote_untrusted(value, limit)
+}
 
 /// Key ids of the trusted keys that verified a head signature (computed from the keys themselves,
 /// never copied from the manifest).
@@ -24,7 +55,7 @@ fn verified_signer_key_ids(report: &BundleVerifyReportV1) -> Vec<String> {
         .signatures
         .iter()
         .filter(|s| s.outcome == "verified")
-        .map(|s| sanitize_display(&s.key_id))
+        .map(|s| token(&s.key_id))
         .collect()
 }
 
@@ -58,7 +89,7 @@ pub fn headline(report: &BundleVerifyReportV1) -> String {
     let mismatch = key_mismatch(report);
     if !report.passed {
         let reason = report.violations.first().map_or_else(String::new, |v| {
-            format!(" ({})", sanitize_bounded(&v.message, 400))
+            format!(" ({})", headline_reason(&v.message))
         });
         let mismatch = mismatch.map_or_else(String::new, |m| format!("; {m}"));
         return format!("bundle verification FAILED{reason}{mismatch}{suffix}");
@@ -80,6 +111,27 @@ pub fn headline(report: &BundleVerifyReportV1) -> String {
         }
         None => format!("verified bundle: integrity OK; {signature_part}{suffix}"),
     }
+}
+
+/// A violation message, cut if it is long. The cut never leaves a quotation open.
+fn headline_reason(message: &str) -> String {
+    let message = sanitize_line(message);
+    let Some((cut, _)) = message.char_indices().nth(MAX_HEADLINE_REASON_CHARS) else {
+        return message;
+    };
+    let (mut end, mut quoted, mut escaped) = (cut, false, false);
+    for (at, ch) in message[..cut].char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => {
+                quoted = !quoted;
+                end = if quoted { at } else { cut };
+            }
+            _ => {}
+        }
+    }
+    format!("{}...", message[..end].trim_end())
 }
 
 /// Headline suffix saying that the bundle holds redaction sentinels instead of some content.
@@ -111,17 +163,18 @@ pub fn capture_human_suffix(capture: Option<&CaptureField>) -> String {
             " — capture: PARTIAL (message content for some provider calls only)".to_owned()
         }
         Some(c) => format!(
-            " — capture: {} (unrecognized capture level)",
-            sanitize_display(&c.level.to_uppercase())
+            " — capture: NOT RECOGNIZED (the importer recorded {})",
+            quote_untrusted(&c.level, MAX_TOKEN_CHARS)
         ),
     }
 }
 
-/// Prominent capture line for the human report body, or `None` for native bundles.
+/// Prominent capture line for the human report body of a bundle that has a capture record, or `None`
+/// for native bundles; [`human_lines`] says for those that they are native recordings.
 #[must_use]
 pub fn capture_human_line(capture: Option<&CaptureField>) -> Option<String> {
     let c = capture?;
-    let semconv = sanitize_display(&c.source_semconv);
+    let semconv = token(&c.source_semconv);
     match c.level.as_str() {
         "structural" => Some(format!(
             "capture: STRUCTURAL (metadata only — no message content was imported; source semconv {semconv})"
@@ -137,8 +190,8 @@ pub fn capture_human_line(capture: Option<&CaptureField>) -> Option<String> {
             "capture: UNKNOWN (not established — the session config object records no recognized capture level)".to_owned(),
         ),
         other => Some(format!(
-            "capture: {} (OTEL import; source semconv {semconv})",
-            sanitize_display(&other.to_uppercase())
+            "capture: NOT RECOGNIZED (OTEL import; the importer recorded {}; source semconv {semconv})",
+            quote_untrusted(other, MAX_TOKEN_CHARS)
         )),
     }
 }
@@ -146,8 +199,9 @@ pub fn capture_human_line(capture: Option<&CaptureField>) -> Option<String> {
 /// Emits the human-readable operator-attestation block (decision D-20, honesty contract O8).
 ///
 /// "verified" attaches to the KEY, never the self-asserted identity string. Every manifest-sourced
-/// field is sanitized so it cannot spoof the surrounding report. Each line is written via `emit`
-/// so both binaries share the same wording and route it to their own output stream.
+/// field is quoted so it cannot spoof the surrounding report, and the result comes first. Each line
+/// is written via `emit` so both binaries share the same wording and route it to their own output
+/// stream.
 pub fn print_operator_human_block(operators: &[OperatorReport], mut emit: impl FnMut(String)) {
     if operators.is_empty() {
         emit("operator: none (unattributed)".to_owned());
@@ -155,23 +209,24 @@ pub fn print_operator_human_block(operators: &[OperatorReport], mut emit: impl F
     }
     emit("operators:".to_owned());
     for op in operators {
-        let oid = sanitize_display(&op.operator_id);
-        let role = sanitize_display(&op.role);
-        let org = sanitize_display(&op.org);
-        let key_id = sanitize_display(&op.key_id);
-        let scheme = sanitize_display(&op.scheme);
+        let verified = op.outcome == "verified";
+        let oid = identity(&op.operator_id, verified);
+        let role = identity(&op.role, verified);
+        let org = identity(&op.org, verified);
+        let key_id = token(&op.key_id);
+        let scheme = token(&op.scheme);
         let line = match op.outcome.as_str() {
             "verified" => format!(
-                "  - verified by operator key key_id={key_id} -- self-asserted operator_id=\"{oid}\" role=\"{role}\" org=\"{org}\""
+                "  - verified by operator key key_id={key_id} -- self-asserted operator_id={oid} role={role} org={org}"
             ),
             "unverified_no_key" => format!(
-                "  - present but UNVERIFIED (no trusted operator key) -- self-asserted operator_id=\"{oid}\" (do not trust this name)"
+                "  - present but UNVERIFIED (no trusted operator key) -- self-asserted operator_id={oid} (do not trust this name)"
             ),
             "invalid" => format!(
                 "  - INVALID signature for trusted operator key key_id={key_id} (tampered identity/head or corrupt signature; HARD FAIL)"
             ),
             other => format!(
-                "  - {other} [{scheme}] claimed key_id={key_id} -- self-asserted operator_id=\"{oid}\" (do not trust this name)"
+                "  - {other} [{scheme}] claimed key_id={key_id} -- self-asserted operator_id={oid} (do not trust this name)"
             ),
         };
         emit(line);
@@ -184,17 +239,14 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: {}",
         headline(report),
-        sanitize_display(&report.bundle_path)
+        plain_or_quoted(&report.bundle_path, MAX_PATH_CHARS)
     )];
     let mut push = |line: String| lines.push(format!("  {line}"));
-    push(format!(
-        "session_id: {}",
-        sanitize_display(&report.session_id)
-    ));
+    push(format!("session_id: {}", token(&report.session_id)));
     push(format!(
         "head ({}): {}",
-        sanitize_display(&report.hash_algorithm),
-        sanitize_display(&report.head)
+        token(&report.hash_algorithm),
+        token(&report.head)
     ));
     push(format!("events: {}", report.events_in_bundle));
     if let Some(window) = &report.session_window {
@@ -217,9 +269,10 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
         ));
     }
     push(format!("objects: {}", report.objects_in_bundle));
-    if let Some(line) = capture_human_line(report.capture.as_ref()) {
-        push(line);
-    }
+    push(
+        capture_human_line(report.capture.as_ref())
+            .unwrap_or_else(|| "capture: FULL (native Akmon capture)".to_owned()),
+    );
     let omissions = omission_lines(report);
     if !omissions.is_empty() {
         push("known omissions (reported by the source telemetry or the importer):".to_owned());
@@ -252,7 +305,7 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             push(format!(
                 "  - [{}] {}",
                 v.category,
-                sanitize_display(&v.message)
+                sanitize_line(&v.message)
             ));
         }
     }
@@ -272,9 +325,9 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             push(format!(
                 "  - {} [{}] {}={}{}",
                 s.outcome,
-                sanitize_display(&s.scheme),
+                token(&s.scheme),
                 if verified { "key_id" } else { "claimed key_id" },
-                sanitize_display(&s.key_id),
+                token(&s.key_id),
                 if verified && !report.integrity_ok {
                     " -- matches the declared head only; the contents do not match that head"
                 } else {
@@ -295,16 +348,16 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
     } else {
         push("trusted timestamps:".to_owned());
         for timestamp in &report.timestamps {
-            push(format!("  - {}", timestamp.line()));
+            push(format!("  - {}", sanitize_line(&timestamp.line())));
         }
     }
     let meta = &report.unsigned_metadata;
     push(format!(
         "unsigned metadata (not covered by any signature): producer={} {} created_at={} ended_at={}",
-        sanitize_display(&meta.producer_name),
-        sanitize_display(&meta.producer_version),
-        sanitize_display(&meta.created_at),
-        sanitize_display(&meta.ended_at)
+        token(&meta.producer_name),
+        token(&meta.producer_version),
+        token(&meta.created_at),
+        token(&meta.ended_at)
     ));
     if !report.warnings.is_empty() {
         push("warnings:".to_owned());
@@ -312,7 +365,7 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             push(format!(
                 "  - [{}] {}",
                 w.category,
-                sanitize_display(&w.message)
+                sanitize_line(&w.message)
             ));
         }
     }
@@ -347,7 +400,8 @@ pub(crate) fn activity_source(source: &str) -> &'static str {
 }
 
 /// What the source telemetry or the importer reported leaving out, one plain-text line each (empty
-/// when nothing was reported, and for native bundles). Already escaped for terminal display.
+/// when nothing was reported, and for native bundles). Operation names are quoted and escaped, so
+/// the lines can be printed as they are.
 #[must_use]
 pub fn omission_lines(report: &BundleVerifyReportV1) -> Vec<String> {
     let Some(facts) = report.capture.as_ref().map(|c| &c.facts) else {
@@ -362,7 +416,9 @@ pub fn omission_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             .map(|op| {
                 format!(
                     "{} ({} span(s), {} with message content)",
-                    op.operation, op.spans, op.with_content
+                    quote_sanitized(&op.operation, MAX_TOKEN_CHARS),
+                    op.spans,
+                    op.with_content
                 )
             })
             .collect();
@@ -442,7 +498,7 @@ pub fn content_variants_line(report: &BundleVerifyReportV1) -> Option<String> {
     })
 }
 
-/// One redacted object as plain text (fields are already escaped).
+/// One redacted object as plain text, with the recorded fields quoted.
 pub(crate) fn redacted_object_line(object: &RedactedObject) -> String {
     let role = match object.role {
         RedactedRole::Content => "session content",
@@ -454,11 +510,14 @@ pub(crate) fn redacted_object_line(object: &RedactedObject) -> String {
         return format!("{role}: MALFORMED sentinel {}", object.object_hash);
     }
     format!(
-        "{role}: reason \"{}\", original {} ({} bytes), redacted at {}",
-        object.reason.as_deref().unwrap_or_default(),
-        object.original_hash.as_deref().unwrap_or_default(),
+        "{role}: reason {}, original {} ({} bytes), redacted at {}",
+        quote_sanitized(
+            object.reason.as_deref().unwrap_or_default(),
+            MAX_SHOWN_CHARS
+        ),
+        token(object.original_hash.as_deref().unwrap_or_default()),
         object.original_size.unwrap_or_default(),
-        object.redacted_at.as_deref().unwrap_or_default()
+        token(object.redacted_at.as_deref().unwrap_or_default())
     )
 }
 
@@ -606,7 +665,12 @@ mod tests {
         let full = with_capture(report(true, vec![]), "full");
         assert!(!headline(&full).contains("capture:"));
         let odd = with_capture(report(true, vec![]), "weird");
-        assert!(headline(&odd).contains("capture: WEIRD"));
+        assert!(headline(&odd).contains("capture: NOT RECOGNIZED"));
+        // Upper-casing the recorded value would have turned this one into the real level.
+        let forged = with_capture(report(true, vec![]), "Full");
+        let text = human_lines(&forged).join("\n");
+        assert!(!text.contains("capture: FULL"), "{text}");
+        assert!(text.contains("\"Full\""), "{text}");
     }
 
     #[test]

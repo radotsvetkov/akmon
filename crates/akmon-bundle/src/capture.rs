@@ -258,6 +258,7 @@ mod tests {
             extra: BTreeMap::new(),
         };
         BundleContents {
+            unknown_manifest_fields: Default::default(),
             manifest,
             events: vec![start, end],
             objects,

@@ -30,6 +30,7 @@ pub mod signing;
 pub mod spki;
 mod tar_header;
 pub mod timestamp;
+pub mod unknown_fields;
 pub mod verify;
 
 pub use archive::{
@@ -65,12 +66,16 @@ pub use render::{
 pub use report::{
     ActivityWindow, BundleVerifyReportV1, COMPLETENESS_NOTE, CREATED_AT_MISMATCH_CATEGORY,
     CaptureField, CheckResults, ContentFacts, ENDED_AT_MISMATCH_CATEGORY, OperatorReport,
-    ReportViolation, SessionWindow, SignatureReport, ToolErrorV1, UnsignedMetadata,
-    build_verify_report, bundle_read_error_category, bundle_read_exit_code, evaluate_bundle,
-    integrity_failure_report, metadata_warnings, operator_outcome_str, operator_reports,
-    report_violations, sanitize_operator_field, signature_outcome_str, signature_reports,
+    ReportViolation, SessionWindow, SignatureReport, ToolErrorV1, UNKNOWN_MANIFEST_FIELD_CATEGORY,
+    UnsignedMetadata, build_verify_report, bundle_read_error_category, bundle_read_exit_code,
+    evaluate_bundle, integrity_failure_report, metadata_warnings, operator_outcome_str,
+    operator_reports, report_violations, sanitize_operator_field, signature_outcome_str,
+    signature_reports,
 };
-pub use sanitize::{sanitize_bounded, sanitize_display};
+pub use sanitize::{
+    MAX_SHOWN_CHARS, escape_json_text, plain_or_quoted, quote_untrusted, sanitize_bounded,
+    sanitize_display, sanitize_line,
+};
 pub use sentinel::{
     SentinelMarker, SentinelParseError, is_sentinel, sentinel_from_original,
     sentinel_to_canonical_cbor, try_parse_sentinel,
@@ -89,6 +94,7 @@ pub use timestamp::{
     TimestampRequest, TimestampTarget, TokenError, TsaTrust, check_new_token, token_carries_signer,
     token_from_response, token_gen_time,
 };
+pub use unknown_fields::UnknownManifestFields;
 pub use verify::{
     BundleVerificationReport, BundleViolation, MAX_STORED_VIOLATIONS, verify_bundle,
     verify_bundle_strict,

@@ -226,7 +226,12 @@ impl Manifest {
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, BundleError> {
         let manifest: Manifest = crate::json_bounds::refuse_reserved_key(bytes)
             .and_then(|()| serde_json::from_slice(bytes))
-            .map_err(|err| BundleError::InvalidManifest(format!("manifest parse failed: {err}")))?;
+            .map_err(|err| {
+                BundleError::InvalidManifest(format!(
+                    "manifest parse failed: {}",
+                    crate::sanitize::quote_untrusted(&err.to_string(), 300)
+                ))
+            })?;
         manifest.validate_all()?;
         Ok(manifest)
     }

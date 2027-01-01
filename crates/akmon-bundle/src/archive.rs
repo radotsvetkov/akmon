@@ -4,7 +4,9 @@ use crate::BundleError;
 use crate::events::{EventsReader, EventsWriter};
 use crate::manifest::Manifest;
 use crate::objects::object_filename;
+use crate::sanitize::{MAX_SHOWN_CHARS, plain_or_quoted, quote_untrusted};
 use crate::tar_header::check_header;
+use crate::unknown_fields::{UnknownManifestFields, unknown_manifest_fields};
 use akmon_journal::{AGEF_SPEC_VERSION, Event, Hash, HashAlgorithm};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,6 +45,8 @@ pub struct BundleContents {
     pub events: Vec<Event>,
     /// Object bytes keyed by digest hash.
     pub objects: HashMap<Hash, Vec<u8>>,
+    /// Manifest fields that this version does not know. They are accepted, but covered by nothing.
+    pub unknown_manifest_fields: UnknownManifestFields,
 }
 
 /// Read options for bundle parsing.
@@ -298,7 +302,7 @@ pub fn read_bundle_with_limits<R: Read>(
                 continue;
             }
             return Err(BundleError::UnknownBundleFile(format!(
-                "{path_str} (non-regular tar entry type {entry_type:?})"
+                "a non-regular tar entry of type {entry_type:?} named {path_str}"
             )));
         }
         if strict {
@@ -328,12 +332,14 @@ pub fn read_bundle_with_limits<R: Read>(
                 let name = name.to_owned();
                 if name.contains('/') || name.is_empty() {
                     return Err(BundleError::InvalidArchive(format!(
-                        "invalid object entry path: {path_str}"
+                        "invalid object entry path: {}",
+                        plain_or_quoted(&path_str, MAX_SHOWN_CHARS)
                     )));
                 }
                 if !seen_object_names.insert(name.clone()) {
                     return Err(BundleError::InvalidArchive(format!(
-                        "duplicate object entry: {path_str}"
+                        "duplicate object entry: {}",
+                        plain_or_quoted(&path_str, MAX_SHOWN_CHARS)
                     )));
                 }
                 objects_raw.push((name, bytes));
@@ -393,7 +399,8 @@ pub fn read_bundle_with_limits<R: Read>(
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
         {
             return Err(BundleError::InvalidArchive(format!(
-                "invalid object filename (must be 64 lowercase hex characters): {name}"
+                "invalid object filename (must be 64 lowercase hex characters): {}",
+                plain_or_quoted(&name, MAX_SHOWN_CHARS)
             )));
         }
         let mut digest = [0_u8; 32];
@@ -404,6 +411,7 @@ pub fn read_bundle_with_limits<R: Read>(
     }
 
     Ok(BundleContents {
+        unknown_manifest_fields: unknown_manifest_fields(&manifest_bytes)?,
         manifest,
         events,
         objects,
@@ -444,7 +452,7 @@ fn append_bytes<W: Write>(
 /// Decodes a raw tar entry name. Names are matched byte for byte and never normalized: a name that
 /// another reader could resolve differently (a backslash, bytes that are not UTF-8) is refused.
 fn entry_path(raw: &[u8]) -> Result<String, BundleError> {
-    let shown = || crate::sanitize::sanitize_display(&String::from_utf8_lossy(raw));
+    let shown = || quote_untrusted(&String::from_utf8_lossy(raw), MAX_SHOWN_CHARS);
     match std::str::from_utf8(raw) {
         Ok(path) if !path.contains('\\') => Ok(path.to_owned()),
         Ok(_) => Err(BundleError::InvalidArchive(format!(

@@ -1,23 +1,23 @@
 //! Plain-language Markdown auditor report of a [`BundleVerifyReportV1`].
 //!
-//! Same rules as [`crate::render`]: every string that comes out of a bundle is escaped, and each
-//! cell states only what was actually established.
+//! Same rules as [`crate::render`]: every string that comes out of a bundle is quoted and escaped, the
+//! result comes before the claim, and each cell states only what was actually established.
 
 use crate::policy::VERIFY_KEY_UNMATCHED_CATEGORY;
 use crate::render::{
-    MAX_RENDERED_ITEMS, activity_source, content_variants_line, headline, key_mismatch,
-    omission_lines, redacted_object_line,
+    MAX_RENDERED_ITEMS, activity_source, content_variants_line, headline, identity, key_mismatch,
+    omission_lines, redacted_object_line, token,
 };
-use crate::report::BundleVerifyReportV1;
-use crate::sanitize::sanitize_display;
+use crate::report::{BundleVerifyReportV1, OperatorReport};
+use crate::sanitize::{quote_untrusted, sanitize_line};
 
 /// Escapes an untrusted value for inline Markdown: sanitizes control/bidi characters, then
 /// backslash-escapes the Markdown metacharacters that matter inline (emphasis, code, links, HTML,
-/// strikethrough, and `|` so table cells stay intact). Values are always rendered after a fixed
+/// strikethrough, math, and `|` so table cells stay intact). Values are always rendered after a fixed
 /// prefix, never at the start of a line, so block-level markers need no escaping.
 ///
 /// A literal backslash in the value renders as ONE backslash in the rendered Markdown (source
-/// `\\`); it is not first doubled by [`sanitize_display`] and then escaped again. An escaped
+/// `\\`); it is not first doubled by [`crate::sanitize::sanitize_display`] and then escaped again. An escaped
 /// control character renders as its visible escape (for example `\x1b`).
 #[must_use]
 pub fn markdown_escape(value: &str) -> String {
@@ -28,10 +28,10 @@ pub fn markdown_escape(value: &str) -> String {
             out.push_str("\\\\");
             continue;
         }
-        for c in sanitize_display(ch.encode_utf8(&mut buf)).chars() {
+        for c in sanitize_line(ch.encode_utf8(&mut buf)).chars() {
             if matches!(
                 c,
-                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&'
+                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' | '$'
             ) {
                 out.push('\\');
             }
@@ -63,7 +63,7 @@ fn markdown_signature_cell(report: &BundleVerifyReportV1) -> (String, String) {
             .signatures
             .iter()
             .filter(|s| s.outcome == "verified")
-            .map(|s| markdown_escape(&s.key_id))
+            .map(|s| markdown_escape(&token(&s.key_id)))
             .collect();
         let kids = kids.join(", ");
         if !report.integrity_ok {
@@ -115,7 +115,32 @@ fn markdown_signature_cell(report: &BundleVerifyReportV1) -> (String, String) {
     )
 }
 
-/// Operator-attestation cell for the Markdown checks table.
+/// What one attestation shows, for the "What it means" column.
+fn operator_meaning(op: &OperatorReport, integrity_ok: bool) -> &'static str {
+    match op.outcome.as_str() {
+        "verified" if integrity_ok => {
+            "A trusted operator key signed this identity text. The text itself is self-asserted."
+        }
+        "verified" => {
+            "The attestation matches the declared head, but the contents do not match that head, so it authenticates nothing here."
+        }
+        "invalid" => {
+            "It names a trusted operator key but does not validate (tampering or corruption). Do not rely on the name."
+        }
+        "unverified_no_key" => {
+            "Self-asserted only: no trusted operator key verified this claim. Do not rely on the name."
+        }
+        "malformed" => {
+            "The attestation is malformed, so it could not be checked with any key. Do not rely on the name."
+        }
+        _ => {
+            "The attestation uses a scheme this verifier does not support, so it could not be checked. Do not rely on the name."
+        }
+    }
+}
+
+/// Operator-attestation cell for the Markdown checks table: for each attestation the result, then
+/// the claimed text, and an explanation of its own.
 fn markdown_operator_cell(report: &BundleVerifyReportV1) -> (String, String) {
     if report.operators.is_empty() {
         return (
@@ -123,37 +148,33 @@ fn markdown_operator_cell(report: &BundleVerifyReportV1) -> (String, String) {
             "No operator attestation is recorded.".to_owned(),
         );
     }
-    let claims: Vec<String> = report
-        .operators
-        .iter()
-        .map(|op| {
-            format!(
-                "claimed operator_id \"{}\" (role \"{}\") — key verified: {}",
-                markdown_escape(&op.operator_id),
-                markdown_escape(&op.role),
-                if op.operator_key_verified {
-                    format!("YES (key_id {})", markdown_escape(&op.key_id))
-                } else {
-                    format!("NO ({})", markdown_escape(&op.outcome))
-                }
-            )
-        })
-        .collect();
-    let has = |outcome: &str| report.operators.iter().any(|op| op.outcome == outcome);
-    let meaning = if report.operator_key_verified {
-        "The identity text is self-asserted; what is verified is that a trusted operator key signed it."
-    } else if has("verified") {
-        "The attestation matches the declared head, but the contents do not match that head, so it authenticates nothing here."
-    } else if has("invalid") {
-        "An attestation names a trusted operator key but does not validate (tampering or corruption). Do not rely on the name."
-    } else if has("unverified_no_key") {
-        "Self-asserted only: no trusted operator key verified this claim. Do not rely on the name."
-    } else if has("malformed") {
-        "The attestation is malformed, so it could not be checked with any key. Do not rely on the name."
-    } else {
-        "The attestation uses a scheme this verifier does not support, so it could not be checked. Do not rely on the name."
-    };
-    (claims.join("<br>"), meaning.to_owned())
+    let several = report.operators.len() > 1;
+    let (mut results, mut meanings) = (Vec::new(), Vec::new());
+    for (index, op) in report.operators.iter().enumerate() {
+        let number = if several {
+            format!("{}) ", index + 1)
+        } else {
+            String::new()
+        };
+        let verified = op.operator_key_verified && report.integrity_ok;
+        let result = if verified {
+            format!("YES (key_id {})", markdown_escape(&token(&op.key_id)))
+        } else if op.operator_key_verified {
+            "NO (matches the declared head only)".to_owned()
+        } else {
+            format!("NO ({})", markdown_escape(&op.outcome))
+        };
+        results.push(format!(
+            "{number}key verified: {result} — claimed operator_id {} (role {})",
+            markdown_escape(&identity(&op.operator_id, verified)),
+            markdown_escape(&identity(&op.role, verified)),
+        ));
+        meanings.push(format!(
+            "{number}{}",
+            operator_meaning(op, report.integrity_ok)
+        ));
+    }
+    (results.join("<br>"), meanings.join("<br>"))
 }
 
 /// Trusted-timestamp cell for the Markdown checks table.
@@ -220,8 +241,11 @@ fn markdown_capture_cell(report: &BundleVerifyReportV1) -> (String, String) {
             "The session config object records no recognized capture level, so it is not known whether message content was captured.".to_owned(),
         ),
         Some(c) => (
-            markdown_escape(&c.level.to_uppercase()),
-            "Unrecognized capture level recorded by the importer.".to_owned(),
+            "NOT RECOGNIZED".to_owned(),
+            format!(
+                "The importer recorded the capture level {}, which is not a defined one, so it is not known whether message content was captured.",
+                markdown_escape(&quote_untrusted(&c.level, 80))
+            ),
         ),
     }
 }
@@ -305,12 +329,12 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
     line("");
     line(&format!(
         "- Session ID: {}",
-        markdown_escape(&report.session_id)
+        markdown_escape(&token(&report.session_id))
     ));
     line(&format!(
         "- Session head ({}): {}",
-        markdown_escape(&report.hash_algorithm),
-        markdown_escape(&report.head)
+        markdown_escape(&token(&report.hash_algorithm)),
+        markdown_escape(&token(&report.head))
     ));
     match &report.session_window {
         Some(w) => line(&format!(
@@ -337,13 +361,13 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
     line(&format!("- Objects: {}", report.objects_in_bundle));
     line(&format!(
         "- AGEF version: {}",
-        markdown_escape(&report.agef_version)
+        markdown_escape(&token(&report.agef_version))
     ));
     let meta = &report.unsigned_metadata;
     line(&format!(
         "- Producer (unsigned metadata): {} {}",
-        markdown_escape(&meta.producer_name),
-        markdown_escape(&meta.producer_version)
+        markdown_escape(&token(&meta.producer_name)),
+        markdown_escape(&token(&meta.producer_version))
     ));
     line("");
     line("## Unsigned metadata");
@@ -354,11 +378,11 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
     line("");
     line(&format!(
         "- Declared start (created_at): {}",
-        markdown_escape(&meta.created_at)
+        markdown_escape(&token(&meta.created_at))
     ));
     line(&format!(
         "- Declared end (ended_at): {}",
-        markdown_escape(&meta.ended_at)
+        markdown_escape(&token(&meta.ended_at))
     ));
     line("");
     line("## Completeness");
@@ -439,7 +463,7 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
     } else if report.integrity_ok {
         line(&format!(
             "- The events and objects in this bundle are internally consistent with session head {}. That is all integrity shows on its own: no signature was verified against a trusted key, so anyone could have edited the contents and recomputed a matching head.",
-            markdown_escape(&report.head)
+            markdown_escape(&token(&report.head))
         ));
     } else {
         line(

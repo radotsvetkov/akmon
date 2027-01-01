@@ -124,7 +124,7 @@ impl ManifestTimestamp {
 }
 
 /// Whether `value` is `length` lowercase hex characters.
-fn is_lower_hex(value: &str, length: usize) -> bool {
+pub(super) fn is_lower_hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()

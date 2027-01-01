@@ -31,7 +31,7 @@ pub use request::{TimestampRequest, check_new_token, token_from_response};
 
 use crate::manifest::Manifest;
 use crate::report::ReportViolation;
-use crate::sanitize::sanitize_bounded;
+use crate::sanitize::{plain_or_quoted, quote_sanitized, sanitize_bounded};
 use crate::signing::SignatureVerificationReport;
 
 /// Largest token accepted, in bytes of DER.
@@ -161,16 +161,27 @@ impl TimestampReport {
         }
     }
 
-    /// What was stamped, in words.
+    /// What was stamped, in words. Before the entry is accepted, this is only its own claim.
     fn subject(&self) -> String {
         match &self.key_id {
-            Some(kid) => format!("signature by key_id={}", sanitize_bounded(kid, 80)),
+            Some(kid) if self.accepted => {
+                format!("signature by key_id={}", plain_or_quoted(kid, 80))
+            }
+            Some(kid) => {
+                let kid = if manifest::is_lower_hex(kid, 64) {
+                    kid.clone()
+                } else {
+                    quote_sanitized(kid, 80)
+                };
+                format!("signature by claimed key_id={kid}")
+            }
             None if self.target == TimestampTarget::HEAD_STATEMENT => "session head".to_owned(),
-            None => format!("target \"{}\"", self.target),
+            None => format!("target {}", quote_sanitized(&self.target, 80)),
         }
     }
 
-    /// One line of plain text saying what this entry establishes.
+    /// One line of plain text saying what this entry establishes, the result first. Text from the
+    /// bundle is quoted in it.
     #[must_use]
     pub fn line(&self) -> String {
         let accuracy = self
@@ -182,9 +193,9 @@ impl TimestampReport {
                 self.subject()
             ),
             (None, claimed) => format!(
-                "{}: {}, establishes no time ({}{}); revocation not checked",
-                self.subject(),
+                "{}, establishes no time: {} ({}{}); revocation not checked",
                 self.outcome.to_uppercase(),
+                self.subject(),
                 self.detail.as_deref().unwrap_or("no reason recorded"),
                 claimed.as_ref().map_or_else(String::new, |time| format!(
                     "; the token claims {time}, unconfirmed"

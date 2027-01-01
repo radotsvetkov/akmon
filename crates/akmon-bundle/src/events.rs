@@ -1,6 +1,7 @@
 //! `events.bin` framing primitives.
 
 use crate::BundleError;
+use crate::sanitize::{MAX_SHOWN_CHARS, quote_untrusted};
 use akmon_journal::{AttemptRecord, AttemptStatus, Event, EventKind, Hash, HashAlgorithm};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -118,7 +119,10 @@ fn map_wire_decode_error(msg: String) -> BundleError {
     if msg.contains("unknown variant") {
         return BundleError::UnknownEventKind(msg);
     }
-    BundleError::MalformedFraming(format!("CBOR decode failed: {msg}"))
+    BundleError::MalformedFraming(format!(
+        "CBOR decode failed: {}",
+        quote_untrusted(&msg, MAX_SHOWN_CHARS)
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
