@@ -1252,7 +1252,7 @@ fn emit_session_start<RS: ObjectStore, RG: SessionGraph>(
         reason: format!("start replay session: {err}"),
     };
     let config_bytes =
-        akmon_query::native_session_config_cbor(config).map_err(|e| failed(e.to_string()))?;
+        akmon_query::native_session_config_cbor(config, None).map_err(|e| failed(e.to_string()))?;
     let put = |bytes: &[u8]| journal.store.put(bytes).map_err(|e| failed(e.to_string()));
     let kind = EventKind::SessionStart {
         cwd_hash: put(source_cwd.to_string_lossy().as_bytes())?,

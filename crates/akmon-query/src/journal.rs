@@ -25,6 +25,12 @@ where
     pub graph: Arc<Mutex<G>>,
     /// When true, the graph was reopened for resume and [`emit_session_start`] must be skipped.
     pub resumed: bool,
+    /// Set when this is a new journal session that goes on from an ended one: the id of that one.
+    ///
+    /// An ended session is closed evidence: exactly one `SessionEnd`, as its last event, so nothing
+    /// can be appended to it. [`crate::AgentSession`] then takes its id from [`Self::graph`] and
+    /// records this one in the session config object.
+    pub continues: Option<Uuid>,
 }
 
 impl<S, G> JournalHandle<S, G>
@@ -38,6 +44,7 @@ where
             store,
             graph,
             resumed: false,
+            continues: None,
         }
     }
 
@@ -47,6 +54,7 @@ where
             store,
             graph,
             resumed: true,
+            continues: None,
         }
     }
 }
@@ -102,8 +110,9 @@ pub fn open_default_journal_handle(
 
 /// Opens the default journal, creating a new session graph or reopening an existing one when `resume`.
 ///
-/// When `resume` is true and `session_id` already exists in `session_heads`, the graph is reopened
-/// and the returned handle has [`JournalHandle::resumed`] set. When `resume` is false, [`RedbSessionGraph::open_new`]
+/// When `resume` is true and `session_id` exists without a `SessionEnd` (the process died), the graph
+/// is reopened and the returned handle has [`JournalHandle::resumed`] set. When it has ended, the
+/// handle holds a new session with its own id and [`JournalHandle::continues`] set. When `resume` is false, [`RedbSessionGraph::open_new`]
 /// is used (fails if the session already exists).
 pub fn open_or_resume_default_journal_handle(
     session_id: Uuid,
@@ -127,7 +136,18 @@ fn open_or_resume_journal_in(
     if resume && exists {
         let graph =
             RedbSessionGraph::reopen(Arc::clone(&store), session_id).map_err(journal_err)?;
-        Ok(JournalHandle::resumed(store, Arc::new(Mutex::new(graph))))
+        let history = graph.history().map_err(journal_err)?;
+        let ended = history
+            .iter()
+            .any(|(_, event)| matches!(event.kind, EventKind::SessionEnd { .. }));
+        if !ended {
+            return Ok(JournalHandle::resumed(store, Arc::new(Mutex::new(graph))));
+        }
+        let graph =
+            RedbSessionGraph::open_new(Arc::clone(&store), Uuid::new_v4()).map_err(journal_err)?;
+        let mut handle = JournalHandle::new(store, Arc::new(Mutex::new(graph)));
+        handle.continues = Some(session_id);
+        Ok(handle)
     } else {
         let graph =
             RedbSessionGraph::open_new(Arc::clone(&store), session_id).map_err(journal_err)?;
@@ -173,9 +193,16 @@ fn journal_err(e: JournalError) -> AgentError {
 /// an import. Objects written up to 3.0.0 do not have it.
 pub const NATIVE_CONFIG_MARKER: &str = "akmon_native_config";
 
+/// Key of a `SessionStart` config object holding the id of the ended session this one goes on from.
+pub const CONTINUES_SESSION_KEY: &str = "akmon_continues_session";
+
 /// Encodes `config` as the config object of a natively captured session: a canonical CBOR map of its
-/// fields plus [`NATIVE_CONFIG_MARKER`]. It still decodes as an [`AgentConfig`].
-pub fn native_session_config_cbor(config: &AgentConfig) -> Result<Vec<u8>, AgentError> {
+/// fields plus [`NATIVE_CONFIG_MARKER`], and [`CONTINUES_SESSION_KEY`] when `continues` is set. It
+/// still decodes as an [`AgentConfig`].
+pub fn native_session_config_cbor(
+    config: &AgentConfig,
+    continues: Option<Uuid>,
+) -> Result<Vec<u8>, AgentError> {
     let failed = |message: String| AgentError::SessionFailed { message };
     let encoded = ciborium::Value::serialized(config)
         .map_err(|e| failed(format!("session config CBOR: {e}")))?;
@@ -183,6 +210,9 @@ pub fn native_session_config_cbor(config: &AgentConfig) -> Result<Vec<u8>, Agent
         return Err(failed("session config is not a CBOR map".into()));
     };
     entries.push((NATIVE_CONFIG_MARKER.into(), true.into()));
+    if let Some(id) = continues {
+        entries.push((CONTINUES_SESSION_KEY.into(), id.to_string().into()));
+    }
     canonical_cbor_bytes(&ciborium::Value::Map(entries))
 }
 
@@ -200,7 +230,7 @@ where
     })?;
     let cwd_bytes = cwd.to_string_lossy().as_bytes().to_vec();
     let cwd_hash = journal.store.put(&cwd_bytes).map_err(journal_err)?;
-    let config_bytes = native_session_config_cbor(config)?;
+    let config_bytes = native_session_config_cbor(config, journal.continues)?;
     let config_hash = journal.store.put(&config_bytes).map_err(journal_err)?;
     let mut guard = journal
         .graph
@@ -404,7 +434,7 @@ mod journal_contains_session_tests {
             max_budget_usd: Some(1.5),
             ..AgentConfig::default()
         };
-        let bytes = native_session_config_cbor(&config).expect("encode");
+        let bytes = native_session_config_cbor(&config, None).expect("encode");
         assert!(akmon_bundle::is_native_config(&bytes));
         let value: ciborium::Value = ciborium::de::from_reader(bytes.as_slice()).expect("cbor");
         let marker = (NATIVE_CONFIG_MARKER.into(), true.into());
@@ -413,5 +443,146 @@ mod journal_contains_session_tests {
         assert_eq!(decoded.max_iterations, 7);
         assert_eq!(decoded.max_budget_usd, Some(1.5));
         assert_eq!(decoded.session_id, config.session_id);
+    }
+
+    fn session(
+        handle: JournalHandle<RedbObjectStore, RedbSessionGraph>,
+        session_id: Uuid,
+    ) -> crate::DefaultAgentSession {
+        let root = tempdir().unwrap();
+        crate::AgentSession::new(
+            AgentConfig {
+                session_id,
+                ..AgentConfig::default()
+            },
+            Arc::new(akmon_core::PolicyEngine::new(
+                akmon_core::PolicyEngineMode::DenyAll,
+            )),
+            Arc::new(NoModel),
+            vec![],
+            Arc::new(akmon_core::Sandbox::new(root.path())),
+            None,
+            false,
+            handle,
+        )
+        .expect("session")
+    }
+
+    struct NoModel;
+
+    #[async_trait::async_trait]
+    impl akmon_models::LlmProvider for NoModel {
+        fn name(&self) -> &str {
+            "none"
+        }
+        fn context_window_tokens(&self) -> usize {
+            100_000
+        }
+        fn completion_model_id(&self) -> &str {
+            "none"
+        }
+        async fn complete(
+            &self,
+            _messages: &[akmon_models::Message],
+            _config: &akmon_models::CompletionConfig,
+        ) -> Result<akmon_models::CompletionStream, akmon_models::ModelError> {
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                akmon_models::StreamEvent::Done {
+                    stop_reason: akmon_models::StopReason::EndTurn,
+                    tool_calls: vec![],
+                },
+            )])))
+        }
+    }
+
+    fn history(
+        dir: &std::path::Path,
+        id: Uuid,
+    ) -> (
+        akmon_journal::VerificationReport,
+        Vec<akmon_journal::Event>,
+        Vec<u8>,
+    ) {
+        let handle = open_journal_read_only(dir, id).expect("read");
+        let graph = handle.graph.lock().unwrap();
+        let events: Vec<_> = graph
+            .history()
+            .expect("history")
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect();
+        let EventKind::SessionStart { config_hash, .. } = &events[0].kind else {
+            panic!("{events:?}");
+        };
+        let config = handle.store.get(config_hash).unwrap().unwrap().to_vec();
+        (graph.verify().expect("verify"), events, config)
+    }
+
+    /// Appending to an ended session gave it a second `SessionEnd`, which `akmon verify` rejects.
+    #[tokio::test]
+    async fn resuming_an_ended_session_starts_a_new_one_that_names_it() {
+        let tmp = tempdir().unwrap();
+        let first = Uuid::new_v4();
+        let handle = open_or_resume_journal_in(tmp.path(), first, false).expect("open");
+        session(handle, first).end(None).expect("end");
+        let before = history(tmp.path(), first).1;
+
+        let handle = open_or_resume_journal_in(tmp.path(), first, true).expect("resume");
+        let mut resumed = session(handle, first);
+        let second = resumed.session_id();
+        assert_ne!(second, first);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        for _ in 0..2 {
+            resumed
+                .run("go on".into(), tx.clone(), &mut None, &mut None, None)
+                .await
+                .expect("run");
+        }
+        resumed.end(None).expect("end");
+        drop(resumed);
+        let mut notices = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let akmon_core::AgentEvent::StatusInfo { message } = event {
+                notices.push(message);
+            }
+        }
+        let notices: Vec<_> = notices
+            .iter()
+            .filter(|m| m.contains(&second.to_string()))
+            .collect();
+        assert_eq!(notices.len(), 1, "the new id is told once");
+
+        assert_eq!(history(tmp.path(), first).1, before, "closed evidence");
+        for (id, continues) in [(first, None), (second, Some(first.to_string()))] {
+            let (report, _, config) = history(tmp.path(), id);
+            assert!(report.is_clean(), "{report:?}");
+            assert!(akmon_bundle::is_native_config(&config));
+            let config: ciborium::Value = ciborium::de::from_reader(config.as_slice()).unwrap();
+            let entry = |key: &str| {
+                let entries = config.as_map().expect("map");
+                let found = entries.iter().find(|(k, _)| k.as_text() == Some(key));
+                found.map(|(_, value)| value.clone())
+            };
+            assert_eq!(entry(NATIVE_CONFIG_MARKER), Some(true.into()));
+            assert_eq!(entry(CONTINUES_SESSION_KEY), continues.map(Into::into));
+        }
+    }
+
+    /// A process that died left no `SessionEnd`: the same session goes on and ends once.
+    #[test]
+    fn resuming_an_interrupted_session_continues_it_in_place() {
+        let tmp = tempdir().unwrap();
+        let sid = Uuid::new_v4();
+        let handle = open_or_resume_journal_in(tmp.path(), sid, false).expect("open");
+        emit_session_start(&handle, &AgentConfig::default()).expect("start");
+        drop(handle);
+        let handle = open_or_resume_journal_in(tmp.path(), sid, true).expect("resume");
+        let resumed = session(handle, sid);
+        assert_eq!(resumed.session_id(), sid);
+        resumed.end(None).expect("end");
+        drop(resumed);
+        let (report, events, _) = history(tmp.path(), sid);
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(events.len(), 2);
     }
 }

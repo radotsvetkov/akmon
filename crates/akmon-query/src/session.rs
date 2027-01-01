@@ -205,6 +205,8 @@ where
     dispatch_playback: Option<Arc<dyn DispatchPlayback>>,
     /// AGEF journal store and session graph for this [`AgentSession`].
     journal: JournalHandle<S, G>,
+    /// Tells the user which new session continues the one they resumed; sent once.
+    continuation_notice: Option<String>,
     /// Set after [`crate::journal::emit_session_start`] succeeds in [`Self::new`]. [`Drop`] skips [`SessionEnd`](akmon_journal::EventKind::SessionEnd) until this is true.
     journal_started: AtomicBool,
     /// When `true`, [`SessionEnd`](akmon_journal::EventKind::SessionEnd) was emitted (explicit [`Self::end`] or [`Drop`]).
@@ -219,10 +221,13 @@ where
     S: ObjectStore + Send + Sync + 'static,
     G: SessionGraph + Send + 'static,
 {
-    /// Creates a session in [`AgentState::Idle`] with the given dependencies, emits [`SessionStart`](akmon_journal::EventKind::SessionStart), wraps `provider` in [`JournalingProvider`](akmon_models::JournalingProvider), then wraps each tool in [`JournalingTool`](akmon_tools::JournalingTool) so every dispatch emits [`ToolCall`](akmon_journal::EventKind::ToolCall) evidence.
+    /// Creates a session in [`AgentState::Idle`]. When [`JournalHandle::continues`] is set, the
+    /// session id is that of the journal graph and not `config.session_id`; see [`Self::session_id`].
+    ///
+    /// Emits [`SessionStart`](akmon_journal::EventKind::SessionStart), wraps `provider` in [`JournalingProvider`](akmon_models::JournalingProvider), then wraps each tool in [`JournalingTool`](akmon_tools::JournalingTool) so every dispatch emits [`ToolCall`](akmon_journal::EventKind::ToolCall) evidence.
     #[allow(clippy::too_many_arguments)] // journal handle is an explicit construction dependency (Item 3.1b).
     pub fn new(
-        config: AgentConfig,
+        mut config: AgentConfig,
         policy: Arc<akmon_core::PolicyEngine>,
         provider: Arc<dyn LlmProvider>,
         tools: Vec<Box<dyn Tool>>,
@@ -239,6 +244,18 @@ where
             keep_recent: ContextManager::default().keep_recent,
             fixed_system_messages,
         };
+        let continuation_notice = journal.continues.map(|ended| {
+            // Audit events, reports and the config object must name the session being recorded.
+            config.session_id = journal
+                .graph
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .session_id();
+            format!(
+                "Session {ended} has ended and its record is closed. This run is recorded as a new session: {}",
+                config.session_id
+            )
+        });
         if !journal.resumed {
             emit_session_start(&journal, &config)?;
         }
@@ -289,6 +306,7 @@ where
             mcp_call_context_by_id: HashMap::new(),
             dispatch_playback: None,
             journal,
+            continuation_notice,
             journal_started: AtomicBool::new(true),
             ended: AtomicBool::new(false),
         })
@@ -680,6 +698,10 @@ where
         }
 
         emit_user_turn(&self.journal, &task)?;
+        if let Some(message) = self.continuation_notice.take() {
+            // Not through `apply_event`: the turn has not begun, so there is no state to change.
+            let _ = event_tx.send(AgentEvent::StatusInfo { message }).await;
+        }
 
         let mut iteration: u32 = 0;
         let mut user_line_committed = false;
