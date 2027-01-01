@@ -15,7 +15,7 @@ use crate::journal_errors;
 fn print_inspect_json_report(report: &InspectReportV1) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(report).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", akmon_bundle::escape_json_text(&json));
     Ok(())
 }
 
@@ -27,7 +27,7 @@ fn print_inspect_json_error(category: &'static str, error: String) -> std::io::R
     };
     let json =
         serde_json::to_string_pretty(&body).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", akmon_bundle::escape_json_text(&json));
     Ok(())
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn run_inspect(
         if matches!(format, InspectFormat::Json) {
             let _ = print_inspect_json_error("usage", msg);
         } else {
-            eprintln!("error: {msg}");
+            eprintln!("error: {}", akmon_bundle::sanitize_line(&msg));
         }
         return ExitCode::from(2);
     }
@@ -81,7 +81,7 @@ pub(crate) fn run_inspect(
                 if matches!(format, InspectFormat::Json) {
                     let _ = print_inspect_json_error(inspect_error_category(&msg), msg);
                 } else {
-                    eprintln!("akmon: inspect: {msg}");
+                    eprintln!("akmon: inspect: {}", akmon_bundle::sanitize_line(&msg));
                 }
                 return ExitCode::from(3);
             }
@@ -95,7 +95,7 @@ pub(crate) fn run_inspect(
             if matches!(format, InspectFormat::Json) {
                 let _ = print_inspect_json_error(inspect_error_category(&cause), msg);
             } else {
-                eprintln!("akmon: inspect: {msg}");
+                eprintln!("akmon: inspect: {}", akmon_bundle::sanitize_line(&msg));
             }
             return ExitCode::from(3);
         }
@@ -111,7 +111,7 @@ pub(crate) fn run_inspect(
             if matches!(format, InspectFormat::Json) {
                 let _ = print_inspect_json_error("history_read_error", msg);
             } else {
-                eprintln!("akmon: inspect: {msg}");
+                eprintln!("akmon: inspect: {}", akmon_bundle::sanitize_line(&msg));
             }
             return ExitCode::from(3);
         }

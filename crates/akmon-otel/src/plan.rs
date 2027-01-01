@@ -346,9 +346,9 @@ fn resolve_conversation(spans: &[NormalizedSpan]) -> Result<Option<String>, Otel
         .filter_map(|s| attr_str(s, semconv::CONVERSATION_ID))
         .collect();
     if ids.len() > 1 {
-        return Err(OtelImportError::MultipleSessions(
-            ids.into_iter().collect::<Vec<_>>().join(", "),
-        ));
+        return Err(OtelImportError::MultipleSessions(crate::error::listed(
+            ids.into_iter(),
+        )));
     }
     Ok(ids.into_iter().next().map(str::to_owned))
 }

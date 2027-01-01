@@ -550,12 +550,12 @@ fn key_id_warnings(
             Some(kid) if kid != claimed => warnings.push(ReportViolation::general(
                 KEY_ID_MISMATCH_CATEGORY,
                 format!(
-                    "a {what} entry claims key_id {shown} but was verified by key_id {kid}; the claimed value is unsigned and was disregarded"
+                    "one {what} entry claims key_id {shown} but was verified by key_id {kid}; the claimed value is unsigned and was disregarded"
                 ),
             )),
             None if !is_key_id(claimed) => warnings.push(ReportViolation::general(
                 KEY_ID_MALFORMED_CATEGORY,
-                format!("a {what} entry has a key_id that is not 64 lowercase hex characters: {shown}"),
+                format!("one {what} entry has a key_id that is not 64 lowercase hex characters: {shown}"),
             )),
             _ => {}
         }

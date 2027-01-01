@@ -665,7 +665,7 @@ fn t_diff_human_resolve_escapes_terminal_control_sequences() {
         !stdout.contains('\r'),
         "raw CR reached the terminal: {stdout:?}"
     );
-    assert!(stdout.contains("\\u{1b}[2K"), "{stdout}");
+    assert!(stdout.contains("\\x1b[2K"), "{stdout}");
     assert_eq!(
         stdout
             .lines()

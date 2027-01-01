@@ -35,8 +35,8 @@ use std::process::ExitCode;
 use akmon_bundle::policy::load_tsa_trust;
 use akmon_bundle::report::{ToolErrorV1, VerifyPolicy};
 use akmon_bundle::{
-    Manifest, OperatorIdentity, ReadBundleLimits, TimestampTarget, TsaTrust, key_id,
-    looks_like_bundle, omission_lines, sanitize_display, validate_operator_field,
+    Manifest, OperatorIdentity, ReadBundleLimits, TimestampTarget, TsaTrust, escape_json_text,
+    key_id, looks_like_bundle, omission_lines, sanitize_line, validate_operator_field,
 };
 use akmon_otel::{CaptureLevel, DEFAULT_MAX_TRACE_BYTES, ImportOptions};
 use akmon_query::{default_journal_dir, journal_contains_session};
@@ -47,7 +47,7 @@ use crate::bundle_attest::add_operator_attestation;
 use crate::bundle_cmd::{
     BundleImportFormat, SessionBundle, add_head_signature, assemble_session_bundle,
     bundle_export_output_display, read_and_evaluate_bundle, read_bundle_verified_for_signing,
-    write_bundle_file,
+    shown, write_bundle_file,
 };
 use crate::bundle_keygen::write_public_key_file;
 use crate::bundle_prove::{plan_openssl_artifacts, proof_file_names};
@@ -844,17 +844,14 @@ fn print_human(outcome: &SealOutcome, verify: &str) {
     eprintln!("sealed: {bundle_disp}");
     eprintln!(
         "  session_id: {} ({})",
-        sanitize_display(&outcome.session_id),
+        shown(&outcome.session_id),
         if outcome.imported {
             "imported from OTEL trace"
         } else {
             "existing journal session"
         }
     );
-    eprintln!(
-        "  capture level: {}",
-        sanitize_display(&outcome.capture_level)
-    );
+    eprintln!("  capture level: {}", shown(&outcome.capture_level));
     match outcome.capture_level.as_str() {
         "structural" => eprintln!("    note: metadata only; no message content was imported"),
         "partial" => {
@@ -929,7 +926,7 @@ pub fn run_seal(args: &SealArgs) -> ExitCode {
             if json {
                 ToolErrorV1::new(TOOL, &e.category, e.message).print_json();
             } else {
-                eprintln!("akmon: seal: {}", sanitize_display(&e.message));
+                eprintln!("akmon: seal: {}", sanitize_line(&e.message));
             }
             return ExitCode::from(e.code);
         }
@@ -966,7 +963,7 @@ pub fn run_seal(args: &SealArgs) -> ExitCode {
             timestamp_error: timestamp_error.cloned(),
         };
         match serde_json::to_string_pretty(&report) {
-            Ok(s) => println!("{s}"),
+            Ok(s) => println!("{}", escape_json_text(&s)),
             Err(e) => {
                 ToolErrorV1::new(
                     TOOL,
@@ -981,7 +978,7 @@ pub fn run_seal(args: &SealArgs) -> ExitCode {
         print_human(&outcome, &verify);
         if let Some(why) = timestamp_error {
             eprintln!();
-            eprintln!("akmon: seal: NO TIMESTAMP: {}", sanitize_display(why));
+            eprintln!("akmon: seal: NO TIMESTAMP: {}", sanitize_line(why));
             eprintln!(
                 "the bundle above is complete, signed, and verified; to add a timestamp later, run:"
             );

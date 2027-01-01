@@ -19,7 +19,8 @@ use std::process::ExitCode;
 
 use akmon_bundle::report::ToolErrorV1;
 use akmon_bundle::{
-    Manifest, OperatorIdentity, SigningError, build_operator_attestation, key_id, sanitize_display,
+    Manifest, OperatorIdentity, SigningError, build_operator_attestation, escape_json_text, key_id,
+    sanitize_line,
 };
 use akmon_journal::AGEF_SPEC_VERSION;
 use clap::Args;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bundle_cmd::{
     BundleImportFormat, BundleStepError, bundle_export_output_display,
-    manifest_unsigned_and_unattested, read_bundle_verified_for_signing, replace_bundle_file,
+    manifest_unsigned_and_unattested, read_bundle_verified_for_signing, replace_bundle_file, shown,
 };
 use crate::input_files::{SigningKey, load_signing_key};
 
@@ -131,7 +132,7 @@ pub fn run_bundle_attest(args: &BundleAttestArgs) -> ExitCode {
         if json {
             ToolErrorV1::new("akmon", category, msg).print_json();
         } else {
-            eprintln!("akmon: bundle attest: {}", sanitize_display(&msg));
+            eprintln!("akmon: bundle attest: {}", sanitize_line(&msg));
         }
         ExitCode::from(code)
     };
@@ -193,7 +194,7 @@ pub fn run_bundle_attest(args: &BundleAttestArgs) -> ExitCode {
                 output_path: output_display,
             };
             match serde_json::to_string_pretty(&report) {
-                Ok(s) => println!("{s}"),
+                Ok(s) => println!("{}", escape_json_text(&s)),
                 Err(err) => {
                     return fail(
                         "io_error",
@@ -205,12 +206,9 @@ pub fn run_bundle_attest(args: &BundleAttestArgs) -> ExitCode {
         }
         BundleImportFormat::Human => {
             eprintln!("attested bundle: {output_display}");
-            eprintln!(
-                "  session_id: {}",
-                sanitize_display(&contents.manifest.session.id)
-            );
-            eprintln!("  operator_id: {}", args.operator_id);
-            eprintln!("  role: {}", args.role);
+            eprintln!("  session_id: {}", shown(&contents.manifest.session.id));
+            eprintln!("  operator_id: {}", shown(&args.operator_id));
+            eprintln!("  role: {}", shown(&args.role));
             eprintln!("  key_id: {kid}");
             eprintln!("  operator public key (hex): {public_key_hex}");
             eprintln!(
@@ -218,7 +216,8 @@ pub fn run_bundle_attest(args: &BundleAttestArgs) -> ExitCode {
             );
             eprintln!("  verify this attestation by distributing the public key and running:");
             eprintln!(
-                "    agef-verify {output_display} --operator-key <pubkey-hex-file> --require-operator"
+                "    agef-verify {} --operator-key <pubkey-hex-file> --require-operator",
+                crate::otel_cmd::shell_quote(&output_display)
             );
         }
     }

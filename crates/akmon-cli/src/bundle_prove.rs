@@ -19,14 +19,14 @@ use std::process::ExitCode;
 use akmon_bundle::report::ToolErrorV1;
 use akmon_bundle::{
     Manifest, OPERATOR_STATEMENT_VERSION, SCHEME_ED25519, SIG_STATEMENT_VERSION, ed25519_spki_pem,
-    key_id, load_public_key_file, operator_statement, sanitize_display, signing_statement,
-    verify_statement,
+    escape_json_text, key_id, load_public_key_file, operator_statement, sanitize_line,
+    signing_statement, verify_statement,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle_cmd::{
-    BundleImportFormat, bundle_export_output_display, read_bundle_verified_for_signing,
+    BundleImportFormat, bundle_export_output_display, read_bundle_verified_for_signing, shown,
 };
 use crate::otel_cmd::shell_quote;
 use crate::timestamp_proof::{
@@ -311,8 +311,8 @@ fn prepare_head_proof(manifest: &Manifest, pubkey: &[u8]) -> Result<PreparedProo
             "unsupported_signature",
             format!(
                 "signature for key_id {kid} is scheme={} statement_version={}; only ed25519/AGEF-SIG-v1 is supported",
-                sanitize_display(&entry.scheme),
-                sanitize_display(&entry.statement_version)
+                shown(&entry.scheme),
+                shown(&entry.statement_version)
             ),
             1,
         ));
@@ -383,8 +383,8 @@ fn prepare_operator_proof(
             "unsupported_operator_attestation",
             format!(
                 "operator attestation for key_id {kid} is scheme={} statement_version={}; only ed25519/{OPERATOR_STATEMENT_VERSION} is supported",
-                sanitize_display(&entry.scheme),
-                sanitize_display(&entry.statement_version)
+                shown(&entry.scheme),
+                shown(&entry.statement_version)
             ),
             1,
         ));
@@ -538,7 +538,7 @@ pub fn run_bundle_prove_openssl(args: &BundleProveArgs) -> ExitCode {
             if matches!(args.format, BundleImportFormat::Json) {
                 ToolErrorV1::new("akmon", &category, msg).print_json();
             } else {
-                eprintln!("akmon: bundle prove-openssl: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle prove-openssl: {}", sanitize_line(&msg));
             }
             ExitCode::from(code)
         }
@@ -612,7 +612,7 @@ fn prove(args: &BundleProveArgs) -> Result<(), Refusal> {
                     3,
                 )
             })?;
-            println!("{json}");
+            println!("{}", escape_json_text(&json));
         }
         BundleImportFormat::Human => print_human(&report),
     }
@@ -629,8 +629,8 @@ fn print_human(report: &BundleProveReportV1) {
         "  signature: verified against the supplied key (key_id: {})",
         report.key_id
     );
-    eprintln!("  session_id: {}", sanitize_display(&report.session_id));
-    eprintln!("  head: {}", sanitize_display(&report.head));
+    eprintln!("  session_id: {}", shown(&report.session_id));
+    eprintln!("  head: {}", shown(&report.head));
     eprintln!("  statement: {}", report.statement_path);
     eprintln!("  signature: {}", report.signature_path);
     eprintln!("  public key (PEM): {}", report.pubkey_pem_path);
@@ -643,11 +643,8 @@ fn print_human(report: &BundleProveReportV1) {
     if let Some(op) = &report.operator {
         eprintln!("operator attestation artifacts:");
         eprintln!("  operator key_id (verified): {}", op.key_id);
-        eprintln!(
-            "  operator_id (self-asserted): {}",
-            sanitize_display(&op.operator_id)
-        );
-        eprintln!("  role (self-asserted): {}", sanitize_display(&op.role));
+        eprintln!("  operator_id (self-asserted): {}", shown(&op.operator_id));
+        eprintln!("  role (self-asserted): {}", shown(&op.role));
         eprintln!("  operator statement: {}", op.statement_path);
         eprintln!("  operator signature: {}", op.signature_path);
         eprintln!("  operator public key (PEM): {}", op.pubkey_pem_path);
@@ -668,7 +665,7 @@ fn print_human(report: &BundleProveReportV1) {
         eprintln!("  {TSA_CERTIFICATE_NOTE}");
     }
     for skipped in &report.timestamps_skipped {
-        eprintln!("not exported: {}", sanitize_display(skipped));
+        eprintln!("not exported: {}", sanitize_line(skipped));
     }
 }
 

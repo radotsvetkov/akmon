@@ -447,6 +447,25 @@ fn t_redact_fails_for_invalid_object_hash() {
 }
 
 #[test]
+fn t_redact_says_where_to_find_the_full_hash() {
+    let tmp = tempdir().expect("tempdir");
+    let sid = Uuid::new_v4();
+    create_clean_session(tmp.path(), sid);
+    let output = tmp.path().join("short.akmon");
+    for short in ["c76d9a80", "c76d\u{1b}[2J"] {
+        let out = run_redact_with(tmp.path(), sid, &output, &[short], "r", &[]);
+        assert_eq!(out.status.code(), Some(2));
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("64 hexadecimal characters"), "{text}");
+        assert!(
+            text.contains(&format!("akmon inspect {sid} --verbose")),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+}
+
+#[test]
 fn t_redact_fails_for_object_not_in_session() {
     let tmp = tempdir().expect("tempdir");
     let sid = Uuid::new_v4();

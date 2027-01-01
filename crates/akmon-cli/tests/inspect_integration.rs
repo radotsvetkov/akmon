@@ -1157,6 +1157,24 @@ fn t_inspect_verbose_shows_full_hashes() {
     assert!(stdout.contains("parent:"));
 }
 
+/// `akmon redact` needs the full hash of an object, so verbose output must not cut any.
+#[test]
+fn t_inspect_verbose_cuts_no_hash() {
+    let tmp = tempdir().expect("tempdir");
+    let sid = Uuid::new_v4();
+    create_clean_session(tmp.path(), sid);
+    for extra in [&["--verbose"][..], &["--verbose", "--resolve"]] {
+        let out = run_inspect_with(tmp.path(), sid, extra);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("prompt_hash: "), "{stdout}");
+        for line in stdout.lines().filter(|l| l.contains("_hash: ")) {
+            let value = line.rsplit(' ').next().unwrap_or_default();
+            assert!(value == "none" || value.len() == 64, "{line}");
+        }
+        assert!(!contains_truncated_hash(&stdout), "{stdout}");
+    }
+}
+
 #[test]
 fn t_inspect_verbose_shows_attempt_records() {
     let tmp = tempdir().expect("tempdir");

@@ -541,3 +541,34 @@ fn t_wrong_files_are_named_as_such() {
         "{stderr}"
     );
 }
+
+/// Nothing signs or checks a field that the verifier does not know, so it must not pass unnoticed.
+#[test]
+fn t_unknown_manifest_fields_are_warned_about() {
+    let dir = tempdir().expect("tempdir");
+    let bundle = dir.path().join("b.akmon");
+    let mut c = valid_bundle();
+    c.manifest.extra = BTreeMap::from([
+        ("approved_by".to_owned(), serde_json::json!("auditor")),
+        ("x\u{1b}[2J\" y".to_owned(), serde_json::json!(1)),
+    ]);
+    write_file(&bundle, &c);
+    for format in ["human", "markdown", "json"] {
+        let out = agef_verify()
+            .arg(&bundle)
+            .args(["--format", format])
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .replace("\\_", "_");
+        assert!(text.contains("unknown_manifest_field"), "{format}: {text}");
+        assert!(text.contains("approved_by"), "{format}: {text}");
+        assert!(text.contains("no signature covers"), "{format}: {text}");
+        assert!(!text.contains('\u{1b}'), "{format}: {text:?}");
+    }
+}

@@ -6,6 +6,9 @@ use std::process::ExitCode;
 use akmon_journal::{EventKind, ObjectStore, SessionGraph};
 use akmon_query::{default_journal_dir, open_journal_read_only};
 
+use akmon_bundle::{plain_or_quoted, sanitize_line};
+
+use crate::bundle_cmd::shown;
 use crate::cli_args::{ReplayArgs, ReplayFormat};
 use crate::journal_errors;
 
@@ -97,8 +100,14 @@ fn render_replay_human_report(
                 idx + 1,
                 divergence.kind
             ));
-            lines.push(format!("          expected: {}", divergence.expected));
-            lines.push(format!("          actual:   {}", divergence.actual));
+            lines.push(format!(
+                "          expected: {}",
+                plain_or_quoted(&divergence.expected, 1000)
+            ));
+            lines.push(format!(
+                "          actual:   {}",
+                plain_or_quoted(&divergence.actual, 1000)
+            ));
         }
         if report.divergences.len() > REPLAY_HUMAN_DIVERGENCE_CAP {
             let remaining = report.divergences.len() - REPLAY_HUMAN_DIVERGENCE_CAP;
@@ -129,12 +138,12 @@ fn render_replay_human_error(error: &akmon_replay::ReplayInfraError) -> String {
             "akmon replay: source session has no matching provider/tool calls to replay".to_owned()
         }
         "missing_tool_for_replay" => format!(
-            "akmon replay: source session uses tool '{}' which cannot be replayed",
-            error.missing_tool_id.as_deref().unwrap_or("<unknown>")
+            "akmon replay: source session uses tool {} which cannot be replayed",
+            shown(error.missing_tool_id.as_deref().unwrap_or("unknown"))
         ),
         "missing_provider_for_replay" => format!(
-            "akmon replay: source session uses provider '{}' which cannot be replayed",
-            error.missing_provider_id.as_deref().unwrap_or("<unknown>")
+            "akmon replay: source session uses provider {} which cannot be replayed",
+            shown(error.missing_provider_id.as_deref().unwrap_or("unknown"))
         ),
         "missing_source_object" => format!(
             "akmon replay: source session references missing object '{}'",
@@ -143,21 +152,21 @@ fn render_replay_human_error(error: &akmon_replay::ReplayInfraError) -> String {
         "unsupported_provider_multiplicity" => {
             "akmon replay: multi-provider source sessions are not supported".to_owned()
         }
-        _ => format!("akmon replay: {}", error.error),
+        _ => format!("akmon replay: {}", sanitize_line(&error.error)),
     }
 }
 
 fn print_replay_json_report(report: &akmon_replay::ReplayReportV1) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(report).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", akmon_bundle::escape_json_text(&json));
     Ok(())
 }
 
 fn print_replay_json_error(error: &akmon_replay::ReplayInfraError) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(error).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", akmon_bundle::escape_json_text(&json));
     Ok(())
 }
 
@@ -316,7 +325,7 @@ pub(crate) async fn run_replay(args: ReplayArgs) -> ExitCode {
                 }
             },
             ReplayFormat::Human => {
-                eprintln!("akmon replay: {}", infra.error);
+                eprintln!("akmon replay: {}", sanitize_line(&infra.error));
                 ExitCode::from(2)
             }
         };

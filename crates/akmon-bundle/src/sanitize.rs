@@ -98,16 +98,22 @@ pub fn plain_or_quoted(value: &str, max_chars: usize) -> String {
 
 /// Last step before printing a sentence whose untrusted parts are already quoted: escapes like
 /// [`sanitize_display`], but leaves backslashes alone, because doubling the one in `\"` would turn
-/// it back into a closing quote.
+/// it back into a closing quote. A space that follows a space becomes `\x20`, so that no padding can
+/// push text to where the next line of a terminal begins.
 #[must_use]
 pub fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut after_space = false;
     for ch in text.chars() {
-        if ch == '\\' {
+        let space = ch == ' ';
+        if space && after_space {
+            out.push_str("\\x20");
+        } else if ch == '\\' {
             out.push(ch);
         } else {
             push_escaped(&mut out, ch);
         }
+        after_space = space;
     }
     out
 }

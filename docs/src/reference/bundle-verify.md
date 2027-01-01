@@ -68,7 +68,7 @@ The body shows the head, the capture level with known omissions, redacted object
 
 None of these is a trusted time. The body also shows the **unsigned metadata** (`created_at`, `ended_at`, producer). That metadata is not covered by any signature. If it disagrees with the event timestamps you get a warning, not a failure.
 
-`--format markdown` writes the same result as a report with a verdict, a checks table, and "What this proves" and "What this does not prove" sections. Untrusted values from the bundle are escaped.
+`--format markdown` writes the same result as a report with a verdict, a checks table, and "What this proves" and "What this does not prove" sections. Text from the bundle is escaped. In human and Markdown output, anything but a plain identifier is also put in double quotes, and a quote inside it is written `\"`. **Words in quotes are claims from the file, not findings of the verifier.**
 
 ## JSON output
 
@@ -111,7 +111,8 @@ None of these is a trusted time. The body also shows the **unsigned metadata** (
 | | `timestamp_requirement_unmet` | `--require-timestamp` was not met. |
 | | `timestamp_invalid` | A token from a CA you trust fails a check. |
 | | others, such as `object_hash_mismatch` | The contents do not match the head. |
-| `warnings` | `key_id_mismatch`, `key_id_malformed` | The unsigned key label is wrong. |
+| `warnings` | `unknown_manifest_field` | The manifest has fields that this version does not know. No signature covers them and nothing checked them, so do not rely on them. The bundle can still pass. |
+| | `key_id_mismatch`, `key_id_malformed` | The unsigned key label is wrong. |
 | | `verify_key_did_not_sign`, `operator_key_did_not_sign` | You supplied a key, and it did not sign this bundle. |
 | | `manifest_created_at_mismatch`, `manifest_ended_at_mismatch` | Unsigned metadata disagrees with the events. |
 | | `activity_window_mismatch`, `import_record_field_ignored` | The import record is odd or has fields that could not be read. |

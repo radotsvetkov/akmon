@@ -150,7 +150,7 @@ pub(crate) fn select_trace(
         .filter(|s| !s.trace_id.is_empty())
         .map(|s| s.trace_id.to_ascii_lowercase())
         .collect();
-    let joined = || ids.iter().cloned().collect::<Vec<_>>().join(", ");
+    let joined = || crate::error::listed(ids.iter().map(String::as_str));
     match requested {
         Some(wanted) => {
             let wanted = wanted.trim().to_ascii_lowercase();

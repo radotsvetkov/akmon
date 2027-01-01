@@ -18,8 +18,8 @@ use akmon_bundle::report::{
 };
 use akmon_bundle::{
     DEFAULT_MAX_BUNDLE_DECODED_BYTES, DEFAULT_MAX_BUNDLE_EVENTS, DEFAULT_MAX_EVENT_FRAME_LEN,
-    ReadBundleLimits, ReadBundleOptions, human_lines, markdown, read_bundle_with_limits,
-    sanitize_display,
+    ReadBundleLimits, ReadBundleOptions, escape_json_text, human_lines, markdown,
+    read_bundle_with_limits, sanitize_line,
 };
 use clap::{Parser, ValueEnum};
 
@@ -130,7 +130,7 @@ fn fail(format: OutputFormat, category: &str, message: String, code: u8) -> Exit
     if format == OutputFormat::Json {
         ToolErrorV1::new(TOOL, category, message).print_json();
     } else {
-        eprintln!("{TOOL}: {}", sanitize_display(&message));
+        eprintln!("{TOOL}: {}", sanitize_line(&message));
     }
     ExitCode::from(code)
 }
@@ -185,7 +185,7 @@ fn run_verify(cli: Cli) -> ExitCode {
 
     match format {
         OutputFormat::Json => match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
+            Ok(json) => println!("{}", escape_json_text(&json)),
             Err(err) => {
                 eprintln!("{TOOL}: failed to render JSON output: {err}");
                 return ExitCode::from(3);

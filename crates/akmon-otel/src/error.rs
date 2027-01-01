@@ -1,5 +1,32 @@
 //! Error type for OpenTelemetry GenAI trace import.
 
+/// Longest text of the input shown in a message, in characters.
+const MAX_SHOWN: usize = 80;
+/// Most identifiers listed in a message.
+const MAX_LISTED: usize = 10;
+
+/// Text of the trace, for a message. Anything but a plain identifier is quoted and escaped, so that
+/// it cannot be mistaken for words of the importer, and cut when it is long.
+pub(crate) fn shown(text: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.:/@".contains(&b);
+    if !text.is_empty() && text.len() <= MAX_SHOWN && text.bytes().all(plain) {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(MAX_SHOWN).collect();
+    let more = if cut.len() < text.len() { "..." } else { "" };
+    format!("{cut:?}{more}")
+}
+
+/// Lists identifiers of the trace, see [`shown`].
+pub(crate) fn listed<'a>(ids: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let more = ids.len().saturating_sub(MAX_LISTED);
+    let mut out = ids.take(MAX_LISTED).map(shown).collect::<Vec<_>>();
+    if more > 0 {
+        out.push(format!("and {more} more"));
+    }
+    out.join(", ")
+}
+
 /// Errors produced while importing an OTLP/JSON GenAI trace into an AGEF session.
 ///
 /// Every variant except [`OtelImportError::Journal`] and [`OtelImportError::Io`]
@@ -14,7 +41,8 @@ pub enum OtelImportError {
     /// one of the five supported legacy message events and cannot be reduced to
     /// structured content. Current-convention `gen_ai.*` events are never refused.
     #[error(
-        "unrecognized legacy gen_ai message event '{0}' cannot be reduced to structured content (supported legacy events: gen_ai.system.message, gen_ai.user.message, gen_ai.assistant.message, gen_ai.tool.message, gen_ai.choice)"
+        "unrecognized legacy gen_ai message event {} cannot be reduced to structured content (supported legacy events: gen_ai.system.message, gen_ai.user.message, gen_ai.assistant.message, gen_ai.tool.message, gen_ai.choice)",
+        shown(.0)
     )]
     LegacySemconvUnsupported(String),
     /// The trace contains more than one `gen_ai.conversation.id`, implying
@@ -35,7 +63,7 @@ pub enum OtelImportError {
         ids: String,
     },
     /// The selected trace id does not occur in the input.
-    #[error("trace id '{requested}' not found in input (available: {available})")]
+    #[error("trace id {} not found in input (available: {available})", shown(.requested))]
     TraceIdNotFound {
         /// The requested trace id.
         requested: String,
@@ -43,7 +71,7 @@ pub enum OtelImportError {
         available: String,
     },
     /// Two spans share a `(trace_id, span_id)` but differ in content.
-    #[error("duplicate span id {span_id} in trace {trace_id} with differing content")]
+    #[error("duplicate span id {} in trace {} with differing content", shown(.span_id), shown(.trace_id))]
     DuplicateSpanId {
         /// Trace id of the duplicated span.
         trace_id: String,
@@ -61,7 +89,7 @@ pub enum OtelImportError {
     },
     /// A GenAI span has a missing, malformed, negative, unrepresentable or
     /// inverted (end before start) timestamp. Timestamps are never fabricated.
-    #[error("span {span_id}: invalid timestamp: {reason}")]
+    #[error("span {}: invalid timestamp: {reason}", shown(.span_id))]
     InvalidTimestamp {
         /// The offending span id.
         span_id: String,

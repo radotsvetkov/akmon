@@ -59,7 +59,7 @@ Dereference content hashes for comparable fields and attach byte-level summaries
 
 First lines mirror the replay report shape: command line, indented stats (`mode`, `events compared`, per-session event counts, `divergence count`, `matches: yes|no`). When comparison fails, optional `structural break:` and `divergences:` sections follow, with `expected:` / `actual:` lines per divergence. With `--resolve`, divergences may include `resolved:` byte summaries or `resolve skipped:` reasons.
 
-Control characters in values and previews are shown escaped (`\u{..}`), and newlines in single-line fields as `\n`, so a crafted session cannot rewrite your terminal.
+Values that are not plain identifiers are quoted. Control characters in them and in previews are shown escaped (for example `\x1b`), and a long run of blanks in a preview is shown as its length, so a crafted session cannot rewrite your terminal.
 
 ### JSON
 

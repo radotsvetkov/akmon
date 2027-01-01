@@ -54,6 +54,8 @@ Select output format:
 
 Expands human output from summary to full detail: full hashes, parent hashes, `emitted_at`, and full provider attempt records. Has no effect on JSON output (JSON always includes full detail).
 
+Use it to get the hashes that `akmon redact --object` needs.
+
 ### `--resolve` (optional)
 
 Resolves referenced object hashes from local object storage and includes content-aware renderings (UTF-8 text or binary metadata). Without `--resolve`, inspect shows hash references only.
@@ -111,9 +113,9 @@ journal: /home/user/.local/state/akmon/journal
   provider: anthropic-claude
   attempts:
     [1] status=Success started=14:32:10.123 ended=14:32:12.234
-      request_hash: 0a4d4c95b4...
-      response_hash: a4fbc71e2c...
-      stream_hash: 0f23cd18b1...
+      request_hash: 0a4d4c95b4e1... (all 64 characters)
+      response_hash: a4fbc71e2c07... (all 64 characters)
+      stream_hash: 0f23cd18b1aa... (all 64 characters)
 ```
 
 ### Human (resolve, text)

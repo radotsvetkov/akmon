@@ -3,10 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use akmon_diff::{
-    DiffEngine, DiffError, DiffReportV1, load_two_source_sessions_from_journal,
-    sanitize_for_terminal,
-};
+use akmon_diff::{DiffEngine, DiffError, DiffReportV1, load_two_source_sessions_from_journal};
 use akmon_query::default_journal_dir;
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -89,8 +86,11 @@ fn render_diff_json_error(category: &str, error: String) -> String {
 /// Reports a diff failure: JSON error object on stdout for `--format json`, plain stderr otherwise.
 fn report_diff_failure(format: DiffFormat, category: &str, message: String) {
     match format {
-        DiffFormat::Json => println!("{}", render_diff_json_error(category, message)),
-        DiffFormat::Human => eprintln!("akmon: diff: {}", sanitize_for_terminal(&message, false)),
+        DiffFormat::Json => println!(
+            "{}",
+            akmon_bundle::escape_json_text(&render_diff_json_error(category, message))
+        ),
+        DiffFormat::Human => eprintln!("akmon: diff: {}", akmon_bundle::sanitize_line(&message)),
     }
 }
 
@@ -125,15 +125,19 @@ fn divergence_kind_label(kind: &akmon_diff::DiffDivergenceKind) -> String {
         .unwrap_or_else(|| format!("{kind:?}"))
 }
 
-/// Single-line terminal-safe rendering of an untrusted value.
+/// An untrusted value on one line, quoted unless it is a plain identifier.
 fn safe(value: &str) -> String {
-    sanitize_for_terminal(value, false)
+    akmon_bundle::plain_or_quoted(value, 1000)
 }
 
 /// Terminal-safe multi-line preview; continuation lines are indented under the label so preview
 /// content can never start a line that looks like a report field.
 fn safe_preview(value: &str) -> String {
-    sanitize_for_terminal(value, true).replace('\n', "\n              | ")
+    let lines: Vec<String> = value
+        .split('\n')
+        .map(crate::bundle_cmd::content_line)
+        .collect();
+    lines.join("\n              | ")
 }
 
 fn render_diff_human_report(report: &DiffReportV1) -> String {
@@ -190,7 +194,7 @@ fn render_diff_human_report(report: &DiffReportV1) -> String {
                 let field_suffix = divergence
                     .field
                     .as_deref()
-                    .map(|f| format!(" (field: {})", safe(f)))
+                    .map(|f| format!(" (field: {})", akmon_bundle::sanitize_line(f)))
                     .unwrap_or_default();
                 lines.push(format!(
                     "    [{}] position {pos}: {kind}{field_suffix}",
@@ -202,7 +206,10 @@ fn render_diff_human_report(report: &DiffReportV1) -> String {
                 ));
                 lines.push(format!("          actual:   {}", safe(&divergence.actual)));
                 if let Some(reason) = &divergence.resolved_skip_reason {
-                    lines.push(format!("          resolve skipped: {}", safe(reason)));
+                    lines.push(format!(
+                        "          resolve skipped: {}",
+                        akmon_bundle::sanitize_line(reason)
+                    ));
                 } else if let Some(r) = &divergence.resolved {
                     lines.push("          resolved:".to_owned());
                     lines.push(format!("            a_size_bytes: {}", r.a_size_bytes));
@@ -237,7 +244,7 @@ fn print_diff_report(report: &DiffReportV1, format: DiffFormat) -> std::io::Resu
         DiffFormat::Json => {
             let s = serde_json::to_string_pretty(report)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            println!("{s}");
+            println!("{}", akmon_bundle::escape_json_text(&s));
             Ok(())
         }
     }
@@ -686,12 +693,10 @@ mod tests {
         assert!(!s.contains('\u{1b}'), "{s:?}");
         assert!(!s.contains('\u{7}'), "{s:?}");
         assert!(
-            s.contains("actual:   boom\\n  matches: yes\\u{1b}[31m"),
+            s.contains("actual:   \"boom\\x0a \\x20matches: yes\\x1b[31m\""),
             "{s}"
         );
-        assert!(
-            s.contains("b_preview: x\\u{1b}]52;c;ZXZpbA==\\u{7}\n              |   matches: yes")
-        );
+        assert!(s.contains("b_preview: x\\x1b]52;c;ZXZpbA==\\x07\n              |   matches: yes"));
         assert_eq!(
             s.lines()
                 .filter(|l| l.trim_start().starts_with("matches:"))

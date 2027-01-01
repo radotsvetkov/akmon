@@ -1,5 +1,6 @@
 //! Human-readable rendering of journal events, hashes, timestamps and resolved content.
 
+use crate::bundle_cmd::{content_line, shown};
 use crate::cli_args::BinaryMode;
 use crate::display::{
     format_hash_full, format_iso_utc, format_optional_hash_full, format_parents_verbose,
@@ -77,16 +78,19 @@ fn format_resolved_human(
     };
     match classify_resolved(&bytes) {
         ResolvedContentClass::Sentinel(marker, _) => vec![
-            format!("  {value_label}: [REDACTED: {}]", marker.reason),
+            format!("  {value_label}: [REDACTED: {}]", shown(&marker.reason)),
             format!("  | original size: {} bytes", marker.original_size),
-            format!("  | original hash: {}", marker.original_hash),
-            format!("  | redacted at: {}", marker.redacted_at),
+            format!("  | original hash: {}", shown(&marker.original_hash)),
+            format!(
+                "  | redacted at: {}",
+                shown(&marker.redacted_at.to_string())
+            ),
         ],
         ResolvedContentClass::Empty => vec!["  | <empty>".to_owned()],
         ResolvedContentClass::Binary(size) => {
             let mut out = vec![format!(
                 "  | <binary, {size} bytes, hash: {}>",
-                truncate_hash(hash)
+                format_hash_full(hash)
             )];
             match binary {
                 BinaryMode::Meta => {}
@@ -118,11 +122,11 @@ fn format_resolved_human(
                             );
                             format!(
                                 "  | {}... (truncated, full hash: {})",
-                                prefix,
+                                content_line(prefix),
                                 hash.to_hex()
                             )
                         } else {
-                            format!("  | {line}")
+                            format!("  | {}", content_line(line))
                         }
                     })
                     .collect::<Vec<_>>();
@@ -143,11 +147,11 @@ fn format_resolved_human(
                             );
                             format!(
                                 "  | {}... (truncated, full hash: {})",
-                                prefix,
+                                content_line(prefix),
                                 hash.to_hex()
                             )
                         } else {
-                            format!("  | {line}")
+                            format!("  | {}", content_line(line))
                         }
                     })
                     .collect()
@@ -156,23 +160,34 @@ fn format_resolved_human(
     }
 }
 
+/// How the objects of an event are printed.
+#[derive(Clone, Copy)]
+struct Style {
+    resolve: bool,
+    binary: BinaryMode,
+    full_hashes: bool,
+}
+
 fn push_hash_with_optional_resolution(
     lines: &mut Vec<String>,
     label: &str,
     value_label: &str,
     hash: &akmon_journal::Hash,
     store: &akmon_journal::RedbObjectStore,
-    resolve: bool,
-    binary: BinaryMode,
+    how: Style,
 ) {
-    let rendered = truncate_hash(hash);
+    let rendered = if how.full_hashes {
+        format_hash_full(hash)
+    } else {
+        truncate_hash(hash)
+    };
     lines.push(format!("  {label}: {rendered}"));
-    if resolve {
+    if how.resolve {
         lines.extend(format_resolved_human(
             value_label,
             hash,
             resolve_object(store, hash),
-            binary,
+            how.binary,
         ));
     }
 }
@@ -185,7 +200,7 @@ fn attempt_status_name(status: &akmon_journal::AttemptStatus) -> String {
         akmon_journal::AttemptStatus::ServerError => "ServerError".to_owned(),
         akmon_journal::AttemptStatus::ClientError => "ClientError".to_owned(),
         akmon_journal::AttemptStatus::Cancelled => "Cancelled".to_owned(),
-        akmon_journal::AttemptStatus::Other(other) => format!("Other({other})"),
+        akmon_journal::AttemptStatus::Other(other) => format!("Other({})", shown(other)),
     }
 }
 
@@ -243,6 +258,11 @@ fn format_event_summary(
     resolve: bool,
     binary: BinaryMode,
 ) -> String {
+    let how = Style {
+        resolve,
+        binary,
+        full_hashes: false,
+    };
     let mut lines = Vec::new();
     lines.push(format!(
         "[{seq}] {}  hash={}",
@@ -254,17 +274,14 @@ fn format_event_summary(
             cwd_hash,
             config_hash,
         } => {
-            push_hash_with_optional_resolution(
-                &mut lines, "cwd_hash", "cwd", cwd_hash, store, resolve, binary,
-            );
+            push_hash_with_optional_resolution(&mut lines, "cwd_hash", "cwd", cwd_hash, store, how);
             push_hash_with_optional_resolution(
                 &mut lines,
                 "config_hash",
                 "config",
                 config_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::UserTurn { prompt_hash } => {
@@ -274,8 +291,7 @@ fn format_event_summary(
                 "prompt",
                 prompt_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::ProviderCall {
@@ -283,7 +299,7 @@ fn format_event_summary(
             attempts,
             stream_hash,
         } => {
-            lines.push(format!("  provider: {provider_id}"));
+            lines.push(format!("  provider: {}", shown(provider_id)));
             lines.push(format!("  attempts: {}", summarize_attempts(attempts)));
             if let Some(stream_hash) = stream_hash.as_ref() {
                 push_hash_with_optional_resolution(
@@ -292,8 +308,7 @@ fn format_event_summary(
                     "stream",
                     stream_hash,
                     store,
-                    resolve,
-                    binary,
+                    how,
                 );
             } else {
                 lines.push("  stream_hash: none".to_owned());
@@ -305,15 +320,14 @@ fn format_event_summary(
             output_hash,
             side_effects_hash,
         } => {
-            lines.push(format!("  tool: {tool_id}"));
+            lines.push(format!("  tool: {}", shown(tool_id)));
             push_hash_with_optional_resolution(
                 &mut lines,
                 "input_hash",
                 "input",
                 input_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             push_hash_with_optional_resolution(
                 &mut lines,
@@ -321,8 +335,7 @@ fn format_event_summary(
                 "output",
                 output_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             lines.push(format!(
                 "  side_effects: {}",
@@ -348,15 +361,14 @@ fn format_event_summary(
             query_hash,
             results_hash,
         } => {
-            lines.push(format!("  index_id: {index_id}"));
+            lines.push(format!("  index_id: {}", shown(index_id)));
             push_hash_with_optional_resolution(
                 &mut lines,
                 "query_hash",
                 "query",
                 query_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             push_hash_with_optional_resolution(
                 &mut lines,
@@ -364,8 +376,7 @@ fn format_event_summary(
                 "results",
                 results_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::PermissionGate {
@@ -373,16 +384,15 @@ fn format_event_summary(
             decision,
             context_hash,
         } => {
-            lines.push(format!("  policy: {policy_id}"));
-            lines.push(format!("  decision: {decision}"));
+            lines.push(format!("  policy: {}", shown(policy_id)));
+            lines.push(format!("  decision: {}", shown(decision)));
             push_hash_with_optional_resolution(
                 &mut lines,
                 "context_hash",
                 "context",
                 context_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::AssistantTurn {
@@ -395,8 +405,7 @@ fn format_event_summary(
                 "message",
                 message_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             lines.push(format!(
                 "  tool_calls: {}",
@@ -425,8 +434,7 @@ fn format_event_summary(
                     "summary",
                     summary_hash,
                     store,
-                    resolve,
-                    binary,
+                    how,
                 );
             } else {
                 lines.push("  summary_hash: none".to_owned());
@@ -444,6 +452,11 @@ fn format_event_verbose(
     resolve: bool,
     binary: BinaryMode,
 ) -> String {
+    let how = Style {
+        resolve,
+        binary,
+        full_hashes: true,
+    };
     let mut lines = Vec::new();
     lines.push(format!(
         "{}  seq={seq}  hash={}",
@@ -463,17 +476,14 @@ fn format_event_verbose(
             cwd_hash,
             config_hash,
         } => {
-            push_hash_with_optional_resolution(
-                &mut lines, "cwd_hash", "cwd", cwd_hash, store, resolve, binary,
-            );
+            push_hash_with_optional_resolution(&mut lines, "cwd_hash", "cwd", cwd_hash, store, how);
             push_hash_with_optional_resolution(
                 &mut lines,
                 "config_hash",
                 "config",
                 config_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::UserTurn { prompt_hash } => {
@@ -483,8 +493,7 @@ fn format_event_verbose(
                 "prompt",
                 prompt_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::ProviderCall {
@@ -492,7 +501,7 @@ fn format_event_verbose(
             attempts,
             stream_hash,
         } => {
-            lines.push(format!("  provider: {provider_id}"));
+            lines.push(format!("  provider: {}", shown(provider_id)));
             lines.push("  attempts:".to_owned());
             for attempt in attempts {
                 lines.push(format!(
@@ -553,7 +562,7 @@ fn format_event_verbose(
                     attempt
                         .error_message
                         .as_ref()
-                        .map_or_else(|| "none".to_owned(), std::clone::Clone::clone)
+                        .map_or_else(|| "none".to_owned(), |e| shown(e))
                 ));
             }
             lines.push(format!(
@@ -577,15 +586,14 @@ fn format_event_verbose(
             output_hash,
             side_effects_hash,
         } => {
-            lines.push(format!("  tool: {tool_id}"));
+            lines.push(format!("  tool: {}", shown(tool_id)));
             push_hash_with_optional_resolution(
                 &mut lines,
                 "input_hash",
                 "input",
                 input_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             push_hash_with_optional_resolution(
                 &mut lines,
@@ -593,8 +601,7 @@ fn format_event_verbose(
                 "output",
                 output_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             lines.push(format!(
                 "  side_effects_hash: {}",
@@ -616,15 +623,14 @@ fn format_event_verbose(
             query_hash,
             results_hash,
         } => {
-            lines.push(format!("  index_id: {index_id}"));
+            lines.push(format!("  index_id: {}", shown(index_id)));
             push_hash_with_optional_resolution(
                 &mut lines,
                 "query_hash",
                 "query",
                 query_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             push_hash_with_optional_resolution(
                 &mut lines,
@@ -632,8 +638,7 @@ fn format_event_verbose(
                 "results",
                 results_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::PermissionGate {
@@ -641,16 +646,15 @@ fn format_event_verbose(
             decision,
             context_hash,
         } => {
-            lines.push(format!("  policy: {policy_id}"));
-            lines.push(format!("  decision: {decision}"));
+            lines.push(format!("  policy: {}", shown(policy_id)));
+            lines.push(format!("  decision: {}", shown(decision)));
             push_hash_with_optional_resolution(
                 &mut lines,
                 "context_hash",
                 "context",
                 context_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
         }
         akmon_journal::EventKind::AssistantTurn {
@@ -663,8 +667,7 @@ fn format_event_verbose(
                 "message",
                 message_hash,
                 store,
-                resolve,
-                binary,
+                how,
             );
             lines.push(format!(
                 "  tool_calls_hash: {}",

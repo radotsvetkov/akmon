@@ -13,9 +13,9 @@ use akmon_bundle::{
     BundleContents, BundleError, BundleVerificationReport, DEFAULT_MAX_BUNDLE_DECODED_BYTES,
     DEFAULT_MAX_BUNDLE_EVENTS, DEFAULT_MAX_EVENT_FRAME_LEN, Manifest, ManifestSignature, Producer,
     ReadBundleLimits, ReadBundleOptions, SCHEME_ED25519, SIG_STATEMENT_VERSION, SessionMetadata,
-    WriteBundleOptions, human_lines, key_id, markdown, parse_algorithm, public_key_from_pkcs8,
-    read_bundle, read_bundle_with_limits, sanitize_display, sign_statement, signing_statement,
-    verify_bundle, write_bundle,
+    WriteBundleOptions, escape_json_text, human_lines, key_id, markdown, parse_algorithm,
+    public_key_from_pkcs8, read_bundle, read_bundle_with_limits, sanitize_line, sign_statement,
+    signing_statement, verify_bundle, write_bundle,
 };
 use akmon_journal::{
     AGEF_SPEC_VERSION, Event, EventKind, Hash, HashAlgorithm, JournalDirOwner, ObjectStore,
@@ -461,6 +461,44 @@ pub(crate) fn format_bundle_byte_size(bytes: u64) -> String {
     }
 }
 
+/// A value from a bundle or the command line, as printed next to our own words.
+pub(crate) fn shown(value: &str) -> String {
+    akmon_bundle::plain_or_quoted(value, akmon_bundle::MAX_SHOWN_CHARS)
+}
+
+/// Longest run of blanks printed as it is. A longer one could push text to where the next line of a
+/// terminal begins, so that it looks like our own output.
+const MAX_BLANKS: usize = 16;
+
+/// One line of recorded content, printed after a mark of our own. It stays readable, but it cannot
+/// control the terminal or leave its line.
+pub(crate) fn content_line(line: &str) -> String {
+    let blank = |c: char| c.is_whitespace() || matches!(c, '\u{2800}' | '\u{3164}' | '\u{ffa0}');
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(first) = rest.chars().next() {
+        let end = rest
+            .find(|c| blank(c) != blank(first))
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        if !blank(first) {
+            out.push_str(&sanitize_line(run));
+            continue;
+        }
+        let width: usize = run.chars().map(|c| if c == '\t' { 8 } else { 1 }).sum();
+        let harmless = |c: char| matches!(c, ' ' | '\t' | '\u{a0}' | '\u{3000}');
+        if width <= MAX_BLANKS && run.chars().all(harmless) {
+            out.push_str(run);
+        } else if run.chars().count() > MAX_BLANKS {
+            out.push_str(&format!("[{} blanks]", run.chars().count()));
+        } else {
+            run.chars().for_each(|c| out.extend(c.escape_unicode()));
+        }
+    }
+    out
+}
+
 pub(crate) fn bundle_export_output_display(path: &Path) -> String {
     dunce::canonicalize(path)
         .map(|p| p.display().to_string())
@@ -470,7 +508,7 @@ pub(crate) fn bundle_export_output_display(path: &Path) -> String {
 fn print_bundle_export_json_report(report: &BundleExportReportV1) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(report).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", escape_json_text(&json));
     Ok(())
 }
 
@@ -722,7 +760,7 @@ fn run_bundle_export(
                 if matches!(format, BundleExportFormat::Json) {
                     let _ = print_bundle_export_json_error("journal_not_found", msg);
                 } else {
-                    eprintln!("akmon: bundle export: {}", sanitize_display(&msg));
+                    eprintln!("akmon: bundle export: {}", sanitize_line(&msg));
                 }
                 return ExitCode::from(3);
             }
@@ -758,7 +796,7 @@ fn run_bundle_export(
             if matches!(format, BundleExportFormat::Json) {
                 let _ = print_bundle_export_json_error(category, msg);
             } else {
-                eprintln!("akmon: bundle export: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle export: {}", sanitize_line(&msg));
             }
             return ExitCode::from(code);
         }
@@ -769,7 +807,7 @@ fn run_bundle_export(
         if matches!(format, BundleExportFormat::Json) {
             let _ = print_bundle_export_json_error(category, msg);
         } else {
-            eprintln!("akmon: bundle export: {}", sanitize_display(&msg));
+            eprintln!("akmon: bundle export: {}", sanitize_line(&msg));
         }
         return ExitCode::from(code);
     }
@@ -781,7 +819,7 @@ fn run_bundle_export(
             if matches!(format, BundleExportFormat::Json) {
                 let _ = print_bundle_export_json_error("io_error", msg.clone());
             } else {
-                eprintln!("akmon: bundle export: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle export: {}", sanitize_line(&msg));
             }
             return ExitCode::from(3);
         }
@@ -831,14 +869,14 @@ fn print_bundle_import_infra_json_error(
 fn print_bundle_verify_json_report(report: &BundleVerifyReportV1) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(report).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", escape_json_text(&json));
     Ok(())
 }
 
 fn print_bundle_import_json_report(report: &BundleImportReportV1) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(report).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", escape_json_text(&json));
     Ok(())
 }
 
@@ -897,7 +935,7 @@ fn run_bundle_verify(
         if format == BundleVerifyFormat::Json {
             let _ = print_bundle_import_infra_json_error(category, msg, None);
         } else {
-            eprintln!("akmon: {label}: {}", sanitize_display(&msg));
+            eprintln!("akmon: {label}: {}", sanitize_line(&msg));
         }
         ExitCode::from(code)
     };
@@ -1059,7 +1097,7 @@ fn run_bundle_import(
                         None,
                     );
                 } else {
-                    eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                    eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
                 }
                 return ExitCode::from(3);
             }
@@ -1072,7 +1110,7 @@ fn run_bundle_import(
             if matches!(format, BundleImportFormat::Json) {
                 let _ = print_bundle_import_infra_json_error(category, msg, None);
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(code);
         }
@@ -1092,7 +1130,7 @@ fn run_bundle_import(
             if matches!(format, BundleImportFormat::Json) {
                 let _ = print_bundle_import_infra_json_error(category, msg.clone(), None);
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(code);
         }
@@ -1109,7 +1147,7 @@ fn run_bundle_import(
                     None,
                 );
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(1);
         }
@@ -1127,7 +1165,7 @@ fn run_bundle_import(
                     Some(target_session_id),
                 );
             } else {
-                eprintln!("akmon: bundle import: error: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: error: {}", sanitize_line(&msg));
                 if rename_to.is_none() {
                     eprintln!(
                         "akmon: bundle import: hint: use --rename-to <NEW_UUID> to import as a different session"
@@ -1150,7 +1188,7 @@ fn run_bundle_import(
                     None,
                 );
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(3);
         }
@@ -1164,7 +1202,7 @@ fn run_bundle_import(
     let Ok(algorithm) = parse_algorithm(&contents.manifest.hash_algorithm) else {
         let msg = format!(
             "unsupported hash algorithm in manifest: {}",
-            sanitize_display(&contents.manifest.hash_algorithm)
+            shown(&contents.manifest.hash_algorithm)
         );
         if matches!(format, BundleImportFormat::Json) {
             let _ = print_bundle_import_infra_json_error(
@@ -1173,7 +1211,7 @@ fn run_bundle_import(
                 None,
             );
         } else {
-            eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+            eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
         }
         return ExitCode::from(1);
     };
@@ -1185,7 +1223,7 @@ fn run_bundle_import(
                 let _ =
                     print_bundle_import_infra_json_error("verification_error", msg.clone(), None);
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(1);
         }
@@ -1206,7 +1244,7 @@ fn run_bundle_import(
                     None,
                 );
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(2);
         }
@@ -1223,7 +1261,7 @@ fn run_bundle_import(
                     None,
                 );
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(3);
         }
@@ -1248,7 +1286,7 @@ fn run_bundle_import(
                                 None,
                             );
                         } else {
-                            eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                            eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
                         }
                         return ExitCode::from(3);
                     }
@@ -1261,7 +1299,7 @@ fn run_bundle_import(
                                 None,
                             );
                         } else {
-                            eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                            eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
                         }
                         return ExitCode::from(3);
                     }
@@ -1278,7 +1316,7 @@ fn run_bundle_import(
                             None,
                         );
                     } else {
-                        eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                        eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
                     }
                     return ExitCode::from(3);
                 }
@@ -1294,7 +1332,7 @@ fn run_bundle_import(
                             None,
                         );
                     } else {
-                        eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                        eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
                     }
                     return ExitCode::from(3);
                 }
@@ -1309,7 +1347,7 @@ fn run_bundle_import(
                         None,
                     );
                 } else {
-                    eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                    eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
                 }
                 return ExitCode::from(3);
             }
@@ -1327,7 +1365,7 @@ fn run_bundle_import(
                 let _ =
                     print_bundle_import_infra_json_error("session_open_failed", msg.clone(), None);
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(3);
         }
@@ -1337,7 +1375,7 @@ fn run_bundle_import(
         if matches!(format, BundleImportFormat::Json) {
             let _ = print_bundle_import_infra_json_error("import_failed", msg.clone(), None);
         } else {
-            eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+            eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
         }
         return ExitCode::from(3);
     }
@@ -1355,7 +1393,7 @@ fn run_bundle_import(
                     Some(target_session_id),
                 );
             } else {
-                eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+                eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
             }
             return ExitCode::from(3);
         }
@@ -1371,7 +1409,7 @@ fn run_bundle_import(
                 Some(target_session_id),
             );
         } else {
-            eprintln!("akmon: bundle import: {}", sanitize_display(&msg));
+            eprintln!("akmon: bundle import: {}", sanitize_line(&msg));
         }
         return ExitCode::from(3);
     }
@@ -1396,11 +1434,8 @@ fn run_bundle_import(
             }
         }
         BundleImportFormat::Human => {
-            eprintln!("imported bundle: {}", report.bundle_path);
-            eprintln!(
-                "  original session: {}",
-                sanitize_display(&report.original_session_id)
-            );
+            eprintln!("imported bundle: {}", sanitize_line(&report.bundle_path));
+            eprintln!("  original session: {}", shown(&report.original_session_id));
             if report.original_session_id == report.imported_session_id {
                 eprintln!(
                     "  imported as: {} (same as original)",
@@ -1505,7 +1540,7 @@ fn run_bundle_sign(
         if json {
             let _ = print_bundle_import_infra_json_error(category, msg, None);
         } else {
-            eprintln!("akmon: bundle sign: {}", sanitize_display(&msg));
+            eprintln!("akmon: bundle sign: {}", sanitize_line(&msg));
         }
         ExitCode::from(code)
     };
@@ -1549,7 +1584,7 @@ fn run_bundle_sign(
                 signature_count,
             };
             match serde_json::to_string_pretty(&report) {
-                Ok(s) => println!("{s}"),
+                Ok(s) => println!("{}", escape_json_text(&s)),
                 Err(err) => {
                     return fail(
                         "io_error",
@@ -1562,16 +1597,16 @@ fn run_bundle_sign(
         BundleImportFormat::Human => {
             let disp = bundle_export_output_display(out_path.as_path());
             eprintln!("signed bundle: {disp}");
-            eprintln!(
-                "  session_id: {}",
-                sanitize_display(&contents.manifest.session.id)
-            );
+            eprintln!("  session_id: {}", shown(&contents.manifest.session.id));
             eprintln!("  scheme: {SCHEME_ED25519}");
             eprintln!("  key_id: {kid}");
             eprintln!("  public key (hex): {public_key_hex}");
             eprintln!("  signatures: {signature_count}");
             eprintln!("  to verify, distribute the public key (hex above) and run:");
-            eprintln!("    agef-verify {disp} --verify-key <file-containing-the-public-key-hex>");
+            eprintln!(
+                "    agef-verify {} --verify-key <file-containing-the-public-key-hex>",
+                crate::otel_cmd::shell_quote(&disp)
+            );
         }
     }
     ExitCode::SUCCESS
@@ -1626,5 +1661,27 @@ pub fn run_bundle(args: &BundleArgs) -> ExitCode {
         BundleCommands::Keygen(keygen_args) => crate::bundle_keygen::run_bundle_keygen(keygen_args),
         BundleCommands::Attest(attest_args) => crate::bundle_attest::run_bundle_attest(attest_args),
         BundleCommands::Timestamp(args) => crate::bundle_timestamp::run_bundle_timestamp(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_line;
+
+    #[test]
+    fn recorded_content_stays_readable_and_on_its_line() {
+        for plain in [
+            r#"    let x = "a\b"; // indented"#,
+            "\tfn main() {}",
+            "价格\u{3000}12",
+        ] {
+            assert_eq!(content_line(plain), plain);
+        }
+        assert_eq!(
+            content_line(&format!("a{}verdict: PASSED", " ".repeat(200))),
+            "a[200 blanks]verdict: PASSED"
+        );
+        let odd = content_line("a\u{1b}[2J\rb\u{2800}c\u{202e}d\n");
+        assert!(odd.is_ascii() && !odd.contains(char::is_control), "{odd:?}");
     }
 }

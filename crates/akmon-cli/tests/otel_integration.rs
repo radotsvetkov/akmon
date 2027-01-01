@@ -578,3 +578,52 @@ fn t_otel_import_prints_session_id_and_next_command() {
         Some(4)
     );
 }
+
+/// Text of a refused trace reaches the terminal only escaped and quoted.
+#[test]
+fn t_otel_import_errors_cannot_control_the_terminal() {
+    let dir = tempdir().expect("tempdir");
+    let journal = dir.path().join("journal").display().to_string();
+    let hostile = "\\u001b[2J\\u001b]0;x\\u0007\\u202e' imported";
+    let bad_span = FIXTURE_B
+        .replace("1a2b3c4d5e6f7081", hostile)
+        .replace("1748000001800000000", "0");
+    let bad_event = FIXTURE_UNKNOWN_LEGACY.replace("developer", hostile);
+    let two_sessions = FIXTURE_A.replace(
+        "\"endTimeUnixNano\":\"1748000001800000000\",\"attributes\":[",
+        &format!(
+            "\"endTimeUnixNano\":\"1748000001800000000\",\"attributes\":[{{\"key\":\"gen_ai.conversation.id\",\"value\":{{\"stringValue\":\"{hostile}\"}}}},"
+        ),
+    );
+    for (name, content) in [
+        ("span.json", &bad_span),
+        ("event.json", &bad_event),
+        ("sessions.json", &two_sessions),
+    ] {
+        let trace = write_fixture(dir.path(), name, content);
+        for format in ["human", "json"] {
+            let out = akmon()
+                .args([
+                    "otel",
+                    "import",
+                    &trace,
+                    "--journal",
+                    &journal,
+                    "--format",
+                    format,
+                ])
+                .output()
+                .expect("run otel import");
+            assert_eq!(out.status.code(), Some(2), "{name}: {out:?}");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(text.contains("imported"), "{name}: {text}");
+            for c in ['\u{1b}', '\u{7}', '\u{202e}'] {
+                assert!(!text.contains(c), "{name} {format}: {text:?}");
+            }
+        }
+    }
+}

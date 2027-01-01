@@ -211,6 +211,12 @@ fn describe_skipped(skipped: &SkippedOperation) -> String {
         spans,
         with_content,
     } = skipped;
+    // The importer's own name for spans without an operation name.
+    let operation = if operation == "(none)" {
+        operation.clone()
+    } else {
+        crate::error::shown(operation)
+    };
     if *with_content > 0 {
         format!("{operation} x{spans} ({with_content} with content that was not imported)")
     } else {

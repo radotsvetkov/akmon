@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use akmon_bundle::sanitize_display;
+use crate::bundle_cmd::shown;
+use akmon_bundle::{escape_json_text, sanitize_line};
 use akmon_journal::{
     HashAlgorithm, JournalDirOwner, RedbSessionGraph, open_or_create_journal_store,
 };
@@ -330,7 +331,7 @@ pub(crate) fn import_trace_into_journal(
     })?;
     let report = plan.emit(store.as_ref(), &mut graph)?;
     for notice in report.notices() {
-        eprintln!("akmon: warning: {}", sanitize_display(&notice));
+        eprintln!("akmon: warning: {}", sanitize_line(&notice));
     }
     Ok(OtelImportOutcome {
         report,
@@ -371,7 +372,7 @@ fn next_command(session_id: &str, journal_path: &str) -> String {
 fn print_json<T: Serialize>(value: &T) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(value).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", escape_json_text(&json));
     Ok(())
 }
 
@@ -386,7 +387,7 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
                 category: failure.category.to_owned(),
             });
         } else {
-            eprintln!("akmon: otel import: {}", failure.message);
+            eprintln!("akmon: otel import: {}", sanitize_line(&failure.message));
         }
         ExitCode::from(failure.exit_code)
     };
@@ -516,7 +517,7 @@ fn run_otel_import(args: &OtelImportArgs) -> ExitCode {
     }
     eprintln!(
         "  semconv: source {} ({}), importer supports {}",
-        sanitize_display(&report.source_semconv),
+        shown(&report.source_semconv),
         report.source_form,
         report.semconv_version
     );

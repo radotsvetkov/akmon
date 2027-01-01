@@ -283,8 +283,9 @@ pub(crate) fn parse_and_normalize(trace_json: &[u8]) -> Result<ParsedTrace, Otel
         documents += 1;
         let document = document.map_err(|err| {
             OtelImportError::Parse(format!(
-                "document {documents}: {err} (expected OTLP/JSON: one document, or JSON Lines \
-                 with one complete document per line)"
+                "document {documents}: {} (expected OTLP/JSON: one document, or JSON Lines \
+                 with one complete document per line)",
+                bounded(&err.to_string())
             ))
         })?;
         for resource_spans in document.resource_spans {
@@ -309,6 +310,15 @@ pub(crate) fn parse_and_normalize(trace_json: &[u8]) -> Result<ParsedTrace, Otel
         return Err(OtelImportError::Parse("the input is empty".to_owned()));
     }
     Ok(ParsedTrace { spans, logs })
+}
+
+/// A parser error, which can quote a value of any length.
+fn bounded(err: &str) -> String {
+    const MAX: usize = 300;
+    if err.chars().count() <= MAX {
+        return err.to_owned();
+    }
+    format!("{:?}...", err.chars().take(MAX).collect::<String>())
 }
 
 /// A schema URL, when the producer declared a non-blank one.

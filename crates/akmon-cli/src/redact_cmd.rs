@@ -172,7 +172,10 @@ pub(crate) fn run_redact(
             emit_redact_error(
                 format,
                 "invalid_object_hash",
-                format!("invalid --object hash '{bad}'"),
+                format!(
+                    "invalid --object hash {}: the full hash is needed, as 64 hexadecimal characters; `akmon inspect {session_id} --verbose` prints it",
+                    bundle_cmd::shown(&bad)
+                ),
                 Some(bad),
                 None,
             );
@@ -714,7 +717,7 @@ fn rewrite_event_kind_hashes(
 fn print_redact_json_report(report: &RedactReportV1) -> std::io::Result<()> {
     let json =
         serde_json::to_string_pretty(report).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{json}");
+    println!("{}", akmon_bundle::escape_json_text(&json));
     Ok(())
 }
 
@@ -726,7 +729,7 @@ fn emit_redact_error(
     missing_object_hash: Option<String>,
 ) {
     match format {
-        RedactFormat::Human => eprintln!("akmon: redact: {error}"),
+        RedactFormat::Human => eprintln!("akmon: redact: {}", akmon_bundle::sanitize_line(&error)),
         RedactFormat::Json => {
             let body = RedactError {
                 akmon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -736,7 +739,7 @@ fn emit_redact_error(
                 missing_object_hash,
             };
             match serde_json::to_string_pretty(&body) {
-                Ok(json) => println!("{json}"),
+                Ok(json) => println!("{}", akmon_bundle::escape_json_text(&json)),
                 Err(err) => eprintln!("akmon: redact: failed to render JSON error output: {err}"),
             }
         }

@@ -9,7 +9,7 @@ use akmon_bundle::report::ToolErrorV1;
 use akmon_bundle::timestamp::{TimestampContext, TimestampReport, verify_timestamps};
 use akmon_bundle::{
     MAX_TOKEN_BYTES, Manifest, ManifestTimestamp, SignatureVerificationReport, TimestampRequest,
-    TimestampTarget, TsaTrust, check_new_token, sanitize_bounded, sanitize_display,
+    TimestampTarget, TsaTrust, check_new_token, escape_json_text, plain_or_quoted, sanitize_line,
     token_from_response,
 };
 use clap::{ArgGroup, Args, ValueEnum};
@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use crate::bundle_cmd::{
     BundleImportFormat, bundle_export_output_display, read_bundle_verified_for_signing,
-    replace_bundle_file,
+    replace_bundle_file, shown,
 };
 use crate::otel_cmd::shell_quote;
 use crate::tsa_client::{parse_tsa_url, request_token};
@@ -193,12 +193,12 @@ fn resolve_target(
                 "the bundle is unsigned; sign it first, or use --target head-statement".to_owned(),
             );
         }
-        (Some(wanted), _) => return usage(format!("no signature has key_id {wanted}")),
+        (Some(wanted), _) => return usage(format!("no signature has key_id {}", shown(wanted))),
         (None, several) => {
             let shown: Vec<String> = several
                 .iter()
                 .take(5)
-                .map(|id| sanitize_bounded(id, 80))
+                .map(|id| plain_or_quoted(id, 80))
                 .collect();
             return usage(format!(
                 "{} keys signed this bundle; choose one with --key-id ({})",
@@ -360,7 +360,7 @@ fn print_human(args: &BundleTimestampArgs, report: &BundleTimestampReportV1) {
             shell_quote(query)
         );
         let target = match &report.key_id {
-            Some(key_id) => format!("--key-id {}", sanitize_display(key_id)),
+            Some(key_id) => format!("--key-id {}", shell_quote(&sanitize_line(key_id))),
             None => "--target head-statement".to_owned(),
         };
         eprintln!("  then store the answer:");
@@ -370,12 +370,12 @@ fn print_human(args: &BundleTimestampArgs, report: &BundleTimestampReportV1) {
         return;
     }
     eprintln!("timestamped bundle: {}", report.bundle_path);
-    eprintln!("  session_id: {}", sanitize_display(&report.session_id));
+    eprintln!("  session_id: {}", shown(&report.session_id));
     eprintln!(
         "  stamped: {}",
         report.key_id.as_ref().map_or_else(
             || "session head".to_owned(),
-            |id| format!("signature by key_id={}", sanitize_display(id))
+            |id| format!("signature by key_id={}", shown(id))
         )
     );
     let time = report.gen_time.as_deref().unwrap_or_default();
@@ -405,7 +405,7 @@ pub(crate) fn run_bundle_timestamp(args: &BundleTimestampArgs) -> ExitCode {
                     3,
                 )
             })?;
-            println!("{text}");
+            println!("{}", escape_json_text(&text));
         } else {
             print_human(args, &report);
         }
@@ -417,7 +417,7 @@ pub(crate) fn run_bundle_timestamp(args: &BundleTimestampArgs) -> ExitCode {
             if json {
                 ToolErrorV1::new("akmon", &category, message).print_json();
             } else {
-                eprintln!("akmon: bundle timestamp: {}", sanitize_display(&message));
+                eprintln!("akmon: bundle timestamp: {}", sanitize_line(&message));
             }
             ExitCode::from(code)
         }

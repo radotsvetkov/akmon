@@ -14,7 +14,7 @@ Teams generating sanitized derivative bundles for external review without exposi
 ## Prerequisites
 
 - Source session UUID.
-- Object hashes to redact (find them with `akmon inspect <session-id> --resolve`).
+- Object hashes to redact (find them with `akmon inspect <session-id> --verbose --resolve`; the full 64 characters are needed).
 - Your signing key, because the derivative has to be signed again.
 - Writable destination path for `--output`.
 
@@ -113,7 +113,7 @@ Redacted objects are replaced by canonical-CBOR sentinel objects with this paylo
 ## Troubleshooting
 
 - If output path exists, choose a new `--output` target.
-- If `--object` is rejected, confirm lowercase hex hash and that it is referenced in source session.
+- If `--object` is rejected, check that it is the full 64-character hash and that the session references it. `akmon inspect <session-id> --verbose` prints full hashes; without `--verbose` they are shortened.
 - Redaction does not verify source integrity automatically; run `akmon verify <session-id>` first when required.
 
 ## See also
