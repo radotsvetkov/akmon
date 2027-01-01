@@ -90,13 +90,10 @@ pub(crate) fn run_inspect(
     let handle = match open_journal_read_only(journal_dir.as_path(), session_id) {
         Ok(h) => h,
         Err(err) => {
-            let msg = format!(
-                "cannot open journal {} for session {}: {err}",
-                journal_dir.display(),
-                session_id
-            );
+            let cause = err.to_string();
+            let msg = journal_errors::describe_open_failure(&journal_dir, session_id, &cause);
             if matches!(format, InspectFormat::Json) {
-                let _ = print_inspect_json_error(inspect_error_category(&msg), msg);
+                let _ = print_inspect_json_error(inspect_error_category(&cause), msg);
             } else {
                 eprintln!("akmon: inspect: {msg}");
             }

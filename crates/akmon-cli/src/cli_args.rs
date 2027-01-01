@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use crate::{
@@ -249,7 +250,7 @@ pub(crate) struct Cli {
     /// Model id for the planning phase when using `--architect`. Overrides `[architect] planner_model` in `~/.akmon/config.toml`; default `llama3.2`.
     #[arg(help_heading = AGENT_OPTIONS, long = "planner-model", value_name = "MODEL", global = true)]
     pub(crate) planner_model: Option<String>,
-    /// Resume the last session for this project directory (uses `~/.akmon/last_session.json`).
+    /// Continue the last conversation of this project directory in a new session (uses `~/.akmon/last_session.json`).
     #[arg(
         help_heading = AGENT_OPTIONS,
         short = 'c',
@@ -258,7 +259,7 @@ pub(crate) struct Cli {
         conflicts_with = "resume_session"
     )]
     pub(crate) continue_last: bool,
-    /// Resume a specific session id (full UUID or unique `*.json` prefix under `~/.akmon/sessions/`).
+    /// Continue the conversation of a specific session in a new session (full UUID or unique `*.json` prefix under `~/.akmon/sessions/`).
     #[arg(
         help_heading = AGENT_OPTIONS,
         short = 's',
@@ -306,12 +307,45 @@ pub(crate) fn cli_command() -> clap::Command {
     command
 }
 
+/// Parses a session id and says what to do when a bundle or other file is given instead.
+fn parse_session_id(value: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(value).map_err(|_| {
+        if std::path::Path::new(value).is_file() {
+            format!(
+                "this is a file, not a session id; to check a bundle: akmon bundle verify {value}"
+            )
+        } else {
+            "expected a session id such as 550e8400-e29b-41d4-a716-446655440000".to_owned()
+        }
+    })
+}
+
+/// Whether `error` reports that the private signing key (`--key`) was not given.
+fn is_missing_signing_key(error: &clap::Error) -> bool {
+    error.kind() == ErrorKind::MissingRequiredArgument
+        && matches!(
+            error.get(ContextKind::InvalidArg),
+            Some(ContextValue::Strings(args)) if args.iter().any(|a| a.starts_with("--key "))
+        )
+}
+
 impl Cli {
     /// Parses the process arguments with [`cli_command`]; prints help or a usage error and exits
     /// like [`clap::Parser::parse`].
     pub(crate) fn from_process_args() -> Self {
         let mut command = cli_command();
-        let matches = command.get_matches_mut();
+        let matches = command
+            .try_get_matches_from_mut(std::env::args_os())
+            .unwrap_or_else(|e| {
+                if !is_missing_signing_key(&e) {
+                    e.exit();
+                }
+                let _ = e.print();
+                eprintln!(
+                    "\nTo create a signing key: akmon bundle keygen --out signer.pk8 --public-out signer.pub"
+                );
+                std::process::exit(e.exit_code());
+            });
         Self::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command).exit())
     }
 }
@@ -386,7 +420,8 @@ Exit codes:\n\
   3 — I/O or environment error"
     )]
     Verify {
-        /// Session UUID assigned at AgentSession construction.
+        /// Session id (UUID), as printed by an agent run, `akmon seal` or `akmon otel import`.
+        #[arg(value_parser = parse_session_id)]
         session_id: uuid::Uuid,
         /// Path to the journal directory. Defaults to per-user journal location ($XDG_STATE_HOME/akmon/journal).
         #[arg(long)]
@@ -420,7 +455,8 @@ Exit codes:\n\
   3 — I/O or environment error (journal/session not found)"
     )]
     Inspect {
-        /// Session UUID assigned at AgentSession construction.
+        /// Session id (UUID), as printed by an agent run, `akmon seal` or `akmon otel import`.
+        #[arg(value_parser = parse_session_id)]
         session_id: uuid::Uuid,
         /// Path to the journal directory. Defaults to per-user journal location ($XDG_STATE_HOME/akmon/journal).
         #[arg(long)]
@@ -492,6 +528,7 @@ Exit codes:\n\
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ReplayArgs {
     /// Source session id (UUID).
+    #[arg(value_parser = parse_session_id)]
     pub(crate) session_id: uuid::Uuid,
     /// Source journal directory.
     ///

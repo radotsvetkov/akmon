@@ -1,5 +1,6 @@
 //! `akmon chat`: launch configuration for the interactive terminal UI.
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -16,8 +17,15 @@ use crate::cli_args::Cli;
 use crate::project_root::load_akmon_md;
 use crate::session_transcript;
 
+const NEEDS_TERMINAL: &str = "the interactive agent needs a terminal. Run one task without it: \
+akmon --task \"...\". Create signed evidence from a trace: akmon seal --help";
+
 /// Opens the interactive terminal UI (`akmon` or `akmon chat`) and returns the exit code.
 pub(crate) async fn run_chat(cli: &Cli, project_root: &Path, has_git_root: bool) -> ExitCode {
+    if !std::io::stdout().is_terminal() {
+        eprintln!("akmon: {NEEDS_TERMINAL}");
+        return ExitCode::from(1);
+    }
     seed_project_dot_akmon_if_applicable(project_root, has_git_root);
     let global = load_user_global_config();
     let azure_ver = if cli.azure_api_version.is_empty() {
@@ -113,6 +121,9 @@ pub(crate) async fn run_chat(cli: &Cli, project_root: &Path, has_git_root: bool)
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("akmon: TUI error: {e}");
+            if !std::io::stdin().is_terminal() {
+                eprintln!("akmon: {NEEDS_TERMINAL}");
+            }
             ExitCode::from(1)
         }
     }

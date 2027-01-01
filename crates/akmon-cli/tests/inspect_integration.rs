@@ -1271,7 +1271,7 @@ fn t_inspect_fails_for_missing_session() {
     let out = run_inspect(tmp.path(), missing);
     assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("cannot open journal"));
+    assert!(stderr.contains("not found in journal"));
 }
 
 #[test]

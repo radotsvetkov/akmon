@@ -253,13 +253,10 @@ pub(crate) fn run_verify(
     let handle = match open_journal_read_only(journal_dir.as_path(), session_id) {
         Ok(h) => h,
         Err(err) => {
-            let msg = format!(
-                "cannot open journal {} for session {}: {err}",
-                journal_dir.display(),
-                session_id
-            );
+            let cause = err.to_string();
+            let msg = journal_errors::describe_open_failure(&journal_dir, session_id, &cause);
             if matches!(format, VerifyFormat::Json) {
-                let _ = print_verify_json_error(verify_error_category(&msg), msg);
+                let _ = print_verify_json_error(verify_error_category(&cause), msg);
             } else {
                 eprintln!("akmon: verify: {msg}");
             }

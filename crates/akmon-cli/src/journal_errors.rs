@@ -5,6 +5,8 @@
 //! concurrent `akmon --task`), and a lock conflict surfaces as `Database already open. Cannot
 //! acquire lock.`. That is not a missing journal, so it gets its own `journal_locked` category.
 
+use std::path::Path;
+
 /// Stable JSON error category for a journal held open by another process.
 pub(crate) const JOURNAL_LOCKED: &str = "journal_locked";
 
@@ -41,6 +43,33 @@ pub(crate) fn journal_access_category(msg: &str) -> &'static str {
     } else {
         "journal_access"
     }
+}
+
+/// Explains why `session_id` could not be opened in the journal at `dir`; `error` is the cause.
+pub(crate) fn describe_open_failure(dir: &Path, session_id: uuid::Uuid, error: &str) -> String {
+    if is_session_missing(error) {
+        return format!(
+            "session {session_id} not found in journal {}",
+            dir.display()
+        );
+    }
+    let db = akmon_journal::journal_db_path(dir);
+    if !is_journal_locked(error) && !db.exists() {
+        return format!(
+            "cannot open journal {}: {} does not exist (--journal takes the journal directory)",
+            dir.display(),
+            db.display()
+        );
+    }
+    with_journal_lock_hint(format!(
+        "cannot open journal {} for session {session_id}: {error}",
+        dir.display()
+    ))
+}
+
+/// Whether `msg` says that the journal opened but does not hold the session.
+pub(crate) fn is_session_missing(msg: &str) -> bool {
+    msg.contains("session not found")
 }
 
 /// Appends an operator hint to `error` when it is a journal lock conflict.

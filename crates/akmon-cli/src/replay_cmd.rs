@@ -123,12 +123,7 @@ fn classify_replay_journal_lock(
 }
 
 fn render_replay_human_error(error: &akmon_replay::ReplayInfraError) -> String {
-    let sid = error
-        .source_session_id
-        .as_deref()
-        .unwrap_or("unknown source session");
     match error.category.as_str() {
-        "journal_not_found" => format!("akmon replay: source journal not found for session {sid}"),
         "empty_source" => "akmon replay: source session has no events to replay".to_owned(),
         "no_matching_calls" => {
             "akmon replay: source session has no matching provider/tool calls to replay".to_owned()
@@ -146,7 +141,7 @@ fn render_replay_human_error(error: &akmon_replay::ReplayInfraError) -> String {
             error.missing_object_hash.as_deref().unwrap_or("<unknown>")
         ),
         "unsupported_provider_multiplicity" => {
-            "akmon replay: multi-provider source sessions are not supported in v2.0.0".to_owned()
+            "akmon replay: multi-provider source sessions are not supported".to_owned()
         }
         _ => format!("akmon replay: {}", error.error),
     }
@@ -269,6 +264,37 @@ pub(crate) async fn run_replay(args: ReplayArgs) -> ExitCode {
             };
         }
     };
+    // Checked before the engine, which reports an unreadable journal as a malformed event.
+    if let Err(err) = open_journal_read_only(source_journal_dir.as_path(), args.session_id) {
+        let cause = err.to_string();
+        let category = if journal_errors::is_session_missing(&cause) {
+            "session_not_found"
+        } else {
+            journal_errors::journal_open_category(&cause).unwrap_or("journal_access")
+        };
+        let infra = akmon_replay::ReplayInfraError {
+            akmon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            error: journal_errors::describe_open_failure(
+                &source_journal_dir,
+                args.session_id,
+                &cause,
+            ),
+            category: category.to_owned(),
+            source_session_id: Some(args.session_id.to_string()),
+            missing_provider_id: None,
+            missing_tool_id: None,
+            missing_object_hash: None,
+        };
+        match format {
+            ReplayFormat::Json => {
+                if let Err(render_err) = print_replay_json_error(&infra) {
+                    eprintln!("akmon replay: failed to render JSON output: {render_err}");
+                }
+            }
+            ReplayFormat::Human => eprintln!("{}", render_replay_human_error(&infra)),
+        }
+        return ExitCode::from(3);
+    }
     // F2: imported OTEL sessions are evidence records, not replayable executions. Refuse before
     // entering the replay engine (which would otherwise error or silently mislead). Exit 2 (usage).
     if session_is_otel_import(source_journal_dir.as_path(), args.session_id) {
