@@ -170,30 +170,35 @@ impl Tool for MemoryWriteTool {
                 message: "could not resolve home directory".into(),
             };
         };
-        let memory_root = home.join(MEMORY_DIR);
-        let filename = memory_file_name(&input.memory_type, &input.title);
-        let path = memory_root.join(ctx.project_hash()).join(&filename);
-        // The declared permission names only the directory; rules may be narrower.
-        if ctx.policy_denies_write(&path) {
-            return ToolOutput::Error {
-                code: ToolErrorCode::PermissionDenied,
-                message: format!("policy denies writing {}", path.display()),
-            };
-        }
+        store(&home, &input, ctx)
+    }
+}
 
-        let md_content = format!(
-            "# {} ({})\n\n{}\n",
-            input.title, input.memory_type, input.content
-        );
-        match save_memory(&memory_root, &path, &md_content) {
-            Ok(()) => ToolOutput::Success {
-                content: format!("Memory saved: {filename}"),
-            },
-            Err(message) => ToolOutput::Error {
-                code: ToolErrorCode::PermissionDenied,
-                message,
-            },
-        }
+/// Checks the exact target below `home` against policy and writes the memory.
+fn store(home: &Path, input: &Input, ctx: &ToolContext) -> ToolOutput {
+    let memory_root = home.join(MEMORY_DIR);
+    let filename = memory_file_name(&input.memory_type, &input.title);
+    let path = memory_root.join(ctx.project_hash()).join(&filename);
+    // The declared permission names only the directory; rules may be narrower.
+    if ctx.policy_denies_write(&path) {
+        return ToolOutput::Error {
+            code: ToolErrorCode::PermissionDenied,
+            message: format!("policy denies writing {}", path.display()),
+        };
+    }
+
+    let md_content = format!(
+        "# {} ({})\n\n{}\n",
+        input.title, input.memory_type, input.content
+    );
+    match save_memory(&memory_root, &path, &md_content) {
+        Ok(()) => ToolOutput::Success {
+            content: format!("Memory saved: {filename}"),
+        },
+        Err(message) => ToolOutput::Error {
+            code: ToolErrorCode::PermissionDenied,
+            message,
+        },
     }
 }
 
@@ -291,8 +296,8 @@ mod tests {
         assert_eq!(memory_write_path(root, &invalid), None);
     }
 
-    #[tokio::test]
-    async fn configured_rules_on_the_target_are_enforced() {
+    #[test]
+    fn configured_rules_on_the_target_are_enforced() {
         let dir = TempDir::new().unwrap();
         let mut policy = akmon_core::PolicyConfig::default();
         policy.filesystem.write.allow = vec!["**".into()];
@@ -303,13 +308,18 @@ mod tests {
                 akmon_core::PolicyEngineMode::Configured(policy),
             )),
         );
-        let args = serde_json::json!({"type": "user", "title": "denied", "content": "c"});
-        let out = MemoryWriteTool.execute(args.clone(), &ctx).await;
+        let home = TempDir::new().unwrap();
+        let input = Input {
+            memory_type: "user".into(),
+            title: "denied".into(),
+            content: "c".into(),
+        };
+        let out = store(home.path(), &input, &ctx);
         assert!(
             matches!(&out, ToolOutput::Error { message, .. } if message.contains("policy denies")),
             "{out:?}"
         );
-        assert!(!memory_write_path(dir.path(), &args).unwrap().exists());
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
