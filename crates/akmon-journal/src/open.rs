@@ -78,6 +78,19 @@ mod tests {
         assert!(!journal_contains_session(tmp.path(), uuid::Uuid::new_v4()).unwrap());
     }
 
+    /// A journal whose only tables are objects and meta (what `create` leaves on a fresh machine)
+    /// contains no sessions; probing it must not fail.
+    #[test]
+    fn contains_session_false_on_newly_created_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sid = uuid::Uuid::new_v4();
+        let store =
+            RedbObjectStore::create(&journal_db_path(tmp.path()), HashAlgorithm::Sha256).unwrap();
+        assert!(!session_head_row_exists(&store, sid).unwrap());
+        drop(store);
+        assert!(!journal_contains_session(tmp.path(), sid).unwrap());
+    }
+
     #[test]
     fn open_read_only_errors_when_database_missing() {
         let tmp = tempfile::tempdir().unwrap();

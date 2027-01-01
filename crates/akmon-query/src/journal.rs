@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use akmon_core::{AgentConfig, AgentError};
 use akmon_journal::{
-    EventKind, HashAlgorithm, JournalError, ObjectStore, RedbObjectStore, RedbSessionGraph,
-    SessionGraph, session_head_row_exists,
+    EventKind, HashAlgorithm, JournalDirOwner, JournalError, ObjectStore, RedbObjectStore,
+    RedbSessionGraph, SessionGraph, open_or_create_journal_store, session_head_row_exists,
 };
 use akmon_models::ModelToolCall;
 use serde::Serialize;
@@ -109,16 +109,19 @@ pub fn open_or_resume_default_journal_handle(
     session_id: Uuid,
     resume: bool,
 ) -> Result<JournalHandle<RedbObjectStore, RedbSessionGraph>, AgentError> {
-    let dir = default_journal_dir()?;
-    std::fs::create_dir_all(&dir).map_err(|e| AgentError::SessionFailed {
-        message: format!("journal mkdir {}: {e}", dir.display()),
-    })?;
-    let db_path = journal_db_path(&dir);
-    let store = if db_path.is_file() {
-        RedbObjectStore::open(db_path.as_path()).map_err(journal_err)?
-    } else {
-        RedbObjectStore::create(db_path.as_path(), HashAlgorithm::Sha256).map_err(journal_err)?
-    };
+    open_or_resume_journal_in(&default_journal_dir()?, session_id, resume)
+}
+
+/// [`open_or_resume_default_journal_handle`] for an explicit Akmon-owned journal directory.
+fn open_or_resume_journal_in(
+    dir: &std::path::Path,
+    session_id: Uuid,
+    resume: bool,
+) -> Result<JournalHandle<RedbObjectStore, RedbSessionGraph>, AgentError> {
+    let store = open_or_create_journal_store(dir, HashAlgorithm::Sha256, JournalDirOwner::Akmon)
+        .map_err(|e| AgentError::SessionFailed {
+            message: format!("journal {}: {e}", dir.display()),
+        })?;
     let store = Arc::new(store);
     let exists = session_head_row_exists(store.as_ref(), session_id).map_err(journal_err)?;
     if resume && exists {
@@ -329,5 +332,49 @@ mod journal_contains_session_tests {
             !journal_contains_session(tmp.path(), sid).expect("probe"),
             "missing journal.redb implies no session rows"
         );
+    }
+
+    /// First run on a machine with no journal: nothing may be pre-created by another command.
+    #[test]
+    fn default_journal_opens_on_a_fresh_machine_and_again_afterwards() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("akmon").join("journal");
+        for resume in [false, true] {
+            let sid = Uuid::new_v4();
+            let handle = open_or_resume_journal_in(&dir, sid, resume).expect("first open");
+            assert!(!handle.resumed);
+            drop(handle);
+            let handle = open_or_resume_journal_in(&dir, sid, true).expect("resume");
+            assert!(handle.resumed);
+        }
+    }
+
+    /// Releases up to 3.0.0 failed after creating the database without session tables.
+    #[test]
+    fn journal_left_half_created_by_an_earlier_release_is_usable() {
+        let tmp = tempdir().unwrap();
+        drop(
+            RedbObjectStore::create(&journal_db_path(tmp.path()), HashAlgorithm::Sha256).unwrap(),
+        );
+        open_or_resume_journal_in(tmp.path(), Uuid::new_v4(), false).expect("open");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_journal_is_owner_only_and_existing_loose_modes_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("akmon").join("journal");
+        drop(open_or_resume_journal_in(&dir, Uuid::new_v4(), false).unwrap());
+        assert_eq!((mode(&dir), mode(&journal_db_path(&dir))), (0o700, 0o600));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            journal_db_path(&dir),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        drop(open_or_resume_journal_in(&dir, Uuid::new_v4(), false).unwrap());
+        assert_eq!((mode(&dir), mode(&journal_db_path(&dir))), (0o700, 0o600));
     }
 }

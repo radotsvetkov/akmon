@@ -777,16 +777,24 @@ fn parse_event_key(bytes: &[u8]) -> Result<(uuid::Uuid, u64)> {
 /// Returns `true` when `session_heads` contains a row for `session_id`.
 ///
 /// This is true for an empty session created via [`RedbSessionGraph::open_new`] (head row stores
-/// `None`) as well as for sessions with persisted events.
+/// `None`) as well as for sessions with persisted events. A journal without a `session_heads` table
+/// (a freshly created database, or one left behind by a run that failed right after creating it)
+/// holds no sessions, so the answer is `false`.
 pub fn session_head_row_exists(store: &RedbObjectStore, session_id: uuid::Uuid) -> Result<bool> {
     let key = session_key_bytes(session_id);
     let read_txn = store
         .database()
         .begin_read()
         .map_err(|err| JournalError::StorageTx(Box::new(err)))?;
-    let heads = read_txn
-        .open_table(SESSION_HEADS_TABLE)
-        .map_err(|err| JournalError::Verification(format!("open session_heads failed: {err}")))?;
+    let heads = match read_txn.open_table(SESSION_HEADS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(err) => {
+            return Err(JournalError::Verification(format!(
+                "open session_heads failed: {err}"
+            )));
+        }
+    };
     let row = heads
         .get(key.as_slice())
         .map_err(|err| JournalError::Verification(format!("read session_heads failed: {err}")))?;

@@ -3,6 +3,7 @@
 use crate::error::{JournalError, Result};
 use crate::hash::{Hash, HashAlgorithm, SHA256_LEN, digest_bytes};
 use crate::journal_meta::JournalMeta;
+use crate::private_fs::precreate_private_file;
 use bytes::Bytes;
 use redb::{Database, ReadableTable, TableDefinition};
 use std::collections::HashMap;
@@ -157,7 +158,10 @@ pub struct RedbObjectStore {
 
 impl RedbObjectStore {
     /// Creates a new journal database at `path` and persists metadata.
+    ///
+    /// On Unix the file is owner-only (mode `0600`) from the moment it exists, whatever the umask.
     pub fn create(path: &Path, algorithm: HashAlgorithm) -> Result<Self> {
+        precreate_private_file(path)?;
         let db = Database::create(path)
             .map_err(|err| JournalError::Verification(format!("redb create failed: {err}")))?;
         let meta = read_meta(&db)?;

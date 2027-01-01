@@ -23,6 +23,7 @@ time.workspace = true
 hex.workspace = true
 bytes.workspace = true
 ciborium.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

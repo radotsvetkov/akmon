@@ -22,6 +22,7 @@ mod journal_meta;
 pub mod object_store;
 pub mod open;
 pub mod prelude;
+pub mod private_fs;
 pub mod session_graph;
 
 /// AGEF specification version this crate implements.
@@ -41,6 +42,7 @@ pub use open::{
     JOURNAL_DB_FILE_NAME, journal_contains_session, journal_db_path, open_journal_read_only,
     same_journal_dir,
 };
+pub use private_fs::{JournalDirOwner, open_or_create_journal_store, prepare_journal_dir};
 #[cfg(any(test, feature = "test-utils"))]
 pub use session_graph::MemorySessionGraph;
 pub use session_graph::{
