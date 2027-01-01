@@ -93,6 +93,7 @@ Import validation aligns with AGEF structural/integrity requirements, including:
 
 ## Troubleshooting
 
+- An imported session can be verified, inspected and sealed, but not replayed: a bundle does not carry the raw stream chunks. Run `akmon replay` on the journal that recorded the session.
 - If import exits `2` for collision, rerun with `--rename-to <NEW_UUID>`.
 - If verify-only exits `1`, inspect JSON `violations` categories.
 - If import exits `3`, check bundle path, journal permissions, and disk availability.

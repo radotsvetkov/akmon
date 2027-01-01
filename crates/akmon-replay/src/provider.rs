@@ -136,6 +136,7 @@ impl<S: ObjectStore> PlaybackProvider<S> {
                     }
                     if let Some(h) = attempt.stream_hash.as_ref() {
                         ensure_present(store.as_ref(), h)?;
+                        ensure_chunks_present(store.as_ref(), h, event.sequence)?;
                     }
                 }
                 calls.push(RecordedProviderCall {
@@ -269,6 +270,46 @@ fn ensure_present<S: ObjectStore>(store: &S, hash: &Hash) -> Result<(), ReplayEr
         Err(err) => Err(ReplayError::StoreReadFailed {
             hash: hash.clone(),
             reason: err.to_string(),
+        }),
+    }
+}
+
+/// Checks that the chunks listed by a recorded stream are in the store, before any replay work is
+/// done. A list that cannot be read is reported when the call is replayed.
+fn ensure_chunks_present<S: ObjectStore>(
+    store: &S,
+    stream_hash: &Hash,
+    event_seq: u64,
+) -> Result<(), ReplayError> {
+    let read_failed = |hash: &Hash, reason: String| ReplayError::StoreReadFailed {
+        hash: hash.clone(),
+        reason,
+    };
+    let bytes = store
+        .get(stream_hash)
+        .map_err(|err| read_failed(stream_hash, err.to_string()))?;
+    let Some(Ok(chunks)) = bytes.map(|b| ciborium::de::from_reader::<Vec<Hash>, _>(b.as_ref()))
+    else {
+        return Ok(());
+    };
+    let mut missing = 0;
+    let mut first_missing = None;
+    for hash in &chunks {
+        let present = store
+            .contains(hash)
+            .map_err(|err| read_failed(hash, err.to_string()))?;
+        if !present {
+            missing += 1;
+            first_missing.get_or_insert_with(|| hash.clone());
+        }
+    }
+    match first_missing {
+        None => Ok(()),
+        Some(first_missing) => Err(ReplayError::MissingStreamChunks {
+            event_seq,
+            missing,
+            total: chunks.len(),
+            first_missing,
         }),
     }
 }

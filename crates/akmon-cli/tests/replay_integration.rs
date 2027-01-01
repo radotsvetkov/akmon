@@ -336,3 +336,46 @@ async fn t_replay_persist_to_source_journal_is_usage_error() {
     let stderr = String::from_utf8_lossy(&human.stderr);
     assert!(stderr.contains("is the source journal"), "{stderr}");
 }
+
+/// A bundle does not carry the raw stream chunks, so the imported copy cannot be replayed. The error
+/// must say that, and say what still works.
+#[tokio::test]
+async fn t_replay_of_an_imported_bundle_explains_why_it_cannot_work() {
+    let tmp = tempdir().expect("tempdir");
+    let (source, target) = (tmp.path().join("source"), tmp.path().join("target"));
+    std::fs::create_dir(&source).expect("mkdir");
+    let sid = Uuid::new_v4();
+    create_replayable_session(&source, sid, 1).await;
+    let bundle = tmp.path().join("s.akmon").display().to_string();
+    let run = |args: &[&str]| {
+        let out = Command::new(akmon_bin_path())
+            .args(args)
+            .output()
+            .expect("run akmon");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+    let source = source.display().to_string();
+    let target_arg = target.display().to_string();
+    let id = sid.to_string();
+    run(&[
+        "bundle",
+        "export",
+        &id,
+        "--journal",
+        &source,
+        "--output",
+        &bundle,
+    ]);
+    run(&["bundle", "import", &bundle, "--journal", &target_arg]);
+
+    let out = run_replay_with(&target, sid, &["--format", "json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let error: ReplayInfraError = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(error.category, "missing_stream_chunks");
+
+    let out = run_replay_with(&target, sid, &[]);
+    assert_eq!(out.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("imported from a bundle"), "{text}");
+    assert!(text.contains("not replayed"), "{text}");
+}

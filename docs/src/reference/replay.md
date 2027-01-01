@@ -8,6 +8,8 @@ Engineers replaying sessions recorded by the bundled reference agent to detect d
 
 Replay needs a full recording of every provider response and tool output, so it only works on reference-agent sessions. Sessions imported from OpenTelemetry are evidence records, not executions; replaying one is refused with exit `2` (`otel_import_not_replayable`).
 
+**A session imported from a bundle cannot be replayed.** Bundles do not carry the raw stream chunks of the model responses, so replay stops with exit `3` (`missing_stream_chunks`). Replay it from the journal that recorded it.
+
 ## What replay does
 
 Replay runs the agent loop again with everything that came from outside taken from the record:
@@ -77,7 +79,7 @@ akmon replay <session-id> --persist --persist-to /path/to/replay-journal
 | `0` | Replay completed with no divergences (`passed: true`) |
 | `1` | Replay completed with divergences (`passed: false`) |
 | `2` | Usage error (invalid arguments, invalid flag combinations, `--persist-to` pointing at the source journal, or an OpenTelemetry-imported source session) |
-| `3` | I/O or environment error: `session_not_found`, `journal_not_found`, `journal_locked` (another `akmon` process is using the journal), malformed source, unwritable persist target |
+| `3` | I/O or environment error: `session_not_found`, `journal_not_found`, `journal_locked` (another `akmon` process is using the journal), `missing_stream_chunks` (the session was imported from a bundle), malformed source, unwritable persist target |
 
 ## Verification
 

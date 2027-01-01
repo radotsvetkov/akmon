@@ -29,6 +29,21 @@ pub enum ReplayError {
     /// Source events reference an object hash not present in the provided store.
     #[error("source object missing from store: {0}")]
     MissingSourceObject(Hash),
+    /// The raw stream of a provider call is not in the store. Bundles do not carry it, so this is what
+    /// every native session imported from a bundle runs into.
+    #[error(
+        "this session cannot be replayed: {missing} of {total} raw stream chunks of the provider call at event {event_seq} are not in the journal. Bundles do not carry raw stream chunks, so a session imported from a bundle can be verified and inspected but not replayed; replay it from the journal that recorded it"
+    )]
+    MissingStreamChunks {
+        /// Event sequence number of the provider call.
+        event_seq: u64,
+        /// How many chunks of this call are missing.
+        missing: usize,
+        /// How many chunks the recorded stream has.
+        total: usize,
+        /// The first missing chunk.
+        first_missing: Hash,
+    },
     /// A source event has malformed structure preventing replay setup.
     #[error("malformed source event at sequence {event_seq}: {reason}")]
     MalformedSourceEvent {

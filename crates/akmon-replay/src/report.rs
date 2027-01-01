@@ -101,6 +101,12 @@ impl ReplayInfraError {
             ReplayError::MissingSourceObject(hash) => {
                 ("missing_source_object", None, None, Some(hash.to_hex()))
             }
+            ReplayError::MissingStreamChunks { first_missing, .. } => (
+                "missing_stream_chunks",
+                None,
+                None,
+                Some(first_missing.to_hex()),
+            ),
             ReplayError::MissingToolForReplay { tool_id } => {
                 ("missing_tool_for_replay", None, Some(tool_id.clone()), None)
             }
