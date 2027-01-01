@@ -74,6 +74,10 @@ impl ManifestTimestamp {
     ///
     /// Fails when the entry is not an object with the expected string fields.
     pub fn from_value(value: &Value) -> Result<Self, String> {
+        // serde would also fill the struct from an array.
+        if !value.is_object() {
+            return Err("the entry is not a JSON object".to_owned());
+        }
         Self::deserialize(value).map_err(|_| {
             "the entry lacks a scheme, target, or token, or one is mistyped".to_owned()
         })

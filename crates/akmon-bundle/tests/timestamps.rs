@@ -388,6 +388,7 @@ fn t_damaged_entries_never_hide_the_bundle_or_a_good_entry() {
     setup.set_entries(json!([
         null,
         {"scheme": "rfc3161"},
+        ["rfc3161", good["target"], good["key_id"], good["token"]],
         with("token", json!(7)),
         with("token", json!("not base64!")),
         with("token", json!("AAAA")),
@@ -405,8 +406,8 @@ fn t_damaged_entries_never_hide_the_bundle_or_a_good_entry() {
         .iter()
         .map(|t| t.outcome.as_str())
         .collect();
-    assert_eq!(outcomes[..8], ["malformed"; 8]);
-    assert_eq!(outcomes[8..], ["unsupported", "unsupported", "verified"]);
+    assert_eq!(outcomes[..9], ["malformed"; 9]);
+    assert_eq!(outcomes[9..], ["unsupported", "unsupported", "verified"]);
     assert!(!all_text(&report).contains('\u{1b}'));
 
     setup.set_entries(json!("nonsense"));
