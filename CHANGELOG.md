@@ -17,14 +17,14 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 **Verifier and bundles** (`agef-verify`, `akmon bundle`, `akmon redact`)
 
 - **A report could name the wrong signer.** The `key_id` in a bundle is a label that no signature covers, and 3.0.0 printed it as the verified signer. Someone who edits the file could make a real signature appear under another name or key id. With several trusted operator keys, a relabelled attestation could also satisfy `--require-operator-key` for a person who never signed. The signature check itself was not broken. Now reports show, and requirements compare, only the key that verified. The label appears separately as `claimed_key_id`.
-- **Redacted bundles could be shown as full capture.** Reports did not mention redaction, and `--require-capture full` accepted bundles with content removed. Redacting the session's config object could even make a metadata-only import look like a full native recording. Now every report lists redacted objects, `--require-capture full` rejects redacted content and unknown capture, and `akmon redact` refuses to remove the config object.
+- **Redacted bundles could be shown as full capture.** Reports did not mention redaction, and `--require-capture full` accepted bundles with content removed. Redacting the session's config object could even make a metadata-only import look like a full native recording. Now every report lists redacted objects and says so in the headline, `--require-capture full` rejects redacted content and unknown capture, and `akmon redact` refuses to remove the config object. The capture level still describes the original recording, so a redacted copy can still say `FULL`. Read the redaction line too, `redacted_objects` in JSON, or use `--require-capture full`.
 - **An archive could carry hidden data and still pass.** Strict mode ignored data after the end of the archive and in archive metadata, and accepted some malformed object names. The signed contents were not changed, but the file could hold something the report did not mention. Strict mode now refuses all of this.
 - **A small hostile bundle could use gigabytes of memory.** Event count, manifest size and the number of reported violations are now limited.
 - **A failed write could be reported as success.** With a full disk, `akmon bundle sign` could replace a bundle with an empty file and exit `0`. Commands that write bundles now check the final write, and `sign` and `attest` re-verify the new file before they replace the old one.
 
 **Bundled agent.** These matter if you ran the agent on untrusted input, or relied on its policy rules.
 
-- **The `git` tool could write outside the sandbox (critical).** Some read-only git commands accept an output option, and policy treated them as reads. A misled model could write files anywhere the user can, without being asked. The tool now accepts a fixed list of options per command. The `shell` tool refuses git options that write files, start programs or read outside the workspace.
+- **The `git` tool could write outside the sandbox (critical).** Some read-only git commands accept an output option, and policy treated them as reads. A misled model could write files anywhere the user can, without being asked. The tool now accepts a fixed list of options per command. The `shell` tool refuses a list of known git options that write files, start programs or read outside the workspace. That list is not complete protection: a rule that allows all of `git` still lets git run programs, for example through `-c`, aliases, hooks or `rebase --exec`. Allow narrow prefixes, or use the `git` tool.
 - **`search` returned text from files that read rules deny,** such as `.env`. That text went to the model provider and into the journal. Each file is now checked. `.git` is never searched unless you name it. If you have no policy rules, environment files are skipped too. The `git` tool also withholds denied files.
 - **`web_fetch` could reach internal addresses** through redirects and alternative spellings of an address. Every redirect and every resolved address is now checked.
 - **Network rules could be bypassed** with a URL that places an allowed host name in front of the real one. Rules now match the host that is contacted.
@@ -34,7 +34,7 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **MCP server URLs, including any key in them, could be written to the journal** and sent to the model provider when a request failed. They are now redacted, also in `akmon config` output.
 - **The journal was readable by other local users** under common default permissions. The directory is now `0700` and the database `0600`. An existing default journal is tightened the next time it is opened.
 
-**Dependencies.** `serde_json` is now 1.0.158 and `url` 2.5.9. This covers RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and RUSTSEC-2026-0592. We did not find a way to reach these through 3.0.0: the `serde_json` feature behind the first two was not enabled there.
+**Dependencies.** `serde_json` is now 1.0.158 and `url` 2.5.9. This covers RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and RUSTSEC-2026-0592. We did not find a way to reach these through 3.0.0: the `serde_json` feature behind the first two was not enabled there. The unmaintained `chrono` crate (RUSTSEC-2026-0543) is replaced by `time`. Dates in files written by 3.0.0 are still read, and audit logs from 3.0.0 still verify.
 
 **What to do after upgrading**
 
@@ -49,9 +49,11 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - `akmon bundle prove-openssl` also exports each token and the exact bytes it covers, and prints the matching `openssl ts -verify` command.
 - **Reports say what is missing.** `akmon seal` and every report list known omissions: spans whose parent is not in the file, skipped operations, and data dropped by the source. Reports show when the agent ran, as the source claims, apart from when the trace was imported.
 - **OpenTelemetry GenAI v0.1.0.** The importer now reads JSON Lines files, content sent as log records, references to externally stored content, MCP tool calls, and retrieval, memory and planning spans.
+- **A supplied key that did not sign is now obvious.** The headline starts with `KEY MISMATCH`, for `--verify-key` and `--operator-key`. The exit code is still `0` unless you pass a `--require-*` option. JSON has the warnings `verify_key_did_not_sign` and `operator_key_did_not_sign`.
 - `--max-events` on both verifiers (default 1,000,000).
 - New JSON fields in verification reports: `claimed_key_id`, `violations_total`, `violations_truncated`, `capture_origin`, `activity_window`, `redacted_objects`, `completeness_note`, `timestamps` and `timestamp_verified`. In `seal`: `known_omissions`, `timestamp_gen_time`, `timestamp_tsa_verified` and `timestamp_error`.
 - `unattended_denials`, `planner_session_id` and `resumed_session_id` in the JSON run report.
+- A session that continues an earlier one records that session's id (`akmon_continues_session`), so the link is in the signed bundle. Verification reports do not print it.
 
 ### Fixed
 
@@ -61,11 +63,13 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **`akmon replay` failed for any session in which a tool had needed permission.** Replay now plays back the recorded decisions. It runs no real tool and does not apply today's policy.
 - `akmon diff` could report a match when retries had different responses or streams.
 - Recordings lacked token counts, and sometimes the final provider attempt or Ollama tool calls.
+- Ollama tool calls that came without an id were dropped. They are now kept.
 - `--output json` was corrupted by a confirmation prompt when a tool needed approval.
 - `--architect` could not get past planning. Its totals and `--max-budget-usd` now cover both phases.
 - `--continue` and `--session` added a second end to a closed session, which then failed `akmon verify`. A resumed conversation is now a new session.
 - In the terminal UI, `/reset`, `/model`, `/resume` and `/architect` failed because the journal was still open.
-- `/clear --hard` deleted your notes in `.akmon/specs`. Nothing deletes or moves them now.
+- `/clear --hard` deleted your notes in `.akmon/specs`. The option is gone, and nothing deletes or moves them now.
+- `akmon config mcp test` exited `0` when a server failed the test. It now exits non-zero.
 
 **Importing traces**
 
@@ -76,10 +80,12 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - Tool arguments and results were changed by number parsing, for example `"1.10"` became `1.1`. They are kept as sent.
 - Nested spans for one MCP tool call are counted once.
 - Some failed calls were recorded as successful.
+- JSON texts nested inside other JSON texts are opened to a fixed depth and kept as text below it, so that a crafted trace cannot overflow the importer's stack.
 
 **Messages**
 
 - A failed check now says which requirement was not met and why.
+- `akmon redact` says that the copy has no signatures, operator statements or timestamps.
 - The Markdown report no longer contradicts itself when a signature matches but the contents do not.
 
 ### Changed: check your scripts
@@ -90,6 +96,8 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **Strict mode refuses more.** Bundles packed again with ordinary `tar` can fail because of user names, extended headers or extra files. So can third-party writers that emit several zstd frames. Write numeric owners and no extra headers.
 - **`capture_level` and `capture.level` can be `unknown`.** `--require-capture full` rejects it, along with any redacted content.
 - **More JSON.** `violations` now also holds unmet requirements and invalid signatures. It lists at most 1,000 integrity violations, and `violations_total` has the full count. `key_id` of a verified entry is the key that verified.
+- **More than 1,000,000 events** in a bundle are refused unless you raise `--max-events`.
+- `--require-operator-key` counts only the key that verified the statement, not the label in the file.
 - Report wording changed. Use exit codes or JSON, not text.
 
 **Importing**
@@ -99,7 +107,9 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 
 **Running the agent**
 
-- Unattended runs never read approvals from piped input. Use a policy profile or pack. Prompts go to stderr.
+- Unattended runs never read approvals from piped input: `echo y | akmon …` no longer approves anything. Use a policy profile or pack. Prompts go to stderr.
+- **A run in which something was refused can still exit `0`.** Check `policy_denials_total` and `tool_calls_failure`. A command that `--shell-allow` refuses, or a missing `shell` tool, is in the second only. `unattended_denials` lists what nobody could approve.
+- `--architect` records two sessions. The report names the planning session in `planner_session_id`.
 - `--continue` and `--session` start a new session id. An unknown session is now an error and not an empty start.
 - `web_fetch` does not follow a redirect to another host unless a policy or `--yes-web` allows it.
 - URLs without a scheme, or with a user name in them, are denied. MCP server URLs with a user name or password no longer work.
@@ -115,6 +125,7 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - Timestamps: revocation is not checked, and Akmon does not say whether a timestamp is qualified. Some valid certificate chains are reported as `unsupported`. Check those with OpenSSL.
 - A redacted copy loses its signatures and timestamps. Sign and timestamp it again.
 - The config object of an imported session can hold message text and stack traces, and it cannot be redacted. Remove sensitive data before you import.
+- Known operations that Akmon does not import, such as speech, are listed as omissions but do not lower the capture level.
 - Spans with no `gen_ai.operation.name` are not imported, apart from MCP tool calls. A trace made only of such spans is refused. Claude Code's [documented spans](https://code.claude.com/docs/en/monitoring-usage) appear to be of this kind. We tested a made-up example, not a real trace.
 - Policy checks on git commands run through `shell` work on names and known options. They are not a sandbox. A command over the whole tree can still print a committed file that read rules deny. Use the `git` tool where that matters.
 - `web_fetch` cannot check resolved addresses when an HTTP proxy does the lookup.

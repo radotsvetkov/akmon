@@ -31,7 +31,7 @@ Akmon takes a trace or session you already have and seals it into **one signed f
 - **by when it existed**, if you added a trusted timestamp;
 - **what was not captured**, as far as the trace itself shows it.
 
-It reads OpenTelemetry GenAI traces, so it works with agents that emit them, and with sessions from Akmon's own bundled agent. The checker needs the small `agef-verify` binary. To check only the signature and the timestamp, stock OpenSSL 3 is enough.
+It reads OpenTelemetry GenAI traces, so it works with agents that emit them, and with sessions from Akmon's own bundled agent. The stranger needs the small `agef-verify` binary. To check only the signature and the timestamp, stock OpenSSL 3 is enough.
 
 Website: [radotsvetkov.github.io/akmon](https://radotsvetkov.github.io/akmon/) · Handbook: [radotsvetkov.github.io/akmon/docs](https://radotsvetkov.github.io/akmon/docs/) · Current release: **v3.1.0** ([release notes](docs/src/releases/v3.1.0.md))
 
@@ -78,7 +78,7 @@ agef-verify audit.akmon --verify-key signer.pub --require-signature \
   --tsa-ca tsa-ca.pem --require-timestamp
 ```
 
-`akmon seal` takes the same `--tsa-url` and `--tsa-ca`, so you can do it in one step.
+Replace the example address with your TSA. We tested [two public ones](docs/src/guides/trusted-timestamps.md#two-public-tsas-we-tested), and the guide shows where to get their CA certificates. `akmon seal` takes the same two options, so you can do it in one step.
 
 **Optional: check the signature with OpenSSL alone.** Run `akmon bundle prove-openssl audit.akmon --verify-key signer.pub --out-dir proof`, or add `--proof-dir proof` to `akmon seal`. Then:
 
@@ -134,7 +134,7 @@ cargo install --locked --git https://github.com/radotsvetkov/akmon agef-verify
 | **By when it existed,** with `--tsa-ca` and `--require-timestamp`. A TSA you trust says the signature existed no later than a given time. | **When the agent ran.** Event times come from the producer. A timestamp sets a latest time for the signature and nothing else. |
 | **What was recorded as missing.** The capture level and any known gaps are inside the signed record. | **That the agent behaved correctly,** or that a legal duty is met. |
 
-Without `--require-signature`, a pass means **integrity only**. Anyone can build a consistent unsigned bundle.
+Without `--require-signature`, a pass means **integrity only**. Anyone can build a consistent unsigned bundle. If the key you supply did not sign the bundle, the headline says `KEY MISMATCH`, but the exit code is still `0`. In scripts, always pass `--require-signature`.
 
 ### Capture levels and gaps
 
@@ -143,16 +143,16 @@ Without `--require-signature`, a pass means **integrity only**. Anyone can build
 | `full` | Every recorded model call and tool call has its content. It does **not** mean that the trace is complete. |
 | `partial` | Some content is there and some is missing. |
 | `structural` | No message content. Only calls, times, token counts and errors. This is common, because many OpenTelemetry SDKs leave content capture off by default. |
-| `unknown` | The bundle does not say how it was captured in a form Akmon recognises, or that record was redacted. |
+| `unknown` | The bundle does not say how it was captured in a form Akmon recognises, or that record is missing or was redacted. |
 
-`--require-capture full` rejects the other three, and any bundle with redacted content. If the trace points to spans that are not in the file, or the importer skipped something, `akmon seal` and the report list it. Redacted objects are listed too.
+`--require-capture full` rejects the other three, and any bundle with redacted content. The level describes the original recording, so a redacted copy can still say `full`. If the trace points to spans that are not in the file, or the importer skipped something, `akmon seal` and the report list it. Redacted objects are listed too.
 
 ### Trusted timestamps
 
 - Akmon has no default TSA and no built-in trusted roots. You choose the TSA. The verifier supplies its CA certificate, obtained from the TSA and not from your bundle.
 - Only `--tsa-url` uses the network. It sends a hash, a random nonce and a request for the TSA's certificate. For a machine with no network, use `--query-out` and `--token`.
 - Revocation is not checked.
-- Akmon never says that a timestamp is *qualified*. If you need an EU qualified timestamp, use a qualified provider. [Implementing Regulation (EU) 2025/1929](https://www.boe.es/doue/2025/1929/L00001-00006.pdf) (Spanish text) names the reference standards.
+- Akmon never says that a timestamp is *qualified*. If you need an EU qualified timestamp, use a qualified provider. [Implementing Regulation (EU) 2025/1929](https://eur-lex.europa.eu/eli/reg_impl/2025/1929/oj/eng) names the reference standards.
 
 ## Commands
 
@@ -203,11 +203,11 @@ akmon --yes --output json --task "list the files and describe the project" > run
 akmon seal "$(jq -r .session_id run.json)" --key signer.pk8 --output run.akmon
 ```
 
-`--yes` approves reads. With `--output json` nobody is asked, so writes and shell commands are denied unless a policy allows them. Denied requests are listed in the report as `unattended_denials`. See [headless mode](docs/src/usage/headless.md).
+`--yes` approves reads. With `--output json` nobody is asked, so writes and shell commands are denied unless a policy allows them. The run can still exit `0`. [Headless mode](docs/src/usage/headless.md) has the check to put in CI.
 
 ## The file format
 
-A `.akmon` file follows the open [AGEF specification](https://github.com/radotsvetkov/agef): a `tar.zst` archive with `manifest.json`, `events.bin` and `objects/<sha256>`. Signatures, operator statements and timestamps sit in the manifest, outside the hash chain, so integrity can be checked without any key. New bundles declare AGEF v0.1.3. Timestamps are an optional addition (v0.1.4). Older verifiers ignore them and still check the rest.
+A `.akmon` file follows the open [AGEF specification](https://github.com/radotsvetkov/agef): a `tar.zst` archive with `manifest.json`, `events.bin` and `objects/<sha256>`. Signatures, operator statements and timestamps sit in the manifest, outside the hash chain, so integrity can be checked without any key. New bundles declare AGEF v0.1.3. Timestamps are an [optional addition in v0.1.4](https://github.com/radotsvetkov/agef/blob/main/SPEC.md#21-trusted-timestamps-v014-optional). Older verifiers ignore them and still check the rest.
 
 ## Documentation
 

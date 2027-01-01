@@ -4,14 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Akmon: prove what your AI agent did, to someone who doesn't trust you</title>
-  <meta name="description" content="Seal an AI agent trace or session you already have into one signed file. A stranger checks offline who signed it, by when it existed and what was not captured. Reads OpenTelemetry GenAI traces. Apache-2.0.">
+  <meta name="description" content="Seal an AI agent trace or session you already have into one signed file. A stranger checks offline who signed it, which known gaps the record has and, if you add a timestamp, by when it existed. Reads OpenTelemetry GenAI traces.">
   <link rel="canonical" href="https://radotsvetkov.github.io/akmon/">
   <meta name="theme-color" content="#0c0c0e">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Akmon">
   <meta property="og:url" content="https://radotsvetkov.github.io/akmon/">
   <meta property="og:title" content="Akmon: prove what your AI agent did, to someone who doesn't trust you">
-  <meta property="og:description" content="Seal a trace or session you already have into one signed file. A stranger checks it offline: who signed it, by when it existed, and what was not captured.">
+  <meta property="og:description" content="Seal a trace or session you already have into one signed file. A stranger checks it offline: who signed it, which known gaps the record has and, if you add a timestamp, by when it existed.">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="Akmon: signed, offline-verifiable evidence for AI agent sessions">
   <meta name="twitter:description" content="Seal a trace, hand over one file, and let them check it offline. Reads OpenTelemetry GenAI traces. Trusted timestamps optional.">
@@ -945,16 +945,16 @@
   <p class="hero-promise">Prove what your AI agent did, to someone who doesn't trust you.</p>
   <p class="section-body" style="max-width:760px;text-align:center;margin-bottom:20px">
     Seal a trace or session you already have into <strong style="color:var(--text);font-weight:400">one signed file</strong> and hand it over.
-    A stranger checks it offline, on their own machine: who signed it, by when it existed, and what was not captured.
-    They don't need an account, a cloud service or your word.
+    A stranger checks it offline, on their own machine: who signed it, which known gaps the record has and, if you add a timestamp, by when it existed.
+    They don't need an account or a cloud service.
   </p>
 
   <div class="hero-pills" aria-label="Key properties">
     <span class="pill pill-amber">OpenTelemetry GenAI traces</span>
     <span class="pill pill-amber">one signed file</span>
     <span class="pill">offline check</span>
-    <span class="pill">trusted timestamps</span>
-    <span class="pill">gaps are listed</span>
+    <span class="pill">optional trusted timestamps</span>
+    <span class="pill">known gaps are listed</span>
     <span class="pill">Apache-2.0</span>
   </div>
 
@@ -1037,7 +1037,7 @@ akmon bundle timestamp audit.akmon \
   <div class="container">
     <div class="section-label">// no overclaiming</div>
     <h2 class="section-title" id="proves-heading">What a pass proves,<br>and what it doesn't</h2>
-    <p class="section-body">The report that the verifier prints has both lists.</p>
+    <p class="section-body">The Markdown report from <code>agef-verify</code> has both lists.</p>
     <div class="proves-grid">
       <div class="proves yes">
         <h3>Proves</h3>
@@ -1174,7 +1174,7 @@ akmon bundle timestamp audit.akmon \
     <div class="section-label">// also in the box</div>
     <h2 class="section-title" id="agent-heading">A reference agent<br>and an open format</h2>
     <p>Akmon ships a terminal agent (<code style="color:var(--accent)">akmon chat</code>, <code style="color:var(--accent)">akmon --task "…"</code>). It records its sessions completely enough to <code style="color:var(--accent)">replay</code> and <code style="color:var(--accent)">diff</code> them. You don't need it to seal another agent's trace.</p>
-    <p>Bundles follow the open <a href="https://github.com/radotsvetkov/agef">AGEF specification</a>, so you can write your own verifier. Other projects sign agent records too. The <a href="./docs/comparison.html">comparison page</a> says how they differ.</p>
+    <p>Bundles follow the open <a href="https://github.com/radotsvetkov/agef">AGEF specification</a>, so you can write your own verifier. Timestamps are an optional part of it since v0.1.4. Other projects sign agent records too. The <a href="./docs/comparison.html">comparison page</a> says how they differ.</p>
   </div>
 </section>
 
