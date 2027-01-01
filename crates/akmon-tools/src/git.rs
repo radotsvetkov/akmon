@@ -175,6 +175,31 @@ fn string_args(args: Option<&JsonValue>) -> Result<Vec<String>, String> {
     }
 }
 
+/// Whether a `git` tool call with these arguments only reads, as policy should treat it.
+///
+/// True only when the tool would accept the arguments for a reading subcommand. Anything else,
+/// including a flag that is not on the allowlist or an unknown subcommand, counts as a write.
+#[must_use]
+pub fn git_call_is_read_only(args: &JsonValue) -> bool {
+    let Ok(argv) = string_args(args.get("args")) else {
+        return false;
+    };
+    let accepts = |grammar, argv: &[String]| GitArgs::parse(grammar, argv).is_ok();
+    match args.get("subcommand").and_then(JsonValue::as_str) {
+        // Takes no arguments; the tool ignores them.
+        Some("status") => true,
+        Some("diff") => accepts(Grammar::Diff, &argv),
+        Some("log") => accepts(Grammar::Log, &argv),
+        Some("show") => accepts(Grammar::Show, &argv),
+        Some("branch") => argv.is_empty(),
+        Some("stash") => argv.split_first().is_some_and(|(action, rest)| {
+            action == "list"
+                && GitArgs::parse(Grammar::StashList, rest).is_ok_and(|a| a.operands.is_empty())
+        }),
+        _ => false,
+    }
+}
+
 fn validate_subcommand(sub: &str) -> Result<(), String> {
     if DISALLOWED.contains(&sub) {
         return Err(format!(
@@ -870,6 +895,43 @@ mod tests {
             akmon_core::Sandbox::new(root),
             std::sync::Arc::new(PolicyEngine::new(akmon_core::PolicyEngineMode::DenyAll)),
         )
+    }
+
+    #[test]
+    fn only_allowlisted_reading_calls_count_as_reads() {
+        let read = |sub: &str, args: &[&str]| {
+            git_call_is_read_only(&json!({"subcommand": sub, "args": args}))
+        };
+        for (sub, args) in [
+            ("status", &[][..]),
+            ("diff", &["--stat", "--", "src"]),
+            ("log", &["-5", "--oneline"]),
+            ("show", &[]),
+            ("branch", &[]),
+            ("stash", &["list"]),
+            ("stash", &["list", "-n", "2"]),
+        ] {
+            assert!(read(sub, args), "{sub} {args:?}");
+        }
+        for (sub, args) in [
+            ("diff", &["--output=x"][..]),
+            ("log", &["--output", "x"]),
+            ("show", &["--ext-diff"]),
+            ("stash", &["list", "--output=x"]),
+            ("stash", &["list", "extra"]),
+            ("stash", &[]),
+            ("stash", &["pop"]),
+            ("branch", &["new"]),
+            ("commit", &[]),
+            ("push", &[]),
+            ("", &[]),
+        ] {
+            assert!(!read(sub, args), "{sub} {args:?}");
+        }
+        assert!(!git_call_is_read_only(
+            &json!({"subcommand": "log", "args": [1]})
+        ));
+        assert!(!git_call_is_read_only(&json!({})));
     }
 
     #[tokio::test]

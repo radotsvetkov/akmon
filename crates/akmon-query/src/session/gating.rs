@@ -504,7 +504,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                     && self
                         .permission_shell_prefixes
                         .iter()
-                        .any(|pfx| command.starts_with(pfx))
+                        .any(|pfx| akmon_core::shell_prefix_matches(command, pfx))
                 {
                     let decision = self.policy.resolve_interactive(
                         session_id.as_str(),

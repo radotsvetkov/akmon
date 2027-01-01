@@ -12,40 +12,14 @@ use serde_json::Value;
 
 use super::AgentSession;
 
+/// A git call reads or writes the repository as a whole; the tool applies file rules itself.
 fn git_concrete_permissions(args: &Value) -> Vec<Permission> {
-    let sub = args
-        .get("subcommand")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let argv: Vec<String> = args
-        .get("args")
-        .and_then(|a| a.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let repo = PathBuf::from(".");
-    match sub {
-        "status" | "diff" | "log" | "show" => vec![Permission::ReadFile { path: repo }],
-        "stash" => {
-            if argv.first().map(|s| s.as_str()) == Some("list") {
-                vec![Permission::ReadFile { path: repo }]
-            } else {
-                vec![Permission::WriteFile { path: repo }]
-            }
-        }
-        "branch" => {
-            if argv.is_empty() {
-                vec![Permission::ReadFile { path: repo }]
-            } else {
-                vec![Permission::WriteFile { path: repo }]
-            }
-        }
-        "add" | "commit" | "restore" => vec![Permission::WriteFile { path: repo }],
-        _ => vec![Permission::ReadFile { path: repo }],
-    }
+    let path = PathBuf::from(".");
+    vec![if akmon_tools::git_call_is_read_only(args) {
+        Permission::ReadFile { path }
+    } else {
+        Permission::WriteFile { path }
+    }]
 }
 
 /// Builds concrete [`Permission`] values for policy checks (paths from args when known).
@@ -204,23 +178,6 @@ pub(super) fn evaluate_tool_name_gate(
     })
 }
 
-/// File a `memory_write` call writes, mirroring how [`akmon_tools::MemoryWriteTool`] names it.
-fn memory_write_target(args: &Value, sandbox_root: &Path) -> PathBuf {
-    let field = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
-    let slug: String = field("title")
-        .to_lowercase()
-        .replace(' ', "_")
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '_')
-        .take(40)
-        .collect();
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/"))
-        .join(".akmon/memory")
-        .join(akmon_tools::project_hash_for_root(sandbox_root))
-        .join(format!("{}__{slug}.md", field("type")))
-}
-
 fn raw_concrete_permissions(
     tool: &dyn Tool,
     name: &str,
@@ -314,9 +271,10 @@ fn raw_concrete_permissions(
             }
         }
         "git" => git_concrete_permissions(args),
-        "memory_write" => vec![Permission::WriteFile {
-            path: memory_write_target(args, sandbox_root),
-        }],
+        "memory_write" => match akmon_tools::memory_write_path(sandbox_root, args) {
+            Some(path) => vec![Permission::WriteFile { path }],
+            None => tool.required_permissions().to_vec(),
+        },
         _ => tool.required_permissions().to_vec(),
     }
 }
