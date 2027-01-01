@@ -7,14 +7,14 @@ Complexity: Advanced
 
 ## Who this is for
 
-Platform and security teams introducing policy governance for AI agents, moving from developer-friendly defaults to production guardrails, and tying the policy that governed a run to the signed evidence a reviewer receives.
+Platform and security teams introducing policy governance for AI agents, moving from developer-friendly defaults to production guardrails, and showing a reviewer which policy governed a run.
 
 ## What you will have at the end
 
 - A staged rollout flow across `dev`, `staging`, and `prod`.
 - An organizational policy pack with deterministic merge behavior.
-- Evidence that records which policy governed each run, through the recorded `policy_hash`, so a reviewer can confirm the run was governed by the profile you intended.
-- A signed bundle that carries that evidence, verifiable offline.
+- A run report that records a hash of the policy in force (`policy_hash`).
+- A signed bundle that holds each permission decision, verifiable offline.
 
 ## Prerequisites
 
@@ -63,6 +63,7 @@ akmon --policy-profile staging --policy-pack .akmon/policy-packs/org.toml --yes 
 ```bash
 akmon policy show-effective --profile prod --policy-pack .akmon/policy-packs/org.toml
 akmon --policy-profile prod --policy-pack .akmon/policy-packs/org.toml \
+  --shell-allow "cargo *" \
   --task "run shell command: cargo test"
 ```
 
@@ -78,22 +79,20 @@ akmon --policy-profile prod --policy-pack .akmon/policy-packs/org.toml \
 Merge precedence:
 `profile < packs < project-local policy < CLI override`
 
-## Tie the policy to the evidence
+## Show which policy governed a run
 
-The effective policy that governed a run is recorded in that run's evidence as a `policy_hash` in the replay metadata. This is the link between governance and proof: the same effective policy that `policy show-effective` describes is the one whose hash is committed to the evidence and, in turn, sealed by the bundle's head signature.
-
-Inspect the recorded hash for a governed run:
+The run report and the legacy evidence file hold a `policy_hash`: a hash of the effective policy.
 
 ```bash
 SESSION_ID="$(jq -r '.session_id' staging-run.json)"
-jq '.replay_metadata.policy_hash' ".akmon/evidence/${SESSION_ID}.json"
+jq '.replay_metadata.policy_hash' staging-run.json
 ```
 
-Because the same effective policy produces the same `policy_hash`, two governed runs under the same profile and packs commit to the same value. A reviewer can compare that hash across runs to confirm the policy did not change between them, and can match it to the profile your rollout documents as approved for that environment.
+The same effective policy gives the same hash. Compare it across runs to see whether the policy changed.
+
+**The `policy_hash` is not in the signed bundle**, and the run report is not signed. What the bundle holds is every permission decision the agent made, allowed or denied, with the check that decided it (for example `tool:name`). If a reviewer needs the hash, keep `staging-run.json` with the bundle and protect it with your own controls.
 
 ## Hand reviewers a signed bundle
-
-Seal the governed session and verify it. The reviewer then receives a bundle whose sealed record includes the `policy_hash`, so the governance context travels with the proof.
 
 ```bash
 akmon seal "${SESSION_ID}" --key signer.pk8 --output "${SESSION_ID}.akmon"
@@ -102,10 +101,10 @@ agef-verify "${SESSION_ID}.akmon" --verify-key signer.pub --require-signature
 
 A reviewer can verify this offline with `akmon bundle verify`, the standalone `agef-verify`, or plain `openssl`; see [Verify evidence on an air-gapped machine](../use-cases/air-gapped-audit.md).
 
-## What gets recorded in evidence
+## What the run report and evidence file record
 
 - Policy decision counters (`allow`, `deny`, `prompted`).
-- Decision samples and the replay-metadata `policy_hash` for the effective policy.
+- Decision samples and the `policy_hash` of the effective policy.
 - Reliability metrics, including denial events in governed runs.
 
 ## How a reviewer validates this

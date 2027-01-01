@@ -17,7 +17,7 @@ Developers who want a fully local Akmon workflow, with no provider API calls lea
 
 ## Prerequisites
 
-1. `akmon --version` prints your current build (`3.0.0` for this release).
+1. `akmon --version` prints your current build (`3.1.0` for this release).
 2. `ollama` is installed and running, with the model you intend to use already pulled, so no network is needed at run time.
 3. You are inside a git repository.
 4. A signing key, created once with `akmon bundle keygen --out signer.pk8 --public-out signer.pub`. Keep `signer.pk8` private; publish only `signer.pub`.
@@ -49,10 +49,12 @@ Expected result: Akmon asks for approvals before write actions.
 4. Run an equivalent headless task for machine-readable artifact output.
 
 ```bash
-akmon --model qwen2.5-coder:7b --yes --output json \
+akmon --model qwen2.5-coder:7b --policy-profile dev --yes --output json \
   --task "add validation to the registration handler and update tests" \
   | tee run.json
 ```
+
+The policy profile matters here. With `--output json` Akmon never asks, and denies any write the policy does not allow.
 
 5. Extract the session ID and verify the recorded artifacts.
 
@@ -77,10 +79,12 @@ Both the inference and the trust chain work without a network. Pull the model on
 ## What gets recorded in evidence
 
 - Session metadata (session, model, and provider context, here the local Ollama model).
-- Tool execution and reliability metrics.
-- Replay metadata and the policy and tool-registry hashes.
+- Model requests and responses, and tool inputs and outputs.
+- Permission decisions.
 
-A reference-agent run is `full` capture, so the session is deterministically replayable and `akmon bundle verify --require-capture full` passes on its bundle.
+The run report (`run.json`) also holds reliability metrics and the policy and tool-registry hashes. Those hashes are not in the bundle.
+
+A reference-agent run is `full` capture, so `akmon replay` can play the session back and `akmon bundle verify --require-capture full` passes on its bundle.
 
 ## How a reviewer validates this
 

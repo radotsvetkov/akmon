@@ -2,7 +2,7 @@
 
 Documented for Akmon `3.1.0`.
 
-Policy profiles and packs govern Akmon's own reference agent. They decide what side effects the bundled agent may take and how strictly each environment is locked down. This is a producer-side control: it shapes the behavior of a reference-agent run, and the effective policy is hashed into the run's evidence so a reviewer can detect governance drift. It does not apply to imported third-party OpenTelemetry traces, which carry only what the producing agent emitted.
+Policy profiles and packs govern Akmon's own reference agent. They decide what side effects the bundled agent may take and how strictly each environment is locked down. This is a producer-side control. Each decision is recorded in the session. It does not apply to imported third-party OpenTelemetry traces, which carry only what the producing agent emitted.
 
 Akmon supports enterprise policy rollout with reusable profiles and composable packs, so the same governance inputs can move from a developer laptop to a hardened CI runner without rewriting rules.
 
@@ -44,6 +44,19 @@ Effective policy merge order:
 
 Within each layer, list fields append and deduplicate while keeping the last occurrence, so higher-precedence layers keep later rule order. Evaluation within a rule list is deterministic: explicit deny wins, and the most specific matching rule is selected.
 
+## How rules match
+
+- **Shell.** An allow prefix matches whole words: `git log` allows `git log -p`, not `git logs`. A deny prefix matches as text, after runs of spaces are collapsed, and a space at its end does not narrow it: `rm ` also denies `rmdir`. Deny prefixes are not a boundary. Another spelling of the same command can pass, so rely on narrow allow prefixes.
+- **The shell tool must also be switched on** with `--shell-allow <PATTERN>`. Its patterns apply on top of the policy.
+- **Network.** Rules match the real host of the URL. A URL with a username or password, or without a scheme, is denied.
+- **Tools.** `[tools]` decides by tool name before any other check. The decision is recorded under the policy id `tool:name`. A tool that declares no permissions is denied under a configured policy, except `ask_followup`.
+- **`memory_write`** needs the tool name in `tools.allow` and a write rule for `~/.akmon/memory`. No built-in profile allows it.
+- **`todo_write`** writes `.akmon/todos/current.json`. Allow that path or `.akmon/todos/**`.
+- **MCP** needs its own rules. See [MCP](./mcp.md).
+- **Nobody to ask.** A request denied because no person could approve it is recorded under the policy id `unattended`.
+
+Git commands run through `shell` have extra limits. See [Git integration](./git.md).
+
 ## Inspect effective policy
 
 Use:
@@ -55,9 +68,9 @@ akmon --output json policy show-effective --profile prod
 
 This prints the final merged policy and the exact source order used.
 
-## Governance provenance in evidence
+## Policy hash
 
-The effective policy after the merge is hashed into the run's evidence as `replay_metadata.policy_hash`. Because the hash is deterministic, any change to the selected profile or to pack contents changes the hash. A CI or PR system can therefore detect a policy-governance change between runs even when the behavioral effect is subtle. This is what makes the policy layer auditable rather than merely enforced. See [Evidence artifact](./evidence.md).
+The effective policy after the merge is hashed into the run report and the legacy evidence file as `replay_metadata.policy_hash`. The hash is not in the signed bundle. Any change to the selected profile or to pack contents changes the hash. A CI or PR system can therefore detect a policy-governance change between runs even when the behavioral effect is subtle. See [Evidence artifact](./evidence.md).
 
 ## Rollout guidance
 

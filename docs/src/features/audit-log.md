@@ -2,7 +2,7 @@
 
 Documented for Akmon `3.1.0`.
 
-The audit log is the tamper-evident decision trail of a reference-agent session. When Akmon's own bundled agent runs, it writes a per-session JSONL audit log where each row is hash-linked to the row before it. Every policy decision and tool outcome is recorded in order, and the order cannot be changed after the fact without detection.
+The audit log is the hash-linked decision trail of a reference-agent session. When Akmon's own bundled agent runs, it writes a per-session JSONL audit log where each row is hash-linked to the row before it. Policy decisions and tool outcomes are recorded in order.
 
 This is a legacy, producer-side artifact of the reference agent. It is not signed. The record to hand to a third party is the sealed session bundle (`akmon seal <session-id> --key signer.pk8`). OpenTelemetry imports do not produce this log.
 
@@ -15,7 +15,7 @@ When an AI agent changes something, "it changed some files" is not enough to put
 - what commands and files were executed,
 - when and why a session stopped.
 
-The hash chain adds one more property on top: a third party can confirm the log was not edited or reordered after the run.
+The hash chain shows accidental damage and simple edits. It is not signed, so anyone who can write the file can rebuild the whole chain. A third party needs the signed bundle.
 
 ## Log location
 
@@ -25,7 +25,9 @@ Typical path:
 .akmon/audit/<session-id>.jsonl
 ```
 
-The session id is shown in UI and session output, and links runtime behavior to log artifacts.
+The session id is shown in the UI and in the run output.
+
+`--audit-log <PATH>` chooses another file. In the terminal UI that file gets the first session that records something. Later sessions, after `/reset` or `/model` for example, use the default path, and the transcript names it.
 
 ## Verification
 
@@ -95,13 +97,13 @@ jq 'select(.permission? == "write_file")' .akmon/audit/*.jsonl
 ## Retention and operations
 
 - treat audit logs as operational artifacts,
-- rotate or archive old logs,
+- check your retention duties before you delete any ([Retention and archiving](../guides/retention.md)),
 - avoid committing logs to git unless policy requires it.
 
-Example retention sweep:
+To list logs older than a year, for review:
 
 ```bash
-find .akmon/audit -type f -mtime +30 -delete
+find .akmon/audit -type f -mtime +365
 ```
 
 ## Common mistakes and troubleshooting

@@ -1,6 +1,6 @@
 # Git integration
 
-Akmon uses git context to improve planning and verification, and can perform git operations under policy controls.
+The bundled agent can read git history and make commits, under your approval or a policy.
 
 ## What git-aware workflows unlock
 
@@ -14,6 +14,17 @@ Akmon uses git context to improve planning and verification, and can perform git
 | --- | --- | --- |
 | Read-only | `status`, `diff`, `log`, `show` | often auto-approved in `--yes` mode |
 | Mutating | `add`, `commit`, `stash`, `restore`, branch operations | explicit confirmation or stricter policy |
+
+## The `git` tool and git in the shell
+
+Prefer the `git` tool. Under a configured policy it leaves out the contents of files that policy denies reading, in `diff`, `log`, `show` and `stash show`, and reports the number as `files_withheld_by_policy`. `restore` and the stash actions that change files are refused when they would change a write-denied file. The tool accepts a fixed list of flags and refuses the rest.
+
+Git commands run through the `shell` tool get these checks:
+
+- Always refused: `--output` (except for `archive` and `format-patch`, which may write inside the workspace); `--upload-pack`, `--receive-pack` and `--exec`; `git clone` with `-u`, `-c`, `--config` or `--template`; `git difftool -x` and `--extcmd`; `git grep -O`.
+- Refused under a configured policy: a command that names a file policy denies reading, including `git add` and `git commit` of it, and `git grep --untracked`. `git rm`, `git check-ignore` and `git ls-files` still work.
+
+These are checks on names and known options, not a sandbox. A whole-tree command such as `git log -p`, a glob or an object id can still print a committed file that is denied by name. A rule that allows all of `git` allows everything git can do, including aliases and hooks.
 
 ## Auto-commit strategy
 

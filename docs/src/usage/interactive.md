@@ -1,6 +1,6 @@
 # Interactive mode
 
-> **About the bundled reference agent.** Akmon ships a coding agent so there is always a producer that records sessions at `full` capture and can be replayed deterministically with `akmon replay`. It is a reference producer, not the product: you do not need it to seal and verify sessions from your own agent. The pages in this section cover running it (interactive, headless, plan, architect), providers, policy, MCP, and its security model. Seal any of its sessions with `akmon seal <session-id> --key signer.pk8`.
+> **About the bundled reference agent.** Akmon ships a coding agent that records sessions at `full` capture. `akmon replay` can check its sessions by playing back the recorded model and tool responses. It is a reference producer, not the product: you do not need it to seal and verify sessions from your own agent. The pages in this section cover running it (interactive, headless, plan, architect), providers, policy, MCP, and its security model. Seal any of its sessions with `akmon seal <session-id> --key signer.pk8`.
 
 Interactive mode is the default way to work with Akmon when you want close control over prompts, permissions, and step-by-step execution.
 
@@ -16,8 +16,6 @@ The TUI is designed around operational awareness:
 - approval prompts for side effects,
 - session/provider/model identity,
 - context/token/cache/cost signals.
-
-It is not just chat; it is a control surface for autonomous execution.
 
 ## Typical interaction pattern
 
@@ -53,6 +51,8 @@ For long runs, monitor context percentage and compact/reset before quality drift
 - `/context` view context budget and thresholds,
 - `/cost` inspect usage/cost breakdown,
 - `/copy` copy latest assistant response.
+
+`/model`, `/resume` and `/architect` carry the conversation into a new session with a new id. The earlier session is closed and can be verified and sealed on its own. `akmon --continue` picks up the last conversation, whether it ran here or headless.
 
 ## Approval flow
 

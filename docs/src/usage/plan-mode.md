@@ -38,6 +38,8 @@ $EDITOR .akmon/plans/<latest>.md
 akmon --task "Implement the approved plan in .akmon/plans/<latest>.md step by step"
 ```
 
+On a terminal Akmon asks before each write. An unattended run needs a policy such as `--policy-profile dev`, or the writes are denied. See [Headless mode](./headless.md).
+
 ## What a good plan should contain
 
 - target files/modules,

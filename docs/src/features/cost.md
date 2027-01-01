@@ -64,6 +64,8 @@ Use multiple levers together:
 - context hygiene (`/clear` when a session gets noisy),
 - use `/context` and `/cost` during long runs.
 
+With `--architect`, the cap covers planning and implementation together.
+
 For automated runs, pair budget caps with a sealed record of the run:
 
 ```bash

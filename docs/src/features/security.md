@@ -4,38 +4,42 @@ Documented for Akmon `3.1.0`.
 
 Akmon is an evidence and verification layer for AI agents. Its security model has two halves, and they are deliberately separate.
 
-The first half is the verification layer, which is the product. It does not trust the producer. A signed AGEF bundle can be checked offline, by a third party, with nothing but `openssl`. The trust you place in a record comes from a public key you already hold, not from anything the producer asserts about itself.
+The first half is the verification layer, which is the product. A third party can check a signed AGEF bundle offline with `agef-verify`, and its signature with plain `openssl`. The check relies on a public key you already hold. It shows that the record has not changed since it was signed and which key signed it. It cannot show that the producer recorded everything, or recorded it truthfully.
 
-The second half is the runtime control surface of Akmon's own reference agent. When you run the bundled agent, side effects pass through typed permissions, sandbox boundaries, and policy. Those controls are what let a reference-agent session record an honest `full` capture level. They are not the trust boundary for an imported third-party trace. An OpenTelemetry import records what the trace contained, at `structural` capture level, and the verification layer never pretends a structural import is a full recording.
+The second half is the runtime control surface of Akmon's own reference agent. When you run the bundled agent, side effects pass through typed permissions, sandbox boundaries, and policy. They do not apply to an imported third-party trace. An OpenTelemetry import records what the trace contained, and is marked `full`, `partial` or `structural` by how much content it carried.
 
 This page covers both halves. Read it as: what a verifier can rely on without trusting you, then what the reference agent enforces at runtime.
 
 ## What the verification layer guarantees
 
-The verification layer makes claims that hold regardless of who produced the session.
+These checks work the same way whoever produced the session.
 
-- Integrity. AGEF objects are SHA-256 content-addressed and the event chain is hash-linked. Any change to any recorded byte changes the head, and the head is what gets signed. `akmon bundle verify` and the standalone `agef-verify` recompute the chain and reject a tampered bundle.
+- Integrity. AGEF objects are SHA-256 content-addressed and the event chain is hash-linked. Any change to any recorded byte changes the head, and the head is what gets signed. `akmon bundle verify` and the standalone `agef-verify` recompute the chain and reject a bundle that does not match.
 - Authorship. An optional offline Ed25519 signature (`akmon bundle sign`) covers the session head through the canonical `AGEF-SIG-v1` statement. A verifier checks it against a public key supplied out of band. No network, no Akmon install required for the math: `akmon bundle prove-openssl` emits the exact bytes and the `openssl pkeyutl -verify` command.
 - Accountability. An optional operator attestation (`akmon bundle attest`) records a separately signed `AGEF-OPERATOR-v1` claim about the accountable person. Verification attaches trust to the attesting key, never to the self-asserted `operator_id`, `role`, or `org` strings. A name is only as trustworthy as the key that signed it, and that key trust is established out of band.
+- Time. An optional RFC 3161 timestamp (`akmon bundle timestamp`) shows that a signature or session head existed no later than the time a timestamp authority states. It counts when it verifies against that authority's CA certificate, which you supply with `--tsa-ca`. See [Trusted timestamps](../guides/trusted-timestamps.md).
 
-These properties are what make a session usable as evidence in front of a party who does not trust you and does not run your tools.
+None of these proves that everything was recorded. No tool can. See [Trust model](../concepts/trust-model.md).
 
 ### Trust attaches to keys, not to strings
 
-This is the single most important property to internalize. The `operator_id`, `role`, and `org` fields in an attestation are self-asserted strings carried verbatim. The only trust signal is whether a distinct attestation verifies against a key you supplied with `--operator-key`. A session attested with no trusted key on hand reports an unverified status, which is not a failure on its own, just an absence of established trust. You decide which keys to trust, and you do that through your own out-of-band process.
+The `operator_id`, `role`, and `org` fields in an attestation are self-asserted strings carried verbatim. The only trust signal is whether a distinct attestation verifies against a key you supplied with `--operator-key`. A session attested with no trusted key on hand reports an unverified status, which is not a failure on its own, just an absence of established trust. You decide which keys to trust, and you do that through your own out-of-band process.
 
 ### Offline and producer-independent
 
-The verifier does not have to trust the machine that produced the bundle, the agent that ran, or the operator's claims. A signature check needs three inputs: the signed statement bytes, the detached signature, and a public key the verifier already trusts. `akmon bundle prove-openssl` writes all three to a directory and prints the `openssl` command. Stock OpenSSL 3.x verifies it. This is the floor under every other claim on this page: if the cryptography does not check out with a tool the verifier already trusts, nothing else matters.
+A signature check needs three inputs: the signed statement bytes, the detached signature, and a public key the verifier already trusts. `akmon bundle prove-openssl` writes all three to a directory and prints the `openssl` command. Stock OpenSSL 3.x verifies it. That checks the signature. `agef-verify` also checks that the bundle's contents match what was signed, so run both.
 
-## Capture honesty
+## Capture level
 
-Akmon never overstates what a record contains.
+The capture level says how much content a record holds.
 
-- A reference-agent session, run by Akmon's own bundled agent, records `full` capture. It captured the events it claims to have captured, and it can be replayed deterministically.
-- An OpenTelemetry import (`akmon otel import` or `akmon seal <trace.json>`) is a faithful transcription of what the trace carried. It is labelled `full` only when every content slot is real; otherwise it is `partial` or `structural`, and `akmon bundle verify --require-capture full` fails on it. `akmon replay` refuses an import at any level: it is a record, not a replayable execution.
+- A reference-agent session, run by Akmon's own bundled agent, records `full` capture and can be replayed.
+- An OpenTelemetry import (`akmon otel import` or `akmon seal <trace.json>`) records what the trace carried. It is labelled `full` only when every content slot is real; otherwise it is `partial` or `structural`, and `akmon bundle verify --require-capture full` fails on it. `akmon replay` refuses an import at any level: it is a record, not a replayable execution.
+- A record whose configuration is missing, redacted or unrecognised has the level `unknown`. Redacted content is listed in every report.
 
-`--require-capture full` is the gate to use when a workflow must reject anything weaker than a full recording. Capture level is part of the record, so a verifier sees the honest level and decides whether it meets their bar.
+`unknown` and any redacted content also fail `--require-capture full`.
+
+`--require-capture full` is the gate to use when a workflow must reject anything weaker than a full recording. Capture level is part of the record, so a verifier sees it and decides whether it is enough. `full` means every recorded call has its content. It does not mean every call was recorded. See [Capture levels](../concepts/capture-levels.md).
 
 ## The reference agent runtime: side-effect control
 
@@ -59,8 +63,12 @@ File operations are constrained to project boundaries. Path traversal attempts a
 | Read | list/read/search | easier to auto-approve (`--yes`) |
 | Write | write/edit/patch | requires explicit confirmation/policy allow |
 | Shell | command execution | allowlisted/confirmed paths |
-| Network | web fetch/MCP-backed actions | policy-checked and traceable |
+| Network | web fetch, MCP calls | web fetch asks or follows policy; MCP needs policy rules |
 | Git mutating | add/commit/restore/etc. | confirmed or explicitly policy-approved |
+
+When nobody can answer (with `--output json`, or without a terminal), a request that needs approval is denied. The denial is listed in the run report as `unattended_denials`. See [Headless mode](../usage/headless.md).
+
+Under a configured policy, a tool that declares no permissions is denied, except `ask_followup`.
 
 ## Diff-first approvals
 
@@ -121,16 +129,26 @@ Recommended posture:
 - `staging`: tighter shell/network/tool posture for pre-prod automation.
 - `prod`: explicit-deny heavy posture with minimal mutation surface.
 
-The selected profile and pack contents feed the effective policy, and the effective policy is hashed into evidence as `policy_hash`. A governance change is therefore visible to CI even when the behavioral effect is subtle.
+The run report and the legacy evidence file hold a hash of the effective policy (`policy_hash`), so CI can see when the policy changed. The hash is not in the signed bundle.
 
 ## Network and SSRF posture
 
-`web_fetch` applies protections against common private-address and metadata-endpoint abuse patterns. This reduces risk from prompt injection that tries to exfiltrate internal data.
+`web_fetch` refuses private, loopback, link-local, shared and reserved addresses, including the IPv6 forms that carry an IPv4 address. It checks the addresses a name resolves to when it connects. Behind an HTTP proxy, the proxy resolves the name, so that last check does not cover it.
+
+Redirects are followed one at a time, at most five, and each hop is checked again. A redirect to another host needs its own approval unless a policy or `--yes-web` allows it.
+
+## Files and git
+
+`search` skips `.git` and environment files such as `.env`, `.envrc` and `.env.local` unless you name them or a policy decides. The `git` tool keeps files that policy denies reading out of its output.
+
+Shell rules are weaker than they look. They compare text. A policy that allows `git log` can still print a committed file that is denied by name, for example through a whole-tree diff. Use the `git` tool where read rules matter, and keep shell allow rules narrow. See [Git integration](./git.md) and [Policy profiles](./policy-profiles.md).
 
 ## Secrets handling
 
 Operational guidance:
 
+- the session journal and bundles hold prompts, tool output and file contents in clear text. Remove secrets with [`akmon redact`](../reference/redact.md) before you share a bundle,
+- a new journal is created readable by its owner only (directory `0700`, database `0600` on unix). The `0600` mode also applies to `~/.akmon/config.toml`,
 - keep keys in environment variables or secured config paths,
 - never paste production credentials into prompts,
 - rotate credentials immediately if leakage is suspected,
@@ -138,7 +156,7 @@ Operational guidance:
 
 ## What `--yes` is and is not
 
-`--yes` is a productivity flag, not a blanket "do anything" bypass. It primarily streamlines read-oriented operations. Mutating actions remain policy-gated.
+`--yes` is a productivity flag, not a blanket "do anything" bypass. It approves reads. Writes and shell commands still need your approval on a terminal, and are denied when nobody can be asked, unless a policy allows them.
 
 ## Reliability metrics are observability only
 

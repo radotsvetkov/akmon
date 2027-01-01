@@ -8,7 +8,7 @@ Developers, reviewers, and compliance engineers who need a portable, machine-che
 
 ## Where the evidence artifact sits
 
-> **Legacy.** The `evidence.v1` JSON file is an unsigned run summary from the bundled reference agent. It is not the evidence Akmon is built around. The signed, offline-verifiable record of a run is its sealed `.akmon` bundle: `akmon seal <session-id> --key signer.pk8`. `akmon evidence verify` still works in 3.0.0 but is deprecated and hidden from `--help`.
+> **Legacy.** The `evidence.v1` JSON file is an unsigned run summary from the bundled reference agent. It is not the evidence Akmon is built around. The signed, offline-verifiable record of a run is its sealed `.akmon` bundle: `akmon seal <session-id> --key signer.pk8`. `akmon evidence verify` still works but is deprecated and hidden from `--help`.
 
 The evidence artifact is the CI-facing summary of a reference-agent run. It is a deterministic JSON document that links the run's replay metadata, audit-chain integrity, policy decisions, tool timeline, reliability metrics, and touched files into one object a pipeline can verify in a single step.
 
@@ -30,7 +30,8 @@ This artifact comes only from Akmon's own reference agent. OpenTelemetry imports
 1. Run a headless session to produce evidence.
 
 ```bash
-akmon --task "run tests and summarize failures" --output json --yes | tee run.json
+akmon --policy-profile dev --shell-allow "cargo *" --yes --output json \
+  --task "run cargo test and summarize failures" | tee run.json
 ```
 
 2. Locate the evidence artifact path.
@@ -129,13 +130,13 @@ Consumers should validate the schema version before strict parsing.
 
 ## From in-repo evidence to a signed, offline-verifiable bundle
 
-The evidence artifact proves integrity to a party who can run Akmon against your repository. To hand the same session to a party who does not trust you and does not run your tools, export it as a signed AGEF bundle:
+The evidence artifact is unsigned. It helps checks inside your own pipeline. To hand the same session to a party who does not trust you and does not run your tools, export it as a signed AGEF bundle:
 
 1. Generate a signing key once: `akmon bundle keygen --out signer.pk8 --public-out signer.pub`.
 2. Seal the session: `akmon seal <session-id> --key signer.pk8 --output session.akmon`. Add `--operator-key operator.pk8 --operator-id you@org --role approver` to record the accountable operator.
-3. The recipient verifies with `agef-verify session.akmon --verify-key signer.pub --require-signature`, or with stock `openssl` after `akmon bundle prove-openssl`.
+3. The recipient verifies with `agef-verify session.akmon --verify-key signer.pub --require-signature`. The signature alone can be checked with `openssl` after `akmon bundle prove-openssl`.
 
-The evidence artifact and the bundle are anchored to the same content-addressed session, so the `session_final_hash` you gated on in CI is the head the signature covers.
+The two files describe the same session id. They are not linked by a hash: `session_final_hash` is the end of the audit-log chain, not the session head that the bundle signature covers.
 
 ## Troubleshooting
 
@@ -144,6 +145,8 @@ The evidence artifact and the bundle are anchored to the same content-addressed 
 ## Policy provenance and hash impact
 
 Evidence keeps the replay metadata `policy_hash`, which is computed from the effective runtime policy mode and config after the profile, pack, project-local, and override merge. Any change in the selected profile or pack contents deterministically changes `policy_hash`, so CI and PR systems can detect policy-governance drift even when behavior changes are subtle. See [Policy profiles and packs](./policy-profiles.md).
+
+`policy.prompted` counts requests a person was asked about. A request denied because nobody could be asked counts as a denial only.
 
 ## Migration note
 

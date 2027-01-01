@@ -11,7 +11,7 @@ Platform and release teams running the bundled agent non-interactively in CI who
 
 ## What you will have at the end
 
-- A reproducible headless run with a budget cap.
+- A headless run with a budget cap and an explicit policy.
 - A sealed `.akmon` bundle per run, self-verified by `akmon seal` and gated by `agef-verify --require-signature`.
 - The bundle and public key uploaded as build artifacts a reviewer can verify offline.
 
@@ -26,11 +26,20 @@ Platform and release teams running the bundled agent non-interactively in CI who
 1. Run the agent headless with JSON output and a budget cap.
 
 ```bash
-akmon --yes --output json \
+akmon --policy-profile dev --shell-allow "cargo *" \
+  --yes --output json \
   --max-budget-usd 2.00 \
   --task "run cargo test and summarize failures" \
   | tee run.json
 SESSION_ID="$(jq -r '.session_id' run.json)"
+```
+
+Nobody can approve anything in CI, so Akmon denies whatever the policy does not allow. `--policy-profile dev` allows `cargo` commands, and `--shell-allow` switches the shell tool on.
+
+A denied request does not fail the run: the exit code is still `0`. Fail the job yourself:
+
+```bash
+jq -e '.status == "success" and .reliability_metrics.policy_denials_total == 0' run.json
 ```
 
 2. Check the session in the local journal.
@@ -51,13 +60,16 @@ akmon seal "${SESSION_ID}" --key signer.pk8 --output session.akmon --format json
 agef-verify session.akmon --verify-key signer.pub --require-signature --require-capture full
 ```
 
-Exit `0` means the bundle is intact, signed by the trusted key, and a full recording. A missing or stripped signature is a hard failure (exit `1`). Exit `3` is an I/O or environment error.
+Exit `0` means the bundle is intact, signed by the trusted key, and holds the content of every recorded call. It does not prove that everything was recorded. A missing or stripped signature is a hard failure (exit `1`). Exit `3` is an I/O or environment error.
 
 5. Wire it into CI.
 
 ```yaml
 - name: Run Akmon headless
-  run: akmon --yes --output json --max-budget-usd 2.00 --task "run tests and summarize failures" | tee run.json
+  run: |
+    akmon --policy-profile dev --shell-allow "cargo *" --yes --output json \
+      --max-budget-usd 2.00 --task "run cargo test and summarize failures" | tee run.json
+    jq -e '.status == "success" and .reliability_metrics.policy_denials_total == 0' run.json
 
 - name: Extract session ID
   run: echo "SESSION_ID=$(jq -r '.session_id' run.json)" >> $GITHUB_ENV
@@ -83,6 +95,8 @@ Exit `0` means the bundle is intact, signed by the trusted key, and a full recor
 
 `AKMON_SIGNING_KEY_B64` is the base64 of `signer.pk8`, stored as a CI secret. The private key exists on disk only for the sealing step.
 
+To record when the bundle was sealed, add `--tsa-url <URL> --tsa-ca <FILE>` to `akmon seal`. Exit code `4` then means the bundle is signed but has no usable timestamp. See [Trusted timestamps](../guides/trusted-timestamps.md).
+
 CI artifact storage usually expires after a few weeks or months. If the bundles are evidence you must retain, copy them to immutable storage ([Retention and archiving](../guides/retention.md)).
 
 ## How a reviewer validates this
@@ -98,7 +112,7 @@ See [Verify evidence on an air-gapped machine](../use-cases/air-gapped-audit.md)
 - If CI fails before Akmon starts, check provider credentials in the runner environment.
 - If `akmon seal` rejects the key, regenerate it with `akmon bundle keygen`; `openssl genpkey` emits PKCS#8 v1, which Akmon rejects.
 - If `agef-verify --require-signature` fails but `seal` succeeded, the CI secret does not match the published `signer.pub`.
-- If policy denials block the run, inspect the run report and reconcile with the configured profile and packs.
+- If policy denials block the run, read `unattended_denials` and `policy_denials_total` in the run report, then adjust the profile, the packs or `--shell-allow`.
 
 ## See also
 

@@ -1,164 +1,125 @@
 # MCP integration guide
 
-MCP (Model Context Protocol) lets Akmon call external tools on demand: databases, issue trackers, internal APIs, docs systems, and more.
+MCP (Model Context Protocol) lets the bundled agent call tools that run on another server: databases, issue trackers, internal APIs.
 
-## What MCP gives you
+Akmon speaks MCP over HTTP. It sends JSON-RPC `tools/list` and `tools/call` requests to a URL. It does not start local (stdio) servers, so a server that only offers stdio needs an HTTP bridge in front of it.
 
-Without MCP, developers often paste large external context (schema dumps, issue text, docs) directly into prompts. That is expensive and fragile. MCP changes this model: the agent requests only the data it needs, when it needs it.
+## Add a server
 
-Benefits:
+```bash
+akmon config mcp add internal https://mcp.example.com/rpc
+akmon config mcp list
+akmon config mcp disable internal
+akmon config mcp remove internal
+```
 
-- keeps large datasets out of the core prompt context,
-- improves context-window efficiency,
-- reduces manual copy/paste operations,
-- allows repeatable integrations across projects.
-
-## Setting up MCP servers
-
-Example configuration in `~/.akmon/config.toml`:
+This writes an entry to `~/.akmon/config.toml`:
 
 ```toml
-[[mcp_servers]]
-name = "postgres"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/myapp"]
-
-[[mcp_servers]]
-name = "github"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
-env = { GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_..." }
-
-[[mcp_servers]]
-name = "filesystem"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/documents"]
+[[mcp]]
+name = "internal"
+url = "https://mcp.example.com/rpc"
+enabled = true
+scope = "user"
 ```
 
-Then inspect:
+For one run, pass the URL instead: `akmon --mcp-server https://mcp.example.com/rpc`.
+
+## Allow the tools
+
+**MCP calls are denied unless a policy allows them.** This holds in every mode, also on a terminal. A call passes four checks:
+
+| Rule | Must allow |
+| --- | --- |
+| `[mcp.servers]` | the server name |
+| `[mcp.tools]` | the tool name |
+| `[tools]` | the tool name, when the policy has `[tools]` rules; the built-in profiles do |
+| `[network]` | the host of the server |
+
+A policy pack for the server above and a tool called `search_issues`:
+
+```toml
+[mcp.servers]
+allow = ["internal"]
+
+[mcp.tools]
+allow = ["search_issues"]
+
+[tools]
+allow = ["search_issues"]
+
+[network]
+allow_domains = ["mcp.example.com"]
+```
 
 ```bash
-akmon config mcp list
-akmon config mcp test postgres
-akmon config mcp test github
+akmon --policy-profile dev --policy-pack .akmon/policy-packs/mcp.toml
 ```
 
-## Real workflow: database-driven development
+Notes on the rules:
 
-Scenario: you need SQLAlchemy models from a live schema and do not want to paste DDL.
+- Anything not on an allow list is denied already. Do not add `deny = ["*"]`: deny wins over allow, so it blocks the allowed entries too.
+- Write the server name exactly as it is configured. A server given by `--mcp-server` is named by its URL.
+- A call is denied when the same tool name comes from more than one server.
 
-```bash
-akmon --model claude-haiku-4-5-20251001
-```
+## URLs and credentials
 
-Prompt:
+- A URL with a username or password (`https://user:pass@host/`) does not work. Akmon refuses it.
+- A query string such as `?token=...` is sent as configured. Akmon hides it in everything it prints, including `akmon config mcp list --json`, `config mcp show` and `config show --json`. The full URL is in `~/.akmon/config.toml`.
+- Redirects to another host or port, or from `https` to `http`, are refused.
 
-```text
-Use available MCP tools to inspect the PostgreSQL schema, then generate SQLAlchemy models and CRUD routes that match current tables and relationships.
-```
+Give each server its own narrowly scoped credential. What a tool returns is recorded in the session and ends up in the sealed bundle.
 
-Expected behavior:
-
-1. agent discovers MCP tools for postgres,
-2. queries schema metadata via MCP tool calls,
-3. writes model files from real schema,
-4. verifies via project test/lint commands.
-
-## Real workflow: GitHub issue execution
-
-Prompt:
-
-```text
-Use GitHub MCP to read issue #47, implement the requested change, and create a commit message referencing the issue number.
-```
-
-Expected behavior:
-
-- reads issue content directly from GitHub,
-- finds local files to change,
-- produces implementation + verification commands,
-- prepares commit summary linked to issue context.
-
-## Real workflow: external filesystem context
-
-Prompt:
-
-```text
-Read ~/documents/api-spec.md via filesystem MCP and update this repository's API handlers to match it.
-```
-
-This is useful when specs, contracts, or governance docs live outside the repository root.
-
-## Building a custom MCP server (minimal Python example)
+## A small server to test with
 
 ```python
 #!/usr/bin/env python3
 import json
-import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
-TOOLS = [{"name": "hello_company", "description": "Returns internal greeting"}]
+TOOLS = [{
+    "name": "hello_company",
+    "description": "Returns an internal greeting",
+    "inputSchema": {"type": "object", "properties": {}},
+}]
 
-for line in sys.stdin:
-    req = json.loads(line)
-    method = req.get("method")
-    rid = req.get("id")
-    if method == "tools/list":
-        print(json.dumps({"id": rid, "result": {"tools": TOOLS}}), flush=True)
-    elif method == "tools/call":
-        name = req.get("params", {}).get("name")
-        if name == "hello_company":
-            print(json.dumps({"id": rid, "result": {"content": "hello from internal system"}}), flush=True)
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply = {"jsonrpc": "2.0", "id": request.get("id")}
+        if request["method"] == "tools/list":
+            reply["result"] = {"tools": TOOLS}
+        elif request["method"] == "tools/call" and request["params"]["name"] == "hello_company":
+            reply["result"] = {"content": [{"type": "text", "text": "hello from internal system"}]}
         else:
-            print(json.dumps({"id": rid, "error": {"message": "unknown tool"}}), flush=True)
+            reply["error"] = {"code": -32601, "message": "unknown method or tool"}
+        body = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+HTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
 ```
 
-Wire this script as an MCP server command in config.
+Run it, then:
 
-## Safety and policy model
-
-MCP is not a bypass:
-
-- calls still pass through Akmon policy checks,
-- potentially destructive actions can still require confirmation,
-- audit logs still record actions and outcomes.
-
-### MCP governance policy dimensions
-
-In configured policy mode, MCP is governed by explicit server/tool rules:
-
-```toml
-[mcp.servers]
-allow = ["github-prod"]
-deny = ["*"]
-
-[mcp.tools]
-allow = ["search_issues"]
-deny = ["*"]
+```bash
+akmon config mcp add hello http://127.0.0.1:8765/
 ```
 
-This example allows exactly one server/tool pair and denies all others.
+`add` reports how many tools the server listed. To let the agent call the tool, allow the server `hello`, the tool `hello_company` and the domain `127.0.0.1`. The built-in profiles deny `127.0.0.1`, so use a policy file of your own with `--policy-override` and no profile.
 
-Fail-closed behavior:
+## Audit fields
 
-- missing or malformed MCP context denies,
-- ambiguous MCP context (same tool name from multiple servers) denies,
-- parent policy modes without configured MCP rules deny.
+Policy and tool rows in the legacy [audit log](./audit-log.md) carry `mcp_server`, `mcp_tool` and, for policy rows, `decision_reason`.
 
-### Audit enrichment for MCP actions
+## Troubleshooting
 
-Policy and MCP tool outcome audit rows include:
-
-- `mcp_server`
-- `mcp_tool`
-- `decision_reason` (policy rows)
-
-Treat MCP servers like production dependencies: least privilege, scoped credentials, and explicit ownership.
-
-## Common mistakes and troubleshooting
-
-- **Server starts locally but `mcp test` fails:** check command path and env vars.
-- **Tool missing in session:** verify server is enabled and reachable from runtime shell.
-- **Slow responses:** reduce response size in MCP server output; return focused payloads.
-- **Risky action exposure:** split read-only and write-capable tools into separate servers/credentials.
-- **MCP call denied by policy:** check `[mcp.servers]` and `[mcp.tools]` allow/deny rules, then inspect audit `decision_reason`.
-- **Unexpected fail-closed deny:** ensure MCP tool names are unique across servers or scope policy to one server.
+- **A call is denied:** the message in `tool_calls` or the audit row names the check that refused it. Work through the four rules above.
+- **The tool is missing:** check that the server is enabled and that `akmon config mcp add` listed tools.
+- **`akmon config mcp test` reports a status such as 501:** the test sends a plain request, and a server that answers `POST` only may refuse it. Calls can still work.
+- **Slow responses:** return smaller payloads from the server.
