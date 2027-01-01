@@ -166,12 +166,14 @@ impl Fixture {
     }
 }
 
+/// Head (request line and headers) and body of each request a [`Server`] saw.
+type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 /// An HTTP server on a free local port that answers every request with `answer(body)` and records
 /// the requests. It lives until the test process ends.
 struct Server {
     url: String,
-    /// Head (request line and headers) and body of each request.
-    seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    seen: Requests,
 }
 
 fn serve(answer: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) -> Server {
