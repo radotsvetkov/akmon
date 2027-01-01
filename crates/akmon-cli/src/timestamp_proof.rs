@@ -14,6 +14,7 @@ use crate::otel_cmd::shell_quote;
 
 /// What the user has to supply and know for the printed commands.
 pub(crate) const TIMESTAMP_COMMAND_NOTE: &str = "replace tsa-ca.pem with the TSA's CA certificate, obtained from the TSA and not from this bundle; \
+-partial_chain lets that certificate be one that another CA signed; \
 -attime is the time the token claims, so that the check still works after the TSA certificate \
 expires; openssl does not check revocation here";
 
@@ -106,7 +107,7 @@ fn plan_one(
         .unix_timestamp();
     let [statement_name, token_name] = timestamp_file_names(position);
     let openssl_command = format!(
-        "openssl ts -verify -data {} -in {} -token_in -CAfile tsa-ca.pem -attime {at}",
+        "openssl ts -verify -data {} -in {} -token_in -CAfile tsa-ca.pem -partial_chain -attime {at}",
         shell_quote(&command_path(out_dir, &statement_name)),
         shell_quote(&command_path(out_dir, &token_name)),
     );

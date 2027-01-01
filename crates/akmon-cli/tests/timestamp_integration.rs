@@ -543,7 +543,11 @@ fn t_a_failing_tsa_does_not_cost_the_seal() {
 
 #[test]
 fn t_prove_openssl_exports_timestamps_only_when_there_are_any() {
-    let fixture = Fixture::sealed();
+    let mut fixture = Fixture::sealed();
+    // Like the CAs of public TSAs, this one is itself signed by another CA, which the user lacks.
+    let ca = fixture.root.issue("Cross-signed CA", &Profile::ca());
+    fixture.signer = ca.issue("Test TSA", &Profile::tsa());
+    std::fs::write(fixture.path("ca.pem"), ca.pem()).expect("write CA");
     let prove = || {
         let out = akmon(&[
             "bundle",
@@ -577,7 +581,10 @@ fn t_prove_openssl_exports_timestamps_only_when_there_are_any() {
     assert_eq!(read("statement_path"), statement);
     assert_eq!(read("token_path"), token);
     let command = exported["openssl_command"].as_str().expect("command");
-    assert!(command.ends_with("-attime 1780315200"), "{command}");
+    assert!(
+        command.ends_with("-partial_chain -attime 1780315200"),
+        "{command}"
+    );
 
     // The printed command works as printed, with the CA saved as tsa-ca.pem.
     let Some(bin) = openssl() else { return };
