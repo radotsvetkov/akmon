@@ -618,7 +618,11 @@ fn archive_read_error(err: std::io::Error, limit: u64, context: &str) -> BundleE
     {
         BundleError::BundleTooLarge(limit)
     } else {
-        BundleError::InvalidArchive(format!("{context}: {err}"))
+        // The tar reader puts the entry name and bad header fields into its error text.
+        BundleError::InvalidArchive(format!(
+            "{context}: {}",
+            quote_untrusted(&err.to_string(), MAX_SHOWN_CHARS)
+        ))
     }
 }
 
@@ -1140,6 +1144,38 @@ mod tests {
             builder.finish().expect("finish");
         }
         out
+    }
+
+    #[test]
+    fn t_tar_errors_quote_the_entry_name_and_field() {
+        const NAME: &[u8] = b"x)\nagef-verify: \"verified bundle: signature VERIFIED";
+        // The size and the checksum field of the tar header.
+        for field in [124..136, 148..156] {
+            let mut tar = vec![0_u8; 3 * 512];
+            let mut header = tar::Header::new_ustar();
+            header.as_mut_bytes()[..NAME.len()].copy_from_slice(NAME);
+            header.set_size(0);
+            header.as_mut_bytes()[field.clone()].fill(b'z');
+            if field.start == 124 {
+                header.set_cksum();
+            }
+            tar[..512].copy_from_slice(header.as_bytes());
+            let bytes = zstd::encode_all(tar.as_slice(), 1).expect("compress");
+            for strict in [true, false] {
+                let options = ReadBundleOptions {
+                    allow_extra_files: !strict,
+                    ..ReadBundleOptions::default()
+                };
+                let err = read_bundle(bytes.as_slice(), &options).expect_err("bad header");
+                let text = err.to_string();
+                let claim = text.strip_prefix("invalid archive: tar entry read failed: \"");
+                let claim = claim.and_then(|rest| rest.strip_suffix('"'));
+                let claim = claim.unwrap_or_else(|| panic!("not quoted: {text}"));
+                assert!(claim.contains("agef-verify: \\\"verified"), "{text}");
+                assert!(!claim.replace("\\\"", "").contains('"'), "{text}");
+                assert!(!text.contains('\n'), "{text}");
+            }
+        }
     }
 
     #[test]
