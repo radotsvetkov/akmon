@@ -129,7 +129,7 @@ fn event_entry(event: &NormalizedEvent, budget: &mut Budget) -> Map<String, Valu
 }
 
 /// Inserts the further values of attributes that were given more than once.
-fn insert_repeated(
+pub(crate) fn insert_repeated(
     obj: &mut Map<String, Value>,
     shadowed: &[(String, AnyValue)],
     budget: &mut Budget,

@@ -9,9 +9,10 @@ use crate::content::{ContentSources, Slot, json_or_text, read_tool_value};
 use crate::objects::metadata_envelope_bytes;
 use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv::{self, GenAiEventClass, classify_event};
+use crate::structural::insert_repeated;
 use crate::value::{AnyValue, json_double};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Largest single metadata value recorded in the config object, in JSON bytes.
 const MAX_VALUE_BYTES: usize = 256 * 1024;
@@ -175,20 +176,35 @@ fn cache_write_tokens(span: &NormalizedSpan) -> Option<&AnyValue> {
 
 /// Metadata of one call for its `calls` entry, merged over the spans that describe
 /// it. The first value of an attribute wins; a different one, from another span or
-/// from an event, is listed under `differing_attributes`.
+/// from an event, is listed under `differing_attributes`. Status messages that are not
+/// the error message of the call are listed under `status_messages`.
 pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> Map<String, Value> {
     let mut named: Map<String, Value> = Map::new();
     let mut other: Map<String, Value> = Map::new();
     let mut refs: Map<String, Value> = Map::new();
     let mut differing: Vec<Value> = Vec::new();
     let mut exceptions: Vec<Value> = Vec::new();
+    let mut status_messages: Vec<Value> = Vec::new();
+    // The first failure is recorded with the event of the call.
+    let sealed_failure = spans.iter().find_map(|s| failure(s));
+    let mut messages: HashSet<&str> = HashSet::new();
     for span in spans {
-        if let Some(system) = attr(span, semconv::SYSTEM_DEPRECATED) {
-            if attr(span, semconv::PROVIDER_NAME).is_none() {
-                named
-                    .entry("provider".to_owned())
-                    .or_insert_with(|| system.to_json());
+        let sealed_message = sealed_failure.as_ref().and_then(|f| f.message.as_deref());
+        if let Some(message) = span.status.message.as_deref() {
+            if sealed_message != Some(message) && messages.insert(message) {
+                let mut entry = Map::new();
+                insert_str(&mut entry, "span_id", Some(&span.span_id));
+                let message = budget.admit_content(Value::from(message));
+                entry.insert("message".to_owned(), message);
+                status_messages.push(Value::Object(entry));
             }
+        }
+        if let Some(provider) =
+            attr(span, semconv::PROVIDER_NAME).or_else(|| attr(span, semconv::SYSTEM_DEPRECATED))
+        {
+            named
+                .entry("provider".to_owned())
+                .or_insert_with(|| provider.to_json());
         }
         if let Some(tokens) = cache_write_tokens(span) {
             named
@@ -205,6 +221,10 @@ pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> M
             let value = value.to_json();
             let (target, name) = match NAMED.iter().find(|(k, _)| k == key) {
                 Some((_, name)) => (&mut named, (*name).to_owned()),
+                None if key == semconv::SYSTEM_DEPRECATED => (&mut named, "provider".to_owned()),
+                None if is_cache_write_key(key) => {
+                    (&mut named, "cache_write_input_tokens".to_owned())
+                }
                 None if !is_extra_metadata(key) => continue,
                 None if key.starts_with("gen_ai.") && key.ends_with(semconv::REF_SUFFIX) => {
                     (&mut refs, key.clone())
@@ -229,7 +249,9 @@ pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> M
             if classify_event(&event.name) == GenAiEventClass::Exception
                 && !event.attributes.is_empty()
             {
-                exceptions.push(Value::Object(budget.admit_all(event.attributes_json())));
+                let mut exception = budget.admit_all(event.attributes_json());
+                insert_repeated(&mut exception, &event.shadowed, budget);
+                exceptions.push(Value::Object(exception));
             }
         }
     }
@@ -242,6 +264,7 @@ pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> M
     for (name, list) in [
         ("differing_attributes", differing),
         ("exceptions", exceptions),
+        ("status_messages", status_messages),
     ] {
         if !list.is_empty() {
             out.insert(name.to_owned(), Value::Array(list));
@@ -250,15 +273,18 @@ pub(crate) fn call_metadata(spans: &[&NormalizedSpan], budget: &mut Budget) -> M
     out
 }
 
+fn is_cache_write_key(key: &str) -> bool {
+    matches!(
+        key,
+        semconv::USAGE_CACHE_WRITE_INPUT_TOKENS | semconv::USAGE_CACHE_CREATION_INPUT_TOKENS
+    )
+}
+
 /// True for a metadata attribute with a name of its own in a `calls` entry.
 pub(crate) fn is_named_metadata(key: &str) -> bool {
     NAMED.iter().any(|(k, _)| *k == key)
-        || matches!(
-            key,
-            semconv::SYSTEM_DEPRECATED
-                | semconv::USAGE_CACHE_WRITE_INPUT_TOKENS
-                | semconv::USAGE_CACHE_CREATION_INPUT_TOKENS
-        )
+        || key == semconv::SYSTEM_DEPRECATED
+        || is_cache_write_key(key)
 }
 
 /// True for a metadata attribute that has no name of its own in a `calls` entry.
