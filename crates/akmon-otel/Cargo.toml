@@ -20,6 +20,9 @@ time = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# Not used by the importer. akmon-bundle enables `raw_value` for the whole `akmon` binary, which
+# changes how every `Value` is parsed, so the importer's tests must run with it as well.
+serde_json = { workspace = true, features = ["raw_value"] }
 # Same crate as above; the `test-utils` feature exposes `MemorySessionGraph`
 # (the in-memory `SessionGraph`) for tests only, keeping it out of the library
 # build. This is not a new dependency.

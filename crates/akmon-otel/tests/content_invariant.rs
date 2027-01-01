@@ -632,3 +632,35 @@ fn log_records_of_another_trace_are_reported_unless_one_was_selected() {
     assert_eq!(got.report.unjoined_log_records, 0);
     assert!(got.notices().contains("belong to a trace"));
 }
+
+/// `levels` JSON texts inside each other, each below 120 arrays and under serde_json's private
+/// raw-value key. Every level used to start a new parse with a fresh recursion limit
+/// (RUSTSEC-2026-0650). `\u` escapes keep the growth per level small.
+fn nested_raw_values(levels: usize) -> String {
+    (0..levels).fold("1".to_owned(), |inner, _| {
+        let text = format!("{}{inner}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+    })
+}
+
+#[test]
+fn nested_private_raw_value_content_does_not_overflow_the_stack() {
+    let nested = nested_raw_values(200);
+    // As message content: a well-formed trace whose attribute text is hostile.
+    let messages = format!(r#"[{{"role":"user","parts":[{{"type":"text","content":{nested}}}]}}]"#);
+    let attributes = vec![
+        s("gen_ai.input.messages", &messages),
+        s("gen_ai.tool.call.arguments", &nested),
+    ];
+    let hostile = trace(&[
+        span("c1", "chat", (0, 1), attributes),
+        span("c2", "chat", (1, 2), qa("q", "a")),
+    ]);
+    let got = import(&hostile.to_string());
+    assert!(got.kinds().contains(&"provider_call"));
+    // As the trace itself: refused or ignored, but never a crash.
+    let _ = try_import(&nested);
+    let _ = try_import(&format!(r#"{{"resourceSpans":[],"extra":{nested}}}"#));
+}

@@ -215,14 +215,30 @@ fn is_known_role(role: &str) -> bool {
     )
 }
 
+/// Nesting depth from which [`opened`] leaves strings as they are.
+const MAX_OPENED_DEPTH: usize = 128;
+
 /// The value with every string that holds a JSON structure replaced by that structure,
 /// because some forms carry as text what others carry as structure.
+///
+/// Each string is a JSON document with a recursion limit of its own, so a hostile trace could hide
+/// any number of documents inside each other and overflow the stack. Strings below
+/// [`MAX_OPENED_DEPTH`] levels therefore stay text, which bounds the total depth.
 pub(crate) fn opened(value: &Value) -> Value {
-    match opened_once(value) {
-        Value::Array(items) => items.iter().map(opened).collect(),
+    opened_at(value, 0)
+}
+
+fn opened_at(value: &Value, depth: usize) -> Value {
+    let value = if depth < MAX_OPENED_DEPTH {
+        opened_once(value)
+    } else {
+        value.clone()
+    };
+    match value {
+        Value::Array(items) => items.iter().map(|v| opened_at(v, depth + 1)).collect(),
         Value::Object(object) => object
             .iter()
-            .map(|(key, field)| (key.clone(), opened(field)))
+            .map(|(key, field)| (key.clone(), opened_at(field, depth + 1)))
             .collect::<Map<String, Value>>()
             .into(),
         scalar => scalar,
