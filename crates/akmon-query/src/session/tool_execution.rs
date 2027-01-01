@@ -250,7 +250,7 @@ where
                 }
             }
 
-            self.note_successful_file_tool_for_handoff(&tool_result);
+            self.note_file_changes(&tool_result);
             let message = match &tool_result.output {
                 ToolOutput::Success { content } => content.clone(),
                 ToolOutput::Error { message, .. } => message.clone(),
@@ -351,27 +351,33 @@ where
         Ok(())
     }
 
-    pub(super) fn note_successful_file_tool_for_handoff(&mut self, r: &ToolCallResult) {
-        if !r.success {
-            return;
-        }
-        let rel: Option<PathBuf> = match r.tool_name.as_str() {
-            "write_file" | "edit" => r
-                .arguments
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from),
-            "apply_patch" => r
-                .arguments
-                .get("file_path")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from),
-            _ => None,
+    /// Adds the files that this call changed to the session's touched files.
+    pub(super) fn note_file_changes(&mut self, r: &ToolCallResult) {
+        let argument = |key: &str| {
+            let path = r.arguments.get(key).and_then(Value::as_str);
+            path.map(PathBuf::from).into_iter().collect::<Vec<_>>()
         };
-        if let Some(pb) = rel
-            && !self.modified_paths.contains(&pb)
-        {
-            self.modified_paths.push(pb);
+        let is_dry_run = r.arguments.get("dry_run").and_then(Value::as_bool) == Some(true);
+        let changed = match (r.tool_name.as_str(), &r.output) {
+            _ if is_dry_run => Vec::new(),
+            ("write_file" | "edit", ToolOutput::Success { .. }) => argument("path"),
+            ("apply_patch", ToolOutput::Success { .. }) => argument("file_path"),
+            ("patch", ToolOutput::Success { .. }) => r
+                .arguments
+                .get("patch")
+                .and_then(Value::as_str)
+                .and_then(akmon_tools::patch_write_relative_paths)
+                .unwrap_or_default(),
+            // A patch that could not be undone after a failed write names what it left changed.
+            ("patch" | "apply_patch", ToolOutput::Error { message, .. }) => {
+                akmon_tools::paths_left_changed(message)
+            }
+            _ => Vec::new(),
+        };
+        for path in changed {
+            if !self.modified_paths.contains(&path) {
+                self.modified_paths.push(path);
+            }
         }
     }
 }

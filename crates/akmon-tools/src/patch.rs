@@ -1,6 +1,9 @@
-//! Apply unified diffs to existing UTF-8 files inside the sandbox (atomic writes).
+//! Apply unified diffs to existing UTF-8 files inside the sandbox.
+//!
+//! A patch is applied to all of its files or to none: every result is computed before the first
+//! write, and a failed write puts back the files written before it.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -16,6 +19,7 @@ use crate::context::ToolContext;
 use crate::diff_render::unified_diff_text;
 use crate::file_change_set::{ChangeSetMode, FileChange, FileChangeSet, diff_stats_from_unified};
 use crate::output::{ToolErrorCode, ToolOutput};
+use crate::patch_parse::{PatchSegment, parse_unified_patch};
 
 fn patch_file_permissions() -> &'static [Permission] {
     static CELL: OnceLock<[Permission; 1]> = OnceLock::new();
@@ -53,83 +57,226 @@ fn relative_path_display(file: &Path, sandbox_root: &Path) -> Option<String> {
         .map(|p| p.to_string_lossy().replace('\\', "/"))
 }
 
-/// Strips optional `a/` or `b/` git diff prefixes from a header path.
-fn strip_ab_prefix(s: &str) -> &str {
-    let t = s.trim();
-    t.strip_prefix("a/")
-        .or_else(|| t.strip_prefix("b/"))
-        .unwrap_or(t)
-}
-
 /// True when the `---` side indicates a non-existent file (new file in git diffs).
 fn is_dev_null(s: &str) -> bool {
     s == "/dev/null"
 }
 
-/// Splits a multi-file unified diff into single-file segments (diffy rejects multiple `---` in one string).
-pub(crate) fn split_unified_patches(raw: &str) -> Vec<String> {
-    let normalized = raw.replace('\r', "");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut starts: Vec<usize> = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        if line.starts_with("--- ") {
-            starts.push(i);
-        }
-    }
-    if starts.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (i, &start) in starts.iter().enumerate() {
-        let end = starts.get(i + 1).copied().unwrap_or(lines.len());
-        let chunk = lines[start..end].join("\n");
-        out.push(chunk);
-    }
-    out
+/// Lists unique sandbox-relative paths that this patch would write, for policy checks.
+///
+/// Returns [`None`] if the text holds no patch for a file, or is malformed.
+pub fn patch_write_relative_paths(patch_text: &str) -> Option<Vec<PathBuf>> {
+    let segments = parse_unified_patch(patch_text).ok()?;
+    let paths: BTreeSet<PathBuf> = segments
+        .iter()
+        .map(|segment| segment.target().map(PathBuf::from))
+        .collect::<Option<_>>()?;
+    Some(paths.into_iter().collect())
 }
 
-/// Every file path named in a single-file segment's `---` / `+++` headers (a/ b/ prefixes
-/// stripped, forward slashes, `/dev/null` skipped). `None` when the segment does not parse.
-pub(crate) fn header_relative_paths(chunk: &str) -> Option<Vec<String>> {
-    let patch = Patch::from_str(chunk).ok()?;
-    Some(
-        [patch.original(), patch.modified()]
-            .into_iter()
-            .flatten()
-            .map(strip_ab_prefix)
-            .filter(|p| !p.is_empty() && !is_dev_null(p))
-            .map(|p| p.replace('\\', "/"))
-            .collect(),
+/// Starts the list of files in the error for a patch that could not be undone.
+const LEFT_CHANGED: &str = "\nfiles left changed: ";
+
+/// Paths of the files that a failed `patch` or `apply_patch` call left changed, from its error.
+#[must_use]
+pub fn paths_left_changed(error_message: &str) -> Vec<PathBuf> {
+    error_message
+        .rsplit_once(LEFT_CHANGED)
+        .and_then(|(_, list)| serde_json::from_str::<Vec<PathBuf>>(list).ok())
+        .unwrap_or_default()
+}
+
+/// One file of a patch, with its content before and after all segments for it.
+struct PlannedFile {
+    resolved: PathBuf,
+    display_path: String,
+    original: String,
+    patched: String,
+}
+
+fn error(code: ToolErrorCode, message: impl Into<String>) -> ToolOutput {
+    ToolOutput::Error {
+        code,
+        message: message.into(),
+    }
+}
+
+fn io_error(e: &std::io::Error, action: &str, path: &str) -> ToolOutput {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        error(ToolErrorCode::NotFound, format!("path not found: {path}"))
+    } else {
+        error(
+            ToolErrorCode::PermissionDenied,
+            format!("could not {action} {path}: {e}"),
+        )
+    }
+}
+
+/// Resolves and reads the file that `path` names, checking that it can be patched.
+async fn read_target(ctx: &ToolContext, path: &str) -> Result<(PathBuf, String), ToolOutput> {
+    crate::write_file::refuse_final_component_symlink(ctx, path).await?;
+    let resolved = match ctx.resolve_path(path) {
+        Ok(p) => p,
+        Err(SandboxError::PathEscape { .. }) => {
+            return Err(error(
+                ToolErrorCode::PathEscape,
+                format!("path escapes sandbox: {path}"),
+            ));
+        }
+        Err(SandboxError::Canonicalize(e)) => return Err(io_error(&e, "resolve", path)),
+    };
+    let meta = fs::metadata(&resolved)
+        .await
+        .map_err(|e| io_error(&e, "stat", path))?;
+    if !meta.is_file() {
+        return Err(error(
+            ToolErrorCode::NotAFile,
+            format!("not a regular file: {path}"),
+        ));
+    }
+    let bytes = fs::read(&resolved)
+        .await
+        .map_err(|e| io_error(&e, "read", path))?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        error(
+            ToolErrorCode::BinaryContent,
+            format!("file is not valid UTF-8: {path}"),
+        )
+    })?;
+    Ok((resolved, content))
+}
+
+/// Computes the result of every segment without writing anything.
+async fn plan(
+    segments: &[PatchSegment],
+    ctx: &ToolContext,
+) -> Result<Vec<PlannedFile>, ToolOutput> {
+    let mut files: Vec<PlannedFile> = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let number = index + 1;
+        let patch = Patch::from_str(&segment.hunks).map_err(|e| {
+            error(
+                ToolErrorCode::InvalidArgs,
+                format!("invalid unified diff (segment {number}): {e}"),
+            )
+        })?;
+        if segment.original.as_deref().is_some_and(is_dev_null) {
+            return Err(error(
+                ToolErrorCode::InvalidArgs,
+                "creating new files via patch is not supported; only existing files can be patched",
+            ));
+        }
+        if segment.modified.as_deref().is_some_and(is_dev_null) {
+            return Err(error(
+                ToolErrorCode::InvalidArgs,
+                "deleting files via patch is not supported; only existing files can be patched",
+            ));
+        }
+        let Some(path) = segment.target() else {
+            return Err(error(
+                ToolErrorCode::InvalidArgs,
+                format!("patch segment {number} is missing a usable file path in ---/+++ headers"),
+            ));
+        };
+
+        let (resolved, original) = read_target(ctx, path).await?;
+        let known = files.iter().position(|f| f.resolved == resolved);
+        let current = known.map_or(original.as_str(), |i| files[i].patched.as_str());
+        let patched = apply(current, &patch).map_err(|e| {
+            error(
+                ToolErrorCode::PatchFailed,
+                format!(
+                    "could not apply patch to {path}: {e} — file content may have changed since the patch was generated. No file was changed."
+                ),
+            )
+        })?;
+        match known {
+            Some(i) => files[i].patched = patched,
+            None => files.push(PlannedFile {
+                display_path: relative_path_display(&resolved, ctx.primary_root().as_path())
+                    .unwrap_or_else(|| path.to_owned()),
+                resolved,
+                original,
+                patched,
+            }),
+        }
+    }
+    Ok(files)
+}
+
+/// Writes every planned file, or puts back those already written when one write fails.
+async fn write_all(files: &[PlannedFile], ctx: &ToolContext) -> Result<(), ToolOutput> {
+    for (index, file) in files.iter().enumerate() {
+        let Err(e) = atomic_write_in_sandbox(ctx, &file.resolved, file.patched.as_bytes()).await
+        else {
+            continue;
+        };
+        let mut left_changed = Vec::new();
+        for written in files[..index].iter().rev() {
+            let restored =
+                atomic_write_in_sandbox(ctx, &written.resolved, written.original.as_bytes()).await;
+            if restored.is_err() {
+                left_changed.push(written.display_path.clone());
+            }
+        }
+        return Err(error(
+            ToolErrorCode::PermissionDenied,
+            write_failure_message(&file.display_path, &e.to_string(), &left_changed),
+        ));
+    }
+    Ok(())
+}
+
+/// Error for a failed write. [`paths_left_changed`] reads the list back.
+fn write_failure_message(path: &str, cause: &str, left_changed: &[String]) -> String {
+    if left_changed.is_empty() {
+        return format!("write failed for {path}: {cause}. No file was changed.");
+    }
+    let list = serde_json::Value::from(left_changed.to_vec());
+    format!(
+        "write failed for {path}: {cause}. Files written before it could not be restored.{LEFT_CHANGED}{list}"
     )
 }
 
-/// Target path string (sandbox-relative, forward slashes) from a parsed [`Patch`].
-fn target_relative_path(patch: &Patch<'_, str>) -> Option<String> {
-    let raw = patch.modified().or_else(|| patch.original())?;
-    let stripped = strip_ab_prefix(raw);
-    if stripped.is_empty() {
-        return None;
+/// Applies `segments` to their files: all of them, or none.
+pub(crate) async fn apply_segments(
+    segments: &[PatchSegment],
+    dry_run: bool,
+    ctx: &ToolContext,
+) -> ToolOutput {
+    let files = match plan(segments, ctx).await {
+        Ok(files) => files,
+        Err(output) => return output,
+    };
+    if !dry_run && let Err(output) = write_all(&files, ctx).await {
+        return output;
     }
-    Some(stripped.replace('\\', "/"))
-}
-
-/// Lists unique sandbox-relative paths that this patch would write, for policy checks.
-///
-/// Returns [`None`] if the text has no `---` headers or any segment fails to parse.
-pub fn patch_write_relative_paths(patch_text: &str) -> Option<Vec<PathBuf>> {
-    let chunks = split_unified_patches(patch_text);
-    if chunks.is_empty() {
-        return None;
+    let changes = files
+        .iter()
+        .map(|file| {
+            let diff = unified_diff_text(&file.original, &file.patched, &file.display_path);
+            let (lines_added, lines_removed, lines_changed) = diff_stats_from_unified(&diff);
+            FileChange {
+                path: file.display_path.clone(),
+                diff,
+                lines_added,
+                lines_removed,
+                lines_changed,
+            }
+        })
+        .collect();
+    let mode = if dry_run {
+        ChangeSetMode::DryRun
+    } else {
+        ChangeSetMode::Applied
+    };
+    match serde_json::to_string(&FileChangeSet::from_files(mode, changes)) {
+        Ok(content) => ToolOutput::Success { content },
+        Err(e) => error(
+            ToolErrorCode::PermissionDenied,
+            format!("serialize patch result: {e}"),
+        ),
     }
-    let mut set: HashSet<PathBuf> = HashSet::new();
-    for chunk in &chunks {
-        let patch = Patch::from_str(chunk).ok()?;
-        let rel = target_relative_path(&patch)?;
-        set.insert(PathBuf::from(rel));
-    }
-    let mut v: Vec<PathBuf> = set.into_iter().collect();
-    v.sort();
-    Some(v)
 }
 
 /// Registers the `patch` tool: unified diff application to existing files.
@@ -140,7 +287,7 @@ impl Tool for PatchTool {
     }
 
     fn description(&self) -> &str {
-        "Apply a unified diff patch to one or more files. Use this for larger changes that affect multiple locations in a file. The patch must be in standard unified diff format (--- a/file, +++ b/file, @@ lines)."
+        "Apply a unified diff patch to one or more files. Use this for larger changes that affect multiple locations in a file. The patch must be in standard unified diff format (--- a/file, +++ b/file, @@ lines); plain `git diff` output works. All files are changed, or none. It cannot create, delete, rename or change the mode of files."
     }
 
     fn required_permissions(&self) -> &[Permission] {
@@ -180,178 +327,9 @@ impl Tool for PatchTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let chunks = split_unified_patches(patch_text);
-        if chunks.is_empty() {
-            return ToolOutput::Error {
-                code: ToolErrorCode::InvalidArgs,
-                message: "patch must contain at least one unified diff file header (--- )".into(),
-            };
-        }
-
-        let sandbox_root = ctx.primary_root();
-        let mut file_changes: Vec<FileChange> = Vec::new();
-
-        for (seg_ix, chunk) in chunks.iter().enumerate() {
-            let patch = match Patch::from_str(chunk) {
-                Ok(p) => p,
-                Err(e) => {
-                    let seg = seg_ix + 1;
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::InvalidArgs,
-                        message: format!("invalid unified diff (segment {seg}): {e}"),
-                    };
-                }
-            };
-
-            if patch
-                .original()
-                .is_some_and(|o| is_dev_null(strip_ab_prefix(o)))
-            {
-                return ToolOutput::Error {
-                    code: ToolErrorCode::InvalidArgs,
-                    message: "creating new files via patch is not supported; only existing files can be patched".into(),
-                };
-            }
-
-            let rel_str = match target_relative_path(&patch) {
-                Some(s) if !s.is_empty() => s,
-                _ => {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::InvalidArgs,
-                        message: format!(
-                            "patch segment {} is missing a usable file path in ---/+++ headers",
-                            seg_ix + 1
-                        ),
-                    };
-                }
-            };
-
-            if let Err(out) =
-                crate::write_file::refuse_final_component_symlink(ctx, rel_str.as_str()).await
-            {
-                return out;
-            }
-            let resolved = match ctx.resolve_path(rel_str.as_str()) {
-                Ok(p) => p,
-                Err(SandboxError::PathEscape { .. }) => {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::PathEscape,
-                        message: format!("path escapes sandbox: {rel_str}"),
-                    };
-                }
-                Err(SandboxError::Canonicalize(e)) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::NotFound,
-                            message: format!("path not found: {rel_str}"),
-                        };
-                    }
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::PermissionDenied,
-                        message: format!("could not resolve path: {e}"),
-                    };
-                }
-            };
-
-            let meta = match fs::metadata(&resolved).await {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::NotFound,
-                        message: format!("path not found: {rel_str}"),
-                    };
-                }
-                Err(e) => {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::PermissionDenied,
-                        message: format!("could not stat path: {e}"),
-                    };
-                }
-            };
-
-            if !meta.is_file() {
-                return ToolOutput::Error {
-                    code: ToolErrorCode::NotAFile,
-                    message: format!("not a regular file: {rel_str}"),
-                };
-            }
-
-            let bytes = match fs::read(&resolved).await {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::NotFound,
-                        message: format!("path not found: {rel_str}"),
-                    };
-                }
-                Err(e) => {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::PermissionDenied,
-                        message: format!("could not read file: {e}"),
-                    };
-                }
-            };
-
-            let content = match std::str::from_utf8(&bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::BinaryContent,
-                        message: format!("file is not valid UTF-8: {rel_str}"),
-                    };
-                }
-            };
-
-            let new_content = match apply(content, &patch) {
-                Ok(s) => s,
-                Err(e) => {
-                    let hunk = e.to_string();
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::PatchFailed,
-                        message: format!(
-                            "could not apply patch to {rel_str}: {hunk} — file content may have changed since the patch was generated"
-                        ),
-                    };
-                }
-            };
-
-            if !dry_run {
-                match atomic_write_in_sandbox(ctx, &resolved, new_content.as_bytes()).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::PermissionDenied,
-                            message: format!("write failed for {rel_str}: {e}"),
-                        };
-                    }
-                }
-            }
-
-            let display_path = relative_path_display(&resolved, sandbox_root.as_path())
-                .unwrap_or_else(|| rel_str.clone());
-            let unified = unified_diff_text(content, &new_content, display_path.as_str());
-            let (lines_added, lines_removed, lines_changed) = diff_stats_from_unified(&unified);
-            file_changes.push(FileChange {
-                path: display_path,
-                diff: unified,
-                lines_added,
-                lines_removed,
-                lines_changed,
-            });
-        }
-
-        let mode = if dry_run {
-            ChangeSetMode::DryRun
-        } else {
-            ChangeSetMode::Applied
-        };
-        let payload = FileChangeSet::from_files(mode, file_changes);
-        match serde_json::to_string(&payload) {
-            Ok(content) => ToolOutput::Success { content },
-            Err(e) => ToolOutput::Error {
-                code: ToolErrorCode::PermissionDenied,
-                message: format!("serialize patch result: {e}"),
-            },
+        match parse_unified_patch(patch_text) {
+            Ok(segments) => apply_segments(&segments, dry_run, ctx).await,
+            Err(message) => error(ToolErrorCode::InvalidArgs, message),
         }
     }
 }
@@ -646,5 +624,164 @@ mod tests {
             panic!("expected error");
         };
         assert_eq!(code, ToolErrorCode::PathEscape);
+    }
+
+    /// A project with these files, and the outcome of applying `patch` to it.
+    async fn patched(files: &[(&str, &str)], patch: &str) -> (tempfile::TempDir, ToolOutput) {
+        let dir = tempfile::tempdir().expect("tmp");
+        for (name, content) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, content).expect("w");
+        }
+        let out = PatchTool::new()
+            .execute(json!({ "patch": patch }), &ctx(dir.path()))
+            .await;
+        (dir, out)
+    }
+
+    fn read(dir: &tempfile::TempDir, name: &str) -> String {
+        std::fs::read_to_string(dir.path().join(name)).expect("read")
+    }
+
+    #[tokio::test]
+    async fn two_file_patches_apply_with_and_without_trailing_context() {
+        for (patch, a) in [
+            (
+                "--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,2 +1,2 @@\n-alpha\n+A\n beta\n\
+                 --- a/src/b.txt\n+++ b/src/b.txt\n@@ -1,2 +1,2 @@\n-alpha\n+B\n beta\n",
+                "A\nbeta\n",
+            ),
+            (
+                "--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,1 @@\n-alpha\n+A\n\
+                 --- a/src/b.txt\n+++ b/src/b.txt\n@@ -1,1 +1,1 @@\n-alpha\n+B",
+                "A\nbeta\n",
+            ),
+        ] {
+            let files = [
+                ("src/a.txt", "alpha\nbeta\n"),
+                ("src/b.txt", "alpha\nbeta\n"),
+            ];
+            let (dir, out) = patched(&files, patch).await;
+            assert!(matches!(out, ToolOutput::Success { .. }), "{out:?}");
+            assert_eq!(read(&dir, "src/a.txt"), a);
+            assert_eq!(read(&dir, "src/b.txt"), "B\nbeta\n");
+        }
+    }
+
+    /// Runs the real `git diff`, so that the format cannot drift from what git prints.
+    #[tokio::test]
+    async fn plain_git_diff_output_applies_to_all_files() {
+        let old = [
+            ("a.sql", "-- drop\nx\ny\n"),
+            ("sub/caf\u{e9} 1.txt", "one\ntwo\n"),
+            ("z.txt", "no newline"),
+        ];
+        let new = ["x\n++ y\ny\n", "one\r\ntwo\nthree\n", "still none"];
+        let (dir, _) = patched(&old, "").await;
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).expect("utf-8")
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        for ((name, _), content) in old.iter().zip(new) {
+            std::fs::write(dir.path().join(name), content).expect("w");
+        }
+        let diff = git(&["diff"]);
+        assert!(diff.contains("index ") && diff.contains("\\303"), "{diff}");
+
+        let paths = patch_write_relative_paths(&diff).expect("paths");
+        assert_eq!(paths, old.map(|(name, _)| PathBuf::from(name)));
+        let (applied, out) = patched(&old, &diff).await;
+        assert!(matches!(out, ToolOutput::Success { .. }), "{out:?}\n{diff}");
+        for ((name, _), content) in old.iter().zip(new) {
+            assert_eq!(read(&applied, name), content);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_patch_that_fails_on_a_later_file_changes_nothing() {
+        let (dir, out) = patched(
+            &[("a.txt", "a\n"), ("b.txt", "b\n")],
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n\
+             --- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-other\n+B\n",
+        )
+        .await;
+        let ToolOutput::Error { code, message } = out else {
+            panic!("expected error");
+        };
+        assert_eq!(code, ToolErrorCode::PatchFailed);
+        assert!(message.contains("b.txt") && message.contains("No file was changed"));
+        assert_eq!(read(&dir, "a.txt"), "a\n");
+    }
+
+    #[tokio::test]
+    async fn two_segments_for_one_file_build_on_each_other() {
+        let (dir, out) = patched(
+            &[("a.txt", "1\n2\n")],
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-1\n+one\n\
+             --- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-2\n+two\n",
+        )
+        .await;
+        assert!(matches!(out, ToolOutput::Success { .. }), "{out:?}");
+        assert_eq!(read(&dir, "a.txt"), "one\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_file_is_refused_and_policy_sees_its_path() {
+        let patch = "--- a/a.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n";
+        assert_eq!(
+            patch_write_relative_paths(patch),
+            Some(vec![PathBuf::from("a.txt")])
+        );
+        let (dir, out) = patched(&[("a.txt", "a\n")], patch).await;
+        assert!(matches!(out, ToolOutput::Error { .. }));
+        assert_eq!(read(&dir, "a.txt"), "a\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_write_puts_back_the_files_written_before_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("mkdir");
+        std::fs::write(dir.path().join("a.txt"), "a\n").expect("w");
+        std::fs::write(locked.join("b.txt"), "b\n").expect("w");
+        let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m));
+        mode(0o555).expect("chmod");
+        if std::fs::write(locked.join("probe"), "").is_ok() {
+            return; // Running as root: permissions do not stop the write.
+        }
+        let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n\
+                     --- a/locked/b.txt\n+++ b/locked/b.txt\n@@ -1 +1 @@\n-b\n+B\n";
+        let out = PatchTool::new()
+            .execute(json!({ "patch": patch }), &ctx(dir.path()))
+            .await;
+        mode(0o755).expect("chmod");
+        let ToolOutput::Error { message, .. } = out else {
+            panic!("expected error");
+        };
+        assert!(message.contains("No file was changed"), "{message}");
+        assert_eq!(read(&dir, "a.txt"), "a\n");
+    }
+
+    #[test]
+    fn files_that_could_not_be_restored_are_named_and_read_back() {
+        let left = ["a.txt".to_owned(), "x\n\"y\".txt".to_owned()];
+        let message = write_failure_message("b.txt", "disk full", &left);
+        assert!(message.contains("write failed for b.txt: disk full"));
+        assert_eq!(paths_left_changed(&message), left.map(PathBuf::from));
+        let clean = write_failure_message("b.txt", "disk full", &[]);
+        assert!(paths_left_changed(&clean).is_empty());
     }
 }

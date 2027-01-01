@@ -5,12 +5,13 @@ use std::sync::OnceLock;
 
 use akmon_core::Permission;
 use async_trait::async_trait;
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 
 use crate::Tool;
 use crate::context::ToolContext;
 use crate::output::{ToolErrorCode, ToolOutput};
-use crate::patch::{PatchTool, header_relative_paths, split_unified_patches};
+use crate::patch::apply_segments;
+use crate::patch_parse::{PatchSegment, parse_hunks, parse_unified_patch};
 
 fn apply_patch_permissions() -> &'static [Permission] {
     static CELL: OnceLock<[Permission; 1]> = OnceLock::new();
@@ -32,63 +33,46 @@ fn comparable_path(p: &str) -> String {
         .join("/")
 }
 
-/// Prepends `---` / `+++` headers when the model sends only `@@` hunks; ensures a single-file diff.
+/// Parses the patch for the file `rel`; the body may be `@@` hunks alone.
 ///
 /// When the body carries its own headers, every header path must name `file_path`: policy is
 /// evaluated on `file_path`, so a header pointing elsewhere (e.g. `.git/config`) is rejected
 /// instead of silently writing a file the policy never saw.
-fn normalize_single_file_patch(rel: &str, patch_body: &str) -> Result<String, ToolOutput> {
+fn parse_single_file_patch(rel: &str, patch_body: &str) -> Result<PatchSegment, ToolOutput> {
+    let invalid = |message: String| ToolOutput::Error {
+        code: ToolErrorCode::InvalidArgs,
+        message,
+    };
     let rel = rel.replace('\\', "/");
-    let rel = rel.trim_start_matches('/').to_string();
+    let rel = rel.trim_start_matches('/');
     if rel.is_empty() {
-        return Err(ToolOutput::Error {
-            code: ToolErrorCode::InvalidArgs,
-            message: "\"file_path\" must not be empty".into(),
-        });
+        return Err(invalid("\"file_path\" must not be empty".into()));
     }
 
-    let body = patch_body.replace('\r', "");
-    let trimmed = body.trim_start();
-    let full = if trimmed.starts_with("--- ") {
-        body
-    } else {
-        format!("--- a/{rel}\n+++ b/{rel}\n{trimmed}")
+    let body = patch_body.trim_start();
+    if body.starts_with("@@") {
+        return parse_hunks(rel, body).map_err(invalid);
+    }
+    let mut segments = parse_unified_patch(body).map_err(invalid)?;
+    let (Some(segment), true) = (segments.pop(), segments.is_empty()) else {
+        return Err(invalid(
+            "apply_patch applies to one file only; use the `patch` tool for multi-file diffs"
+                .into(),
+        ));
     };
 
-    let chunks = split_unified_patches(&full);
-    if chunks.is_empty() {
-        return Err(ToolOutput::Error {
-            code: ToolErrorCode::InvalidArgs,
-            message:
-                "patch must contain at least one hunk (or a full unified diff with --- headers)"
-                    .into(),
-        });
+    let expected = comparable_path(rel);
+    let other = [&segment.original, &segment.modified]
+        .into_iter()
+        .flatten()
+        .find(|h| *h != "/dev/null" && comparable_path(h) != expected);
+    if let Some(other) = other {
+        return Err(invalid(format!(
+            "patch header names `{other}` but file_path is `{rel}`; apply_patch only patches \
+             the file named by file_path (use the `patch` tool for header-addressed diffs)"
+        )));
     }
-    if chunks.len() > 1 {
-        return Err(ToolOutput::Error {
-            code: ToolErrorCode::InvalidArgs,
-            message:
-                "apply_patch applies to one file only; use the `patch` tool for multi-file diffs"
-                    .into(),
-        });
-    }
-
-    let expected = comparable_path(&rel);
-    let headers = header_relative_paths(&chunks[0]).ok_or_else(|| ToolOutput::Error {
-        code: ToolErrorCode::InvalidArgs,
-        message: "patch ---/+++ headers could not be parsed".into(),
-    })?;
-    if let Some(other) = headers.iter().find(|h| comparable_path(h) != expected) {
-        return Err(ToolOutput::Error {
-            code: ToolErrorCode::InvalidArgs,
-            message: format!(
-                "patch header names `{other}` but file_path is `{rel}`; apply_patch only patches \
-                 the file named by file_path (use the `patch` tool for header-addressed diffs)"
-            ),
-        });
-    }
-
-    Ok(full)
+    Ok(segment)
 }
 
 /// Single-file unified diff helper: explicit path + patch text (like `git apply` for one file).
@@ -164,7 +148,7 @@ impl Tool for ApplyPatchTool {
             }
         };
 
-        let full = match normalize_single_file_patch(path_str, patch_text) {
+        let segment = match parse_single_file_patch(path_str, patch_text) {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -173,9 +157,7 @@ impl Tool for ApplyPatchTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        PatchTool::new()
-            .execute(json!({ "patch": full, "dry_run": dry_run }), ctx)
-            .await
+        apply_segments(&[segment], dry_run, ctx).await
     }
 }
 

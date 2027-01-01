@@ -303,3 +303,62 @@ async fn t_permission_gate_failure_does_not_break_policy() {
     assert_eq!(tool_msgs.len(), 1);
     assert!(tool_msgs[0].content.contains('z'));
 }
+
+#[tokio::test]
+async fn patched_files_are_listed_as_touched() {
+    let sid = Uuid::new_v4();
+    let j = test_journal_sid(sid);
+    let tmp = tempfile::tempdir().expect("tmp");
+    std::fs::write(tmp.path().join("a.txt"), "a\n").expect("a");
+    std::fs::write(tmp.path().join("b.txt"), "b\n").expect("b");
+    let seq = SeqProvider::new(vec![
+        vec![Ok(StreamEvent::Done {
+            stop_reason: StopReason::ToolUse,
+            tool_calls: vec![ModelToolCall {
+                id: "w1".into(),
+                name: "patch".into(),
+                arguments: json!({"patch": "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-b\n+B\n"}),
+            }],
+        })],
+        vec![Ok(StreamEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            tool_calls: vec![],
+        })],
+    ]);
+    let mut session = AgentSession::new(
+        AgentConfig {
+            max_iterations: 5,
+            confirmation_timeout_secs: 30,
+            session_id: sid,
+            auto_commit: false,
+            max_completion_tokens: None,
+            subagent_style: false,
+            max_budget_usd: None,
+            fallback_model: None,
+            model_estimates: Vec::new(),
+        },
+        Arc::new(PolicyEngine::new(PolicyEngineMode::Interactive)),
+        Arc::new(seq),
+        vec![Box::new(akmon_tools::PatchTool::new())],
+        test_sandbox(tmp.path()),
+        None,
+        false,
+        j,
+    )
+    .expect("session");
+    session.test_set_permission_allow_all_writes(true);
+    let (tx, _rx) = mpsc::channel(64);
+    let mut no_policy = None;
+    session
+        .run("task".into(), tx, &mut no_policy, &mut None, None)
+        .await
+        .expect("run");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("b.txt")).expect("b"),
+        "B\n"
+    );
+    assert_eq!(
+        session.modified_paths,
+        [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+    );
+}
