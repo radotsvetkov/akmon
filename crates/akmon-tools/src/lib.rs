@@ -11,8 +11,11 @@ mod diff_render;
 mod edit;
 mod file_change_set;
 mod git;
+mod git_args;
+mod git_filter;
 pub mod journaling;
 mod list_directory;
+
 mod mcp_client;
 mod memory_write;
 mod output;

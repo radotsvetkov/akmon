@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use akmon_core::{PolicyEngine, Sandbox, SandboxError};
+use akmon_core::{
+    Permission, PolicyConfig, PolicyEngine, PolicyEngineMode, PolicyVerdict, Sandbox, SandboxError,
+    policy_subject_path,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -91,5 +94,40 @@ impl ToolContext {
     /// Project (sandbox) root directory; subprocess tools use this as `current_dir`.
     pub fn primary_root(&self) -> PathBuf {
         self.sandbox.primary_root().to_path_buf()
+    }
+
+    /// Explicit rules in force, or `None` when the user approves actions instead (or nothing is
+    /// allowed automatically), in which case the approval of the call itself governs.
+    fn configured_policy(&self) -> Option<&PolicyConfig> {
+        match self.policy.mode() {
+            PolicyEngineMode::Configured(cfg) => Some(cfg),
+            _ => None,
+        }
+    }
+
+    /// Whether explicit policy rules are in force (see [`Self::policy_denies_read`]).
+    pub(crate) fn has_configured_policy(&self) -> bool {
+        self.configured_policy().is_some()
+    }
+
+    /// Whether configured rules deny reading `path`.
+    ///
+    /// The session checks only the paths named in a tool's arguments. A tool that reaches further
+    /// files from there (a directory walk, a diff) must ask this for each of them.
+    pub(crate) fn policy_denies_read(&self, path: &Path) -> bool {
+        self.policy_denies(path, |path| Permission::ReadFile { path })
+    }
+
+    /// Whether configured rules deny writing `path` (see [`Self::policy_denies_read`]).
+    pub(crate) fn policy_denies_write(&self, path: &Path) -> bool {
+        self.policy_denies(path, |path| Permission::WriteFile { path })
+    }
+
+    fn policy_denies(&self, path: &Path, permission: fn(PathBuf) -> Permission) -> bool {
+        self.configured_policy().is_some_and(|cfg| {
+            let subject = policy_subject_path(path, self.sandbox.primary_root());
+            let (verdict, _) = cfg.evaluate_permission(&permission(subject));
+            matches!(verdict, PolicyVerdict::Deny)
+        })
     }
 }

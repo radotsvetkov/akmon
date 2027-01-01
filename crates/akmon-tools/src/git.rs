@@ -13,6 +13,11 @@ use tokio::process::Command as TokioCommand;
 
 use crate::Tool;
 use crate::context::ToolContext;
+use crate::git_args::{GitArgs, Grammar, Role, stash_ref, validate_revision};
+use crate::git_filter::{
+    Overwrite, SAFE_DIFF, argv, commit_excludes, diff_excludes, filtered_log, pathspecs,
+    refuse_denied_writes,
+};
 use crate::output::{ToolErrorCode, ToolOutput};
 
 /// Wall-clock limit for each git subprocess.
@@ -20,7 +25,7 @@ const GIT_TIMEOUT_SECS: u64 = 30;
 /// Max diff/show text returned before truncation notice.
 const MAX_DIFF_CHARS: usize = 8000;
 /// Max `git log` lines returned.
-const MAX_LOG_LINES: usize = 50;
+pub(crate) const MAX_LOG_LINES: usize = 50;
 
 /// Subcommands that must never be forwarded to git.
 const DISALLOWED: &[&str] = &[
@@ -37,6 +42,46 @@ const DISALLOWED: &[&str] = &[
 /// Runs git in `root` with non-interactive env and a wall-clock timeout.
 async fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     run_command_with_timeout("git", root, args, Duration::from_secs(GIT_TIMEOUT_SECS)).await
+}
+
+/// Configuration forced for every command built from tool arguments: file names relative to the
+/// repository root, and no extra output or contents switched on by user configuration.
+const FORCED_CONFIG: [&str; 6] = [
+    "-c",
+    "diff.relative=false",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "log.showSignature=false",
+];
+
+/// [`run_git`] for owned arguments, with [`FORCED_CONFIG`] applied.
+pub(crate) async fn run_git_args(
+    root: &Path,
+    args: &[String],
+) -> Result<std::process::Output, String> {
+    let all: Vec<&str> = FORCED_CONFIG
+        .into_iter()
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    run_git(root, &all).await
+}
+
+/// Runs git and returns its standard output, or a tool error when it fails.
+pub(crate) async fn run_git_text(
+    root: &Path,
+    args: &[String],
+    label: &str,
+) -> Result<String, ToolOutput> {
+    run_git_args(root, args)
+        .await
+        .and_then(|out| output_json_or_err(out, label))
+        .map_err(|e| git_error(ToolErrorCode::SubprocessFailed, e))
+}
+
+/// Shorthand for a [`ToolOutput::Error`].
+pub(crate) fn git_error(code: ToolErrorCode, message: String) -> ToolOutput {
+    ToolOutput::Error { code, message }
 }
 
 /// Runs `program` in `root` with non-interactive env and `timeout`.
@@ -60,6 +105,11 @@ async fn run_command_with_timeout(
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "echo")
+        // These change how the pathspecs built by this crate are interpreted.
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -111,14 +161,18 @@ fn git_placeholder_permissions() -> &'static [akmon_core::Permission] {
     .as_slice()
 }
 
-fn json_string_array(args: &JsonValue) -> Vec<String> {
-    args.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
+/// The `args` array. Anything but strings is an error, so the tool never runs a command that
+/// differs from the one the policy check saw.
+fn string_args(args: Option<&JsonValue>) -> Result<Vec<String>, String> {
+    let invalid = || "\"args\" must be an array of strings".to_string();
+    match args {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(invalid))
+            .collect(),
+        Some(_) => Err(invalid()),
+    }
 }
 
 fn validate_subcommand(sub: &str) -> Result<(), String> {
@@ -132,32 +186,341 @@ fn validate_subcommand(sub: &str) -> Result<(), String> {
 
 fn validate_paths_in_sandbox(ctx: &ToolContext, paths: &[String]) -> Result<(), ToolOutput> {
     for p in paths {
-        if p.starts_with('-') {
-            continue;
-        }
         if ctx.resolve_path(p).is_err() {
-            return Err(ToolOutput::Error {
-                code: ToolErrorCode::InvalidArgs,
-                message: format!("path escapes sandbox or is invalid: {p}"),
-            });
+            return Err(git_error(
+                ToolErrorCode::InvalidArgs,
+                format!("path escapes sandbox or is invalid: {p}"),
+            ));
         }
     }
     Ok(())
 }
 
-fn validate_git_argv(ctx: &ToolContext, argv: &[String]) -> Result<(), ToolOutput> {
-    const DISALLOWED_FLAGS: [&str; 5] = ["--git-dir", "--work-tree", "-C", "--no-index", "--bare"];
-    for arg in argv {
-        for flag in DISALLOWED_FLAGS {
-            if arg == flag || arg.starts_with(&format!("{flag}=")) {
-                return Err(ToolOutput::Error {
-                    code: ToolErrorCode::InvalidArgs,
-                    message: format!("git flag `{flag}` is not allowed"),
-                });
-            }
+/// Parses `argv` for a subcommand whose operands are all paths.
+fn parse_with_paths(
+    ctx: &ToolContext,
+    grammar: Grammar,
+    argv: &[String],
+) -> Result<GitArgs, ToolOutput> {
+    let parsed = parse_args(grammar, argv)?;
+    validate_paths_in_sandbox(ctx, &parsed.operands)?;
+    Ok(parsed)
+}
+
+fn parse_args(grammar: Grammar, argv: &[String]) -> Result<GitArgs, ToolOutput> {
+    GitArgs::parse(grammar, argv).map_err(|m| git_error(ToolErrorCode::InvalidArgs, m))
+}
+
+fn no_operands(parsed: &GitArgs, what: &str) -> Result<(), ToolOutput> {
+    match parsed.operands.first() {
+        None => Ok(()),
+        Some(extra) => Err(git_error(
+            ToolErrorCode::InvalidArgs,
+            format!("git {what} takes no argument: {extra}"),
+        )),
+    }
+}
+
+/// Cuts contents to [`MAX_DIFF_CHARS`]; returns whether it did.
+fn truncate_diff(text: &mut String) -> bool {
+    let truncated = text.len() > MAX_DIFF_CHARS;
+    if truncated {
+        akmon_core::truncate_string_at_char_boundary(text, MAX_DIFF_CHARS);
+        text.push_str("\n[diff truncated — use args to narrow scope]");
+    }
+    truncated
+}
+
+/// Serializes a result, adding the number of files withheld by policy when there are any.
+fn success(mut payload: JsonValue, withheld: usize) -> ToolOutput {
+    if withheld > 0
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("files_withheld_by_policy".into(), json!(withheld));
+    }
+    ToolOutput::Success {
+        content: serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+    }
+}
+
+async fn git_diff(
+    ctx: &ToolContext,
+    root: &Path,
+    args: &[String],
+) -> Result<ToolOutput, ToolOutput> {
+    let parsed = parse_with_paths(ctx, Grammar::Diff, args)?;
+    let sides = parsed.args_with(&[Role::Select]);
+    let excludes = diff_excludes(ctx, root, &sides, &parsed.operands).await?;
+    let mut tail = argv(&SAFE_DIFF, &parsed.flag_args());
+    tail.extend(excludes.pathspecs(&parsed.operands));
+    let (files, insertions, deletions) = parse_diff_stat(root, &tail).await;
+    let mut diff = run_git_text(root, &argv(&["diff"], &tail), "diff").await?;
+    let truncated = truncate_diff(&mut diff);
+    Ok(success(
+        json!({
+            "args": args,
+            "diff": diff,
+            "truncated": truncated,
+            "files_changed": files,
+            "insertions": insertions,
+            "deletions": deletions,
+        }),
+        excludes.count(),
+    ))
+}
+
+/// Whether the output depends on file contents. Besides printing them, `-S` and `-G` disclose
+/// whether a file contains a given text.
+fn reveals_contents(parsed: &GitArgs) -> bool {
+    parsed.has_role(Role::Patch) || parsed.has(&["-S", "-G"])
+}
+
+async fn git_log(
+    ctx: &ToolContext,
+    root: &Path,
+    args: &[String],
+) -> Result<ToolOutput, ToolOutput> {
+    let parsed = parse_with_paths(ctx, Grammar::Log, args)?;
+    let (log, withheld, more) = if ctx.has_configured_policy() && reveals_contents(&parsed) {
+        filtered_log(ctx, root, &parsed).await?
+    } else {
+        let mut git = argv(&["log"], &[]);
+        git.extend(SAFE_DIFF.map(String::from));
+        if args.is_empty() {
+            git.extend(["--oneline".to_string(), "-10".to_string()]);
+        }
+        git.extend(parsed.flag_args());
+        git.extend(pathspecs(&parsed.operands));
+        (run_git_text(root, &git, "log").await?, 0, false)
+    };
+    let shown: Vec<&str> = log.lines().take(MAX_LOG_LINES).collect();
+    Ok(success(
+        json!({
+            "args": if args.is_empty() { json!(["--oneline", "-10"]) } else { json!(args) },
+            "log": shown.join("\n"),
+            "truncated": more || log.lines().count() > MAX_LOG_LINES,
+        }),
+        withheld,
+    ))
+}
+
+async fn git_show(
+    ctx: &ToolContext,
+    root: &Path,
+    args: &[String],
+) -> Result<ToolOutput, ToolOutput> {
+    let parsed = parse_with_paths(ctx, Grammar::Show, args)?;
+    let mut git = argv(&["show", "--stat"], &[]);
+    git.extend(SAFE_DIFF.map(String::from));
+    git.extend(parsed.flag_args());
+    let withheld = if reveals_contents(&parsed) {
+        // Resolve HEAD once so the files checked belong to the commit that is shown.
+        let head = argv(&["rev-parse", "--verify", "HEAD"], &[]);
+        let commit = run_git_text(root, &head, "show").await?.trim().to_string();
+        let excludes = commit_excludes(ctx, root, std::slice::from_ref(&commit)).await?;
+        git.push(commit);
+        git.extend(excludes.pathspecs(&parsed.operands));
+        excludes.count()
+    } else {
+        git.push("HEAD".into());
+        git.extend(pathspecs(&parsed.operands));
+        0
+    };
+    let mut text = run_git_text(root, &git, "show").await?;
+    let truncated = truncate_diff(&mut text);
+    Ok(success(
+        json!({
+            "commit": "HEAD",
+            "author": "",
+            "date": "",
+            "message": "",
+            "diff": text,
+            "truncated": truncated,
+        }),
+        withheld,
+    ))
+}
+
+async fn git_add(
+    ctx: &ToolContext,
+    root: &Path,
+    args: &[String],
+) -> Result<ToolOutput, ToolOutput> {
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-p" || a == "--patch")
+    {
+        return Err(git_error(
+            ToolErrorCode::InvalidArgs,
+            "Interactive git add is not supported. Pass specific file paths instead.".into(),
+        ));
+    }
+    let parsed = parse_with_paths(ctx, Grammar::Add, args)?;
+    let mut git = argv(&["add"], &parsed.flag_args());
+    git.extend(pathspecs(&parsed.operands));
+    run_git_text(root, &git, "add").await?;
+    Ok(success(
+        json!({ "staged": parsed.operands, "success": true }),
+        0,
+    ))
+}
+
+async fn git_restore(
+    ctx: &ToolContext,
+    root: &Path,
+    args: &[String],
+) -> Result<ToolOutput, ToolOutput> {
+    let parsed = parse_with_paths(ctx, Grammar::Restore, args)?;
+    if parsed.operands.is_empty() {
+        return Err(git_error(
+            ToolErrorCode::InvalidArgs,
+            "restore requires at least one file path in args".into(),
+        ));
+    }
+    let mut source = None;
+    for flag in &parsed.flags {
+        if matches!(flag.name, "-s" | "--source")
+            && let Some(rev) = flag.value.as_deref()
+        {
+            validate_revision(rev).map_err(|m| git_error(ToolErrorCode::InvalidArgs, m))?;
+            source = Some(rev);
         }
     }
-    validate_paths_in_sandbox(ctx, argv)
+    let index_only = parsed.has(&["-S", "--staged"]) && !parsed.has(&["-W", "--worktree"]);
+    if !index_only {
+        let paths = &parsed.operands;
+        refuse_denied_writes(ctx, root, Overwrite::Restore { source, paths }).await?;
+    }
+    let mut git = argv(&["restore"], &parsed.flag_args());
+    git.extend(pathspecs(&parsed.operands));
+    run_git_text(root, &git, "restore").await?;
+    Ok(success(
+        json!({ "restored": parsed.operands, "success": true }),
+        0,
+    ))
+}
+
+async fn git_branch(root: &Path, args: &[String]) -> Result<ToolOutput, ToolOutput> {
+    let parsed = parse_args(Grammar::Branch, args)?;
+    if let Some(bad) = parsed.operands.iter().find(|o| o.starts_with('-')) {
+        return Err(git_error(
+            ToolErrorCode::InvalidArgs,
+            format!("invalid git revision or branch name: {bad:?}"),
+        ));
+    }
+    let mut git = argv(&["branch"], &parsed.flag_args());
+    git.extend(parsed.operands.iter().cloned());
+    let stdout = run_git_text(root, &git, "branch").await?;
+    if args.is_empty() {
+        let current = run_git(root, &["branch", "--show-current"])
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let branches: Vec<&str> = stdout
+            .lines()
+            .map(|l| l.trim().trim_start_matches('*').trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        return Ok(success(
+            json!({ "current": current, "branches": branches }),
+            0,
+        ));
+    }
+    let action = if parsed.has(&["-d", "-D", "--delete"]) {
+        "deleted"
+    } else {
+        "created"
+    };
+    Ok(success(
+        json!({
+            "success": true,
+            "action": action,
+            "branch": parsed.operands.first().cloned().unwrap_or_default(),
+        }),
+        0,
+    ))
+}
+
+async fn git_stash(
+    ctx: &ToolContext,
+    root: &Path,
+    args: &[String],
+) -> Result<ToolOutput, ToolOutput> {
+    let invalid = |m: String| git_error(ToolErrorCode::InvalidArgs, m);
+    // `git stash` and `git stash -u` mean `git stash push ...`.
+    let (action, rest) = match args.split_first() {
+        Some((first, rest)) if !first.starts_with('-') => (first.as_str(), rest),
+        _ => ("push", args),
+    };
+    let mut withheld = 0;
+    let git = match action {
+        "list" => {
+            let parsed = parse_args(Grammar::StashList, rest)?;
+            no_operands(&parsed, "stash list")?;
+            argv(&["stash", "list"], &parsed.flag_args())
+        }
+        "show" => {
+            // `git stash show` accepts no pathspec, so show the equivalent diff instead.
+            let parsed = parse_args(Grammar::StashShow, rest)?;
+            let stash = stash_ref(&parsed.operands).map_err(invalid)?;
+            let sides = [format!("{stash}^1"), stash];
+            let excludes = diff_excludes(ctx, root, &sides, &[]).await?;
+            withheld = excludes.count();
+            let mut git = argv(&["diff"], &[]);
+            git.extend(SAFE_DIFF.map(String::from));
+            if parsed.flags.is_empty() {
+                git.push("--stat".into());
+            }
+            git.extend(parsed.flag_args());
+            git.extend(sides);
+            git.extend(excludes.pathspecs(&[]));
+            git
+        }
+        "push" | "save" => {
+            let mut parsed = parse_args(Grammar::StashPush, rest)?;
+            let mut git = argv(&["stash", "push"], &parsed.flag_args());
+            if action == "save" && !parsed.operands.is_empty() {
+                git.push(format!("--message={}", parsed.operands.join(" ")));
+                parsed.operands.clear();
+            }
+            validate_paths_in_sandbox(ctx, &parsed.operands)?;
+            let change = Overwrite::StashPush {
+                untracked: parsed.has(&["-u", "--include-untracked"]),
+                paths: &parsed.operands,
+            };
+            refuse_denied_writes(ctx, root, change).await?;
+            git.extend(pathspecs(&parsed.operands));
+            git
+        }
+        "pop" | "apply" => {
+            let parsed = parse_args(Grammar::StashPop, rest)?;
+            let stash = stash_ref(&parsed.operands).map_err(invalid)?;
+            let change = Overwrite::StashApply { stash: &stash };
+            refuse_denied_writes(ctx, root, change).await?;
+            let mut git = argv(&["stash", action], &parsed.flag_args());
+            git.push(stash);
+            git
+        }
+        "drop" => {
+            let parsed = parse_args(Grammar::StashDrop, rest)?;
+            let mut git = argv(&["stash", "drop"], &parsed.flag_args());
+            git.push(stash_ref(&parsed.operands).map_err(invalid)?);
+            git
+        }
+        "clear" if rest.is_empty() => argv(&["stash", "clear"], &[]),
+        other => {
+            return Err(invalid(format!(
+                "git stash {other} is not allowed. Allowed: list, show, push, save, pop, apply, drop, clear"
+            )));
+        }
+    };
+    let mut text = run_git_text(root, &git, "stash").await?;
+    truncate_diff(&mut text);
+    Ok(success(
+        json!({ "success": true, "action": action, "output": text.trim() }),
+        withheld,
+    ))
 }
 
 /// After a successful `edit` or `write_file`, stage and commit the touched file (best-effort).
@@ -250,10 +613,7 @@ fn collapse_for_message(s: &str) -> String {
 }
 
 async fn parse_diff_stat(root: &Path, diff_args: &[String]) -> (u32, u32, u32) {
-    let mut cmd_args = vec!["diff".to_string(), "--stat".to_string()];
-    cmd_args.extend(diff_args.iter().cloned());
-    let argv_refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
-    let Ok(out) = run_git(root, &argv_refs).await else {
+    let Ok(out) = run_git_args(root, &argv(&["diff", "--stat"], diff_args)).await else {
         return (0, 0, 0);
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -337,7 +697,10 @@ impl Tool for GitTool {
             };
         }
 
-        let argv = json_string_array(args.get("args").unwrap_or(&JsonValue::Null));
+        let argv = match string_args(args.get("args")) {
+            Ok(argv) => argv,
+            Err(m) => return git_error(ToolErrorCode::InvalidArgs, m),
+        };
 
         match sub {
             "status" => match run_git(&root, &["status", "--porcelain=v1"]).await {
@@ -390,138 +753,13 @@ impl Tool for GitTool {
                     message: format!("git status: {e}"),
                 },
             },
-            "diff" => {
-                if let Err(e) = validate_git_argv(ctx, &argv) {
-                    return e;
-                }
-                let mut gargs = vec!["diff".to_string()];
-                gargs.extend(argv.clone());
-                let stat = parse_diff_stat(&root, &argv).await;
-                let gargs_refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
-                let out = match run_git(&root, &gargs_refs).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let mut diff = match output_json_or_err(out, "diff") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let truncated = diff.len() > MAX_DIFF_CHARS;
-                if truncated {
-                    akmon_core::truncate_string_at_char_boundary(&mut diff, MAX_DIFF_CHARS);
-                    diff.push_str("\n[diff truncated — use args to narrow scope]");
-                }
-                let (fc, ins, del) = stat;
-                ToolOutput::Success {
-                    content: serde_json::to_string_pretty(&json!({
-                        "args": argv,
-                        "diff": diff,
-                        "truncated": truncated,
-                        "files_changed": fc,
-                        "insertions": ins,
-                        "deletions": del,
-                    }))
-                    .unwrap_or_else(|_| "{}".into()),
-                }
-            }
-            "log" => {
-                if let Err(e) = validate_git_argv(ctx, &argv) {
-                    return e;
-                }
-                let mut gargs = vec!["log".to_string()];
-                if argv.is_empty() {
-                    gargs.push("--oneline".into());
-                    gargs.push("-10".into());
-                } else {
-                    gargs.extend(argv.clone());
-                }
-                let gargs_refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
-                let out = match run_git(&root, &gargs_refs).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let mut log = match output_json_or_err(out, "log") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let lines: Vec<&str> = log.lines().take(MAX_LOG_LINES).collect();
-                let truncated = log.lines().count() > MAX_LOG_LINES;
-                log = lines.join("\n");
-                ToolOutput::Success {
-                    content: serde_json::to_string_pretty(&json!({
-                        "args": if argv.is_empty() {
-                            json!(["--oneline", "-10"])
-                        } else {
-                            json!(argv)
-                        },
-                        "log": log,
-                        "truncated": truncated,
-                    }))
-                    .unwrap_or_else(|_| "{}".into()),
-                }
-            }
-            "add" => {
-                if argv.iter().any(|a| a == "-p" || a == "--patch") {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::InvalidArgs,
-                        message: "Interactive git add is not supported. Pass specific file paths instead."
-                            .into(),
-                    };
-                }
-                let paths: Vec<String> = argv
-                    .iter()
-                    .filter(|a| !a.starts_with('-'))
-                    .cloned()
-                    .collect();
-                if let Err(e) = validate_paths_in_sandbox(ctx, &paths) {
-                    return e;
-                }
-                let mut gargs = vec!["add".to_string()];
-                gargs.extend(argv.clone());
-                let gargs_refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
-                let out = match run_git(&root, &gargs_refs).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                if let Err(e) = output_json_or_err(out, "add") {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::SubprocessFailed,
-                        message: e,
-                    };
-                }
-                ToolOutput::Success {
-                    content: serde_json::to_string_pretty(&json!({
-                        "staged": paths,
-                        "success": true,
-                    }))
-                    .unwrap_or_else(|_| "{}".into()),
-                }
-            }
+            "diff" => git_diff(ctx, &root, &argv).await.unwrap_or_else(|e| e),
+            "log" => git_log(ctx, &root, &argv).await.unwrap_or_else(|e| e),
+            "show" => git_show(ctx, &root, &argv).await.unwrap_or_else(|e| e),
+            "add" => git_add(ctx, &root, &argv).await.unwrap_or_else(|e| e),
+            "restore" => git_restore(ctx, &root, &argv).await.unwrap_or_else(|e| e),
+            "branch" => git_branch(&root, &argv).await.unwrap_or_else(|e| e),
+            "stash" => git_stash(ctx, &root, &argv).await.unwrap_or_else(|e| e),
             "commit" => {
                 let msg = match args.get("message").and_then(|v| v.as_str()) {
                     Some(m) if !m.trim().is_empty() => m.to_string(),
@@ -591,194 +829,6 @@ impl Tool for GitTool {
                         "files_changed": fc,
                         "insertions": ins,
                         "deletions": del,
-                    }))
-                    .unwrap_or_else(|_| "{}".into()),
-                }
-            }
-            "branch" => {
-                let mut gargs = vec!["branch".to_string()];
-                gargs.extend(argv.clone());
-                let gargs_refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
-                let out = match run_git(&root, &gargs_refs).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let stdout = match output_json_or_err(out, "branch") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                if argv.is_empty() {
-                    let cur_out = run_git(&root, &["branch", "--show-current"]).await.ok();
-                    let current = cur_out
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                        .unwrap_or_default();
-                    let branches: Vec<String> = stdout
-                        .lines()
-                        .filter_map(|l| {
-                            let t = l.trim();
-                            if t.starts_with('*') {
-                                Some(t.trim_start_matches('*').trim().to_string())
-                            } else if !t.is_empty() {
-                                Some(t.to_string())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    ToolOutput::Success {
-                        content: serde_json::to_string_pretty(&json!({
-                            "current": current,
-                            "branches": branches,
-                        }))
-                        .unwrap_or_else(|_| "{}".into()),
-                    }
-                } else {
-                    let action = if argv.iter().any(|a| a == "-d" || a == "-D") {
-                        "deleted"
-                    } else {
-                        "created"
-                    };
-                    let bname = argv
-                        .iter()
-                        .find(|a| !a.starts_with('-'))
-                        .cloned()
-                        .unwrap_or_default();
-                    ToolOutput::Success {
-                        content: serde_json::to_string_pretty(&json!({
-                            "success": true,
-                            "action": action,
-                            "branch": bname,
-                        }))
-                        .unwrap_or_else(|_| "{}".into()),
-                    }
-                }
-            }
-            "stash" => {
-                let mut gargs = vec!["stash".to_string()];
-                gargs.extend(argv.clone());
-                let gargs_refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
-                let out = match run_git(&root, &gargs_refs).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let text = match output_json_or_err(out, "stash") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let action = argv.first().map(|s| s.as_str()).unwrap_or("push");
-                ToolOutput::Success {
-                    content: serde_json::to_string_pretty(&json!({
-                        "success": true,
-                        "action": action,
-                        "output": text.trim(),
-                    }))
-                    .unwrap_or_else(|_| "{}".into()),
-                }
-            }
-            "show" => {
-                if let Err(e) = validate_git_argv(ctx, &argv) {
-                    return e;
-                }
-                let mut gargs = vec!["show".to_string(), "--stat".to_string()];
-                if argv.is_empty() {
-                    gargs.push("HEAD".into());
-                } else {
-                    gargs.extend(argv.clone());
-                }
-                let gargs_refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
-                let out = match run_git(&root, &gargs_refs).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let mut stat_text = match output_json_or_err(out, "show") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                let truncated = stat_text.len() > MAX_DIFF_CHARS;
-                if truncated {
-                    akmon_core::truncate_string_at_char_boundary(&mut stat_text, MAX_DIFF_CHARS);
-                    stat_text.push_str("\n[diff truncated — use args to narrow scope]");
-                }
-                let commit = argv.first().cloned().unwrap_or_else(|| "HEAD".into());
-                ToolOutput::Success {
-                    content: serde_json::to_string_pretty(&json!({
-                        "commit": commit,
-                        "author": "",
-                        "date": "",
-                        "message": "",
-                        "diff": stat_text,
-                        "truncated": truncated,
-                    }))
-                    .unwrap_or_else(|_| "{}".into()),
-                }
-            }
-            "restore" => {
-                let paths: Vec<String> = argv
-                    .iter()
-                    .filter(|a| !a.starts_with('-'))
-                    .cloned()
-                    .collect();
-                if paths.is_empty() {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::InvalidArgs,
-                        message: "restore requires at least one file path in args".into(),
-                    };
-                }
-                if let Err(e) = validate_paths_in_sandbox(ctx, &paths) {
-                    return e;
-                }
-                let mut gargs = vec!["restore".to_string()];
-                gargs.extend(argv.clone());
-                let gargs_refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
-                let out = match run_git(&root, &gargs_refs).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ToolOutput::Error {
-                            code: ToolErrorCode::SubprocessFailed,
-                            message: e,
-                        };
-                    }
-                };
-                if let Err(e) = output_json_or_err(out, "restore") {
-                    return ToolOutput::Error {
-                        code: ToolErrorCode::SubprocessFailed,
-                        message: e,
-                    };
-                }
-                ToolOutput::Success {
-                    content: serde_json::to_string_pretty(&json!({
-                        "restored": paths,
-                        "success": true,
                     }))
                     .unwrap_or_else(|_| "{}".into()),
                 }
@@ -939,6 +989,279 @@ mod tests {
             panic!("expected err");
         };
         assert!(message.contains("not allowed"));
+    }
+
+    fn configured_ctx(root: &Path, policy: akmon_core::PolicyConfig) -> ToolContext {
+        ToolContext::new(
+            akmon_core::Sandbox::new(root),
+            std::sync::Arc::new(PolicyEngine::new(akmon_core::PolicyEngineMode::Configured(
+                policy,
+            ))),
+        )
+    }
+
+    /// Everything allowed except `.env` files.
+    fn env_denied() -> akmon_core::PolicyConfig {
+        let mut policy = akmon_core::PolicyConfig::default();
+        for rules in [&mut policy.filesystem.read, &mut policy.filesystem.write] {
+            rules.allow = vec!["**".into()];
+            rules.deny = vec!["**/.env*".into()];
+        }
+        policy
+    }
+
+    async fn git(root: &Path, args: &[&str]) {
+        let out = run_git(root, args).await.expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    async fn call(ctx: &ToolContext, sub: &str, args: &[&str]) -> Result<JsonValue, String> {
+        let out = GitTool::new()
+            .execute(json!({"subcommand": sub, "args": args}), ctx)
+            .await;
+        match out {
+            ToolOutput::Success { content } => {
+                Ok(serde_json::from_str(&content).expect("json output"))
+            }
+            ToolOutput::Error { message, .. } => Err(message),
+            other => panic!("unexpected output {other:?}"),
+        }
+    }
+
+    /// `f.txt` and `sub/.env` are tracked, changed in the last commit and again in the work tree.
+    async fn repo_with_tracked_env() -> tempfile::TempDir {
+        let dir = repo_with_commit().await;
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).expect("mkdir");
+        std::fs::write(root.join("sub/.env"), "KEY=committed-secret\n").expect("w");
+        std::fs::write(root.join("f.txt"), "visible-commit\n").expect("w");
+        git(root, &["add", "."]).await;
+        git(root, &["commit", "-m", "second"]).await;
+        std::fs::write(root.join("sub/.env"), "KEY=worktree-secret\n").expect("w");
+        std::fs::write(root.join("f.txt"), "visible-worktree\n").expect("w");
+        dir
+    }
+
+    #[tokio::test]
+    async fn read_subcommands_cannot_write_files() {
+        let dir = repo_with_commit().await;
+        let root = dir.path();
+        std::fs::write(root.join("f.txt"), "stash me\n").expect("w");
+        git(root, &["stash"]).await;
+        std::fs::write(root.join("f.txt"), "changed\n").expect("w");
+        std::fs::write(root.join("existing"), "keep\n").expect("w");
+        let outside = tempfile::tempdir().expect("tmp");
+        let target = outside.path().join("pwned");
+        let hook = root.join(".git/hooks/pre-commit");
+        let ctx = ctx(root);
+        for file in [&target, &hook] {
+            let attached = format!("--output={}", file.display());
+            let separate = file.display().to_string();
+            for (sub, prefix) in [
+                ("log", &["-1", "--format=tformat:PAYLOAD"][..]),
+                ("diff", &[]),
+                ("show", &["--format=PAYLOAD"]),
+                ("stash", &["list"]),
+                ("stash", &["show"]),
+            ] {
+                for tail in [&[attached.as_str()][..], &["--output", separate.as_str()]] {
+                    let args: Vec<&str> = prefix.iter().chain(tail).copied().collect();
+                    let err = call(&ctx, sub, &args).await.expect_err("must be rejected");
+                    assert!(err.contains("not allowed"), "{sub} {args:?}: {err}");
+                    assert!(!file.exists(), "{sub} {args:?}");
+                }
+            }
+        }
+        for sub in ["log", "diff", "show"] {
+            assert!(call(&ctx, sub, &["--output", "existing"]).await.is_err());
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("existing")).expect("r"),
+            "keep\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_string_arguments_are_rejected() {
+        let dir = repo_with_commit().await;
+        for args in [json!("--output=x"), json!([1, "-1"]), json!({"a": 1})] {
+            let out = GitTool::new()
+                .execute(json!({"subcommand": "log", "args": args}), &ctx(dir.path()))
+                .await;
+            assert!(matches!(
+                out,
+                ToolOutput::Error {
+                    code: ToolErrorCode::InvalidArgs,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_diff_drivers_are_not_run() {
+        let dir = repo_with_commit().await;
+        let root = dir.path();
+        git(root, &["config", "diff.external", "touch external-ran"]).await;
+        git(
+            root,
+            &["config", "diff.conv.textconv", "touch textconv-ran; cat"],
+        )
+        .await;
+        std::fs::write(root.join(".gitattributes"), "*.txt diff=conv\n").expect("w");
+        std::fs::write(root.join("f.txt"), "b\n").expect("w");
+        let ctx = ctx(root);
+        let diff = call(&ctx, "diff", &[]).await.expect("diff");
+        assert!(diff["diff"].as_str().expect("diff").contains("+b"));
+        call(&ctx, "log", &["-p"]).await.expect("log");
+        call(&ctx, "show", &["-p"]).await.expect("show");
+        assert!(!root.join("external-ran").exists());
+        assert!(!root.join("textconv-ran").exists());
+    }
+
+    #[tokio::test]
+    async fn ordinary_commands_still_work() {
+        let dir = repo_with_commit().await;
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).expect("mkdir");
+        std::fs::write(root.join("sub/g.txt"), "g\n").expect("w");
+        let ctx = ctx(root);
+        let added = call(&ctx, "add", &["."]).await.expect("add");
+        assert_eq!(added["staged"], json!(["."]));
+        let diff = call(&ctx, "diff", &["--cached", "-U0", "--", "sub"])
+            .await
+            .expect("diff");
+        assert!(diff["diff"].as_str().expect("diff").contains("+g"));
+        assert_eq!(diff["files_changed"], 1);
+        let log = call(&ctx, "log", &["-n", "1", "--oneline", "--graph", "f.txt"])
+            .await
+            .expect("log");
+        assert!(log["log"].as_str().expect("log").contains("init"));
+        let show = call(&ctx, "show", &["-p"]).await.expect("show");
+        assert!(show["diff"].as_str().expect("diff").contains("+a"));
+
+        std::fs::write(root.join("f.txt"), "edited\n").expect("w");
+        call(&ctx, "restore", &["--worktree", "f.txt"])
+            .await
+            .expect("restore");
+        assert_eq!(
+            std::fs::read_to_string(root.join("f.txt")).expect("r"),
+            "a\n"
+        );
+
+        call(&ctx, "branch", &["topic"]).await.expect("branch");
+        let branches = call(&ctx, "branch", &[]).await.expect("branches");
+        assert!(branches["branches"].to_string().contains("topic"));
+        let deleted = call(&ctx, "branch", &["-D", "topic"])
+            .await
+            .expect("delete");
+        assert_eq!(deleted["action"], "deleted");
+
+        std::fs::write(root.join("new.txt"), "n\n").expect("w");
+        call(&ctx, "stash", &["-u", "-m", "wip"])
+            .await
+            .expect("stash");
+        assert!(!root.join("new.txt").exists());
+        let list = call(&ctx, "stash", &["list"]).await.expect("list");
+        assert!(list["output"].as_str().expect("list").contains("wip"));
+        let shown = call(&ctx, "stash", &["show", "-p"]).await.expect("show");
+        assert!(shown["output"].as_str().expect("show").contains("+g"));
+        call(&ctx, "stash", &["pop"]).await.expect("pop");
+        assert!(root.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn contents_of_read_denied_files_are_withheld() {
+        let dir = repo_with_tracked_env().await;
+        let root = dir.path();
+        let ctx = configured_ctx(root, env_denied());
+        for (sub, args, visible) in [
+            ("diff", &[][..], "visible-worktree"),
+            ("diff", &["--", "f.txt", "sub/.env"], "visible-worktree"),
+            ("log", &["-p"], "visible-commit"),
+            ("log", &["-p", "-n1", "--reverse"], "visible-commit"),
+            ("show", &["-p"], "visible-commit"),
+        ] {
+            let text = call(&ctx, sub, args).await.expect("ok").to_string();
+            assert!(!text.contains("-secret"), "{sub} {args:?}: {text}");
+            assert!(text.contains(visible), "{sub} {args:?}: {text}");
+            assert!(text.contains("files_withheld_by_policy\":1"), "{text}");
+        }
+        // Naming only the denied file must not widen the result to other files either.
+        let only = call(&ctx, "diff", &["sub/.env"]).await.expect("ok");
+        assert_eq!(only["diff"], "");
+
+        git(root, &["add", "."]).await;
+        let staged = call(&ctx, "diff", &["--staged"]).await.expect("ok");
+        assert!(!staged.to_string().contains("-secret"));
+        git(root, &["stash"]).await;
+        let stash = call(&ctx, "stash", &["show", "-p"]).await.expect("ok");
+        assert!(!stash.to_string().contains("-secret"));
+        assert!(stash.to_string().contains("visible-worktree"));
+    }
+
+    #[tokio::test]
+    async fn log_limit_does_not_reach_unchecked_commits() {
+        let dir = repo_with_commit().await;
+        let root = dir.path();
+        std::fs::write(root.join(".env.old"), "old-secret\n").expect("w");
+        git(root, &["add", "-f", "."]).await;
+        git(root, &["commit", "-m", "old"]).await;
+        std::fs::write(root.join(".env"), "new-secret\n").expect("w");
+        git(root, &["add", "-f", "."]).await;
+        git(root, &["commit", "-m", "new"]).await;
+        let ctx = configured_ctx(root, env_denied());
+        let text = call(&ctx, "log", &["-p", "-1"])
+            .await
+            .expect("ok")
+            .to_string();
+        assert!(!text.contains("-secret"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn pickaxe_does_not_disclose_denied_contents() {
+        let dir = repo_with_tracked_env().await;
+        let ctx = configured_ctx(dir.path(), env_denied());
+        let hit = call(&ctx, "log", &["--format=%s", "-S", "visible-commit"])
+            .await
+            .expect("ok");
+        assert_eq!(hit["log"], "second");
+        let miss = call(&ctx, "log", &["--format=%s", "-S", "committed-secret"])
+            .await
+            .expect("ok");
+        let absent = call(&ctx, "log", &["--format=%s", "-S", "no-such-text"])
+            .await
+            .expect("ok");
+        assert_eq!(miss["log"], "");
+        assert_eq!(
+            miss.as_object().map(|o| o.len()),
+            absent.as_object().map(|o| o.len())
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_that_overwrite_write_denied_files_are_refused() {
+        let dir = repo_with_tracked_env().await;
+        let root = dir.path();
+        let ctx = configured_ctx(root, env_denied());
+        for (sub, args) in [
+            ("restore", &["sub"][..]),
+            ("restore", &["--source=HEAD~1", "."]),
+            ("stash", &[]),
+            ("stash", &["push", "-u"]),
+        ] {
+            let err = call(&ctx, sub, args).await.expect_err("refused");
+            assert!(err.contains("sub/.env"), "{sub} {args:?}: {err}");
+        }
+        let env = || std::fs::read_to_string(root.join("sub/.env")).expect("r");
+        assert_eq!(env(), "KEY=worktree-secret\n");
+        call(&ctx, "restore", &["f.txt"])
+            .await
+            .expect("allowed file");
+
+        git(root, &["stash"]).await;
+        assert!(call(&ctx, "stash", &["pop"]).await.is_err());
+        assert_eq!(env(), "KEY=committed-secret\n");
     }
 
     #[tokio::test]

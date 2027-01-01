@@ -75,8 +75,7 @@ pub use permission::Permission;
 pub use policy::{
     FilesystemPolicyConfig, McpPolicyConfig, NetworkPolicyConfig, PatternRuleSet, PolicyConfig,
     PolicyDecision, PolicyEngine, PolicyEngineError, PolicyEngineMode, ShellPolicyConfig,
-    ToolPolicyConfig, policy_subject_path, policy_subjects_equivalent,
-    shell_prefix_matches,
+    ToolPolicyConfig, policy_subject_path, policy_subjects_equivalent, shell_prefix_matches,
 };
 pub use policy_profiles::{
     PolicyPackError, PolicyProfileName, built_in_policy_profile, merge_policy_config,
