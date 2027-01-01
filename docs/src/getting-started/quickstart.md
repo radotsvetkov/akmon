@@ -66,15 +66,16 @@ openssl pkeyutl -verify -pubin -inkey proof/pubkey.pem -rawin \
 
 ## 6. Optional: prove when it was sealed
 
-Ask a timestamp authority (TSA) to countersign the signature. This step needs the network:
+Ask a time-stamping authority (TSA) to sign a hash of the signature with its own clock time. This step needs the network:
 
 ```bash
-akmon bundle timestamp audit.akmon --tsa-url <TSA URL> --tsa-ca tsa-ca.pem
+curl -fsS -o tsa-ca.pem https://cacerts.digicert.com/DigiCertTrustedRootG4.crt.pem
+akmon bundle timestamp audit.akmon --tsa-url http://timestamp.digicert.com --tsa-ca tsa-ca.pem
 agef-verify audit.akmon --verify-key signer.pub --require-signature \
   --tsa-ca tsa-ca.pem --require-timestamp
 ```
 
-`tsa-ca.pem` is the authority's CA certificate. Get it from the authority. [Trusted timestamps](../guides/trusted-timestamps.md) shows where to find one.
+`tsa-ca.pem` is the authority's CA certificate. Verifiers must get it from the authority themselves, not from you. The example uses DigiCert, and you can use another one. [Trusted timestamps](../guides/trusted-timestamps.md#two-public-tsas-we-tested) lists the two we tested.
 
 ## What you just proved, and what you did not
 

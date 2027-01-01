@@ -12,10 +12,46 @@ Add a timestamp when the date matters: incident records, signed and dated test l
 
 You need two things from the TSA:
 
-- its URL. Akmon has no default TSA and contacts one when you pass a URL.
+- its URL. Akmon has no default TSA. It contacts one only when you pass a URL.
 - its CA certificate as a PEM file, here `tsa-ca.pem`. Download it from the TSA, over a channel you trust.
 
-Seal and timestamp in one step:
+### Two public TSAs we tested
+
+We stamped a bundle with each of these on 1 January 2027, and both `agef-verify` and OpenSSL 3 confirmed the time with the certificate named here. This is not a recommendation. Read the provider's terms first.
+
+| TSA | `--tsa-url` | CA certificate for `--tsa-ca` |
+| --- | --- | --- |
+| DigiCert ([TSA page](https://knowledge.digicert.com/general-information/rfc3161-compliant-time-stamp-authority-server)) | `http://timestamp.digicert.com` | "DigiCert Trusted Root G4", PEM, from the [root certificate page](https://knowledge.digicert.com/general-information/digicert-trusted-root-authority-certificates) |
+| Sectigo ([TSA page](https://www.sectigo.com/resource-library/time-stamping-server)) | `http://timestamp.sectigo.com` | "USERTrust RSA Certification Authority", linked from [Sectigo's list of roots](https://www.sectigo.com/knowledge-base/detail/Sectigo-Public-Intermediates-and-Roots) |
+
+Both endpoints use plain HTTP. That is safe for the timestamp, because the token is signed. It is **not** safe for a CA certificate. Download that over HTTPS, as below, and check its fingerprint. DigiCert prints the fingerprint on its page. Sectigo's page links to the public certificate log crt.sh and prints none, but most operating systems and browsers ship the same root, so you can compare with your own copy.
+
+```bash
+# DigiCert
+curl -fsS -o tsa-ca.pem https://cacerts.digicert.com/DigiCertTrustedRootG4.crt.pem
+
+# Sectigo
+curl -fsS -o tsa-ca.pem 'https://crt.sh/?d=1199354'
+
+# either way, look at what you got
+openssl x509 -in tsa-ca.pem -noout -subject -fingerprint -sha256
+```
+
+The SHA-256 fingerprints we saw on 1 January 2027:
+
+```text
+DigiCert Trusted Root G4
+55:2F:7B:DC:F1:A7:AF:9E:6C:E6:72:01:7F:4F:12:AB:F7:72:40:C7:8E:76:1A:C2:03:D1:D9:D2:0A:C8:99:88
+
+USERTrust RSA Certification Authority
+E7:93:C9:B0:2F:D8:AA:13:E2:1C:31:22:8A:CC:B0:81:19:64:3B:74:9C:89:89:64:B1:74:6D:46:C3:D4:CB:D2
+```
+
+FreeTSA answers too, but Akmon reports its tokens as `unsupported`. See [Tokens Akmon cannot check](#tokens-akmon-cannot-check).
+
+### Seal and stamp
+
+With `TSA_URL` set to the address of your TSA, seal and timestamp in one step:
 
 ```bash
 akmon seal trace.json --key signer.pk8 --output audit.akmon \
@@ -83,7 +119,9 @@ In JSON, `timestamps[].accepted` and the top-level `timestamp_verified` say whet
 
 ## Cross-check with OpenSSL
 
-You do not have to take Akmon's word for it. Export the exact stamped bytes and the token:
+You do not have to take Akmon's word for it. You need OpenSSL 3. The `openssl` that ships with macOS is LibreSSL and does not support these options (`brew install openssl@3`).
+
+Export the exact stamped bytes and the token:
 
 ```bash
 akmon bundle prove-openssl audit.akmon --verify-key signer.pub --out-dir proof
@@ -109,6 +147,8 @@ To read the time itself:
 openssl ts -reply -in proof/timestamp_1_token.der -token_in -text
 ```
 
+If OpenSSL says `ess cert id not found`, your CA file holds another version of a certificate than the one the token names. This happens with Sectigo when you use its self-signed "Time Stamping Root R46". Use the root from the [table above](#two-public-tsas-we-tested).
+
 If the token does not include the TSA's certificate, the printed command also has `-untrusted tsa-cert.pem`. Get that certificate from the TSA.
 
 Two things OpenSSL does not do here: it does not check revocation, and it does not tie the statement to the bundle's contents. `agef-verify` does the second.
@@ -124,14 +164,14 @@ Two things OpenSSL does not do here: it does not check revocation, and it does n
 **FreeTSA is the example you are most likely to meet.** Its tokens use P-384 with SHA-512, as of January 2027. Akmon reports them as `unsupported`. They can still be used:
 
 1. Store the token **without** `--tsa-ca`. With it, Akmon refuses a token it cannot check.
-2. Have the verifier run the OpenSSL command above with FreeTSA's CA certificate.
+2. Have the verifier run the command above with OpenSSL 3 (not the LibreSSL that ships with macOS) and FreeTSA's CA certificate.
 3. Do not use `--require-timestamp` for that bundle. It fails, because Akmon established no time.
 
 If you want `agef-verify` to confirm the time by itself, use a TSA whose tokens it supports. Akmon's tests check recorded tokens from DigiCert and Sectigo. Try your TSA once with `--tsa-ca` before you rely on it.
 
 ## Which TSA to use
 
-- **For trying this out**, any public RFC 3161 service will do. Read its terms first. Free services give no guarantee that they will be there in ten years.
+- **For trying this out**, use one of the [two we tested](#two-public-tsas-we-tested). Free services give no guarantee that they will be there in ten years.
 - **For legal weight in the EU**, use a qualified trust service provider. Under eIDAS (Art. 41), a qualified electronic time stamp is presumed to show the correct date and time. [Implementing Regulation (EU) 2025/1929](https://eur-lex.europa.eu/eli/reg_impl/2025/1929/oj/eng) names the reference standards. Find providers on the EU Trusted List. Akmon does not check whether a TSA is qualified and never says that a timestamp is.
 
 For records you must keep for many years, consider timestamps from two TSAs. One bundle can hold both.
