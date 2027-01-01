@@ -153,9 +153,11 @@ mod tests {
             r#"[{"a":1,"b":{"\u0024serde_json::private::RawValue":"1"}}]"#,
         ] {
             assert!(refuse_reserved_key(bad.as_bytes()).is_err(), "{bad}");
-            let raw = RawValue::from_string(bad.to_owned()).expect("raw");
-            let admitted = JsonBudget::default().admit(&raw);
-            assert_eq!(admitted["akmon_omitted_bytes"], bad.len());
+            // From 1.0.157 `serde_json` refuses the key itself; before that, `admit` must.
+            if let Ok(raw) = RawValue::from_string(bad.to_owned()) {
+                let admitted = JsonBudget::default().admit(&raw);
+                assert_eq!(admitted["akmon_omitted_bytes"], bad.len());
+            }
         }
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert!(refuse_reserved_key(deep.as_bytes()).is_err());
