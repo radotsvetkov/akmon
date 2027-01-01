@@ -9,8 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::Tool;
+use crate::atomic_write::atomic_write_in_sandbox;
 use crate::context::ToolContext;
 use crate::output::{ToolErrorCode, ToolOutput};
+
+/// Directory and file holding the list, relative to the project root.
+const TODOS_DIR: &str = ".akmon/todos";
+const TODOS_FILE: &str = ".akmon/todos/current.json";
 
 /// One row in the session todo list.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,7 +60,7 @@ impl Tool for TodoWriteTool {
         PERMS
             .get_or_init(|| {
                 [Permission::WriteFile {
-                    path: PathBuf::from(".akmon/todos"),
+                    path: PathBuf::from(TODOS_FILE),
                 }]
             })
             .as_slice()
@@ -104,14 +109,26 @@ impl Tool for TodoWriteTool {
             }
         };
 
-        let todos_dir = ctx.primary_root().join(".akmon/todos");
-        if let Err(e) = std::fs::create_dir_all(&todos_dir) {
-            return ToolOutput::Error {
-                code: ToolErrorCode::PermissionDenied,
-                message: format!("create .akmon/todos: {e}"),
-            };
+        // A checkout can ship `.akmon` or `.akmon/todos` as a symlink pointing anywhere, so each
+        // level is resolved through the sandbox before anything is created, written or removed.
+        let root = ctx.primary_root();
+        for dir in [Path::new(".akmon"), Path::new(TODOS_DIR)] {
+            if let Err(e) = std::fs::create_dir(root.join(dir))
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return ToolOutput::Error {
+                    code: ToolErrorCode::PermissionDenied,
+                    message: format!("create {}: {e}", dir.display()),
+                };
+            }
+            if let Err(e) = ctx.resolve_path(dir) {
+                return ToolOutput::Error {
+                    code: ToolErrorCode::PathEscape,
+                    message: format!("{}: {e}", dir.display()),
+                };
+            }
         }
-        let path = todos_dir.join("current.json");
+        let path = root.join(TODOS_FILE);
         if todos.iter().all(|t| t.status == TodoStatus::Completed) {
             let _ = std::fs::remove_file(&path);
             return ToolOutput::Success {
@@ -127,7 +144,7 @@ impl Tool for TodoWriteTool {
                 };
             }
         };
-        if let Err(e) = std::fs::write(&path, &json) {
+        if let Err(e) = atomic_write_in_sandbox(ctx, &path, json.as_bytes()).await {
             return ToolOutput::Error {
                 code: ToolErrorCode::PermissionDenied,
                 message: format!("write {}: {e}", path.display()),
@@ -158,7 +175,7 @@ impl Tool for TodoWriteTool {
 /// Loads project-level todos from `current.json` if it exists.
 #[must_use]
 pub fn load_current_todos(project_root: &Path) -> Option<Vec<TodoItem>> {
-    let path = project_root.join(".akmon/todos").join("current.json");
+    let path = project_root.join(TODOS_FILE);
     let raw = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -287,5 +304,49 @@ mod tests {
         let loaded = format_active_tasks_block(project);
         assert!(loaded.is_some());
         assert!(loaded.unwrap().contains("Create API"));
+    }
+
+    #[test]
+    fn declares_the_file_it_writes() {
+        assert_eq!(
+            TodoWriteTool.required_permissions(),
+            [Permission::WriteFile {
+                path: PathBuf::from(".akmon/todos/current.json")
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn planted_symlinks_do_not_redirect_the_write() {
+        use std::os::unix::fs::symlink;
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("current.json");
+        let pending = serde_json::json!({
+            "todos": [{"id": "1", "task": "t", "status": "pending"}]
+        });
+        let done = serde_json::json!({
+            "todos": [{"id": "1", "task": "t", "status": "completed"}]
+        });
+        for link in [".akmon", ".akmon/todos", ".akmon/todos/current.json"] {
+            std::fs::write(&victim, "keep").unwrap();
+            let dir = TempDir::new().unwrap();
+            let at = dir.path().join(link);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let is_file = link.ends_with("json");
+            symlink(if is_file { &victim } else { outside.path() }, &at).unwrap();
+            for input in [&pending, &done] {
+                let out = TodoWriteTool
+                    .execute(input.clone(), &ctx(dir.path(), uuid::Uuid::nil()))
+                    .await;
+                assert_eq!(
+                    matches!(out, ToolOutput::Success { .. }),
+                    is_file,
+                    "{link}: {out:?}"
+                );
+                assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep", "{link}");
+            }
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        }
     }
 }
