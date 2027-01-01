@@ -40,7 +40,7 @@ use akmon_tools::{
 };
 use akmon_tui::TuiLaunchConfig;
 use chrono::{DateTime, Utc};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 /// Returns true if `path` is an existing `.git` directory or gitdir file (worktrees).
@@ -1408,6 +1408,41 @@ pub(crate) struct Cli {
     /// Model to try on repeated HTTP 429/529 before giving up (headless only).
     #[arg(help_heading = AGENT_OPTIONS, long = "fallback-model", global = true, value_name = "MODEL")]
     fallback_model: Option<String>,
+}
+
+/// Subcommands that only produce, check or compare evidence and never start the agent.
+const EVIDENCE_COMMANDS: [&str; 10] = [
+    "seal", "bundle", "otel", "verify", "inspect", "redact", "diff", "replay", "audit", "evidence",
+];
+
+/// The `akmon` command line, with the agent flags left out of the evidence commands' help and
+/// usage.
+///
+/// The flags are global, so clap would list all of them under every subcommand and name the ones
+/// set through the environment in usage errors. A subcommand that already has an argument keeps
+/// its own definition, so giving each evidence command hidden copies changes what is shown and
+/// nothing about what parses. Nested subcommands (`bundle export`) inherit the hidden copies.
+pub(crate) fn cli_command() -> clap::Command {
+    let mut command = Cli::command();
+    let hidden: Vec<clap::Arg> = command
+        .get_arguments()
+        .filter(|arg| arg.is_global_set())
+        .map(|arg| arg.clone().hide(true))
+        .collect();
+    for name in EVIDENCE_COMMANDS {
+        command = command.mut_subcommand(name, |sub| sub.args(hidden.iter().cloned()));
+    }
+    command
+}
+
+impl Cli {
+    /// Parses the process arguments with [`cli_command`]; prints help or a usage error and exits
+    /// like [`clap::Parser::parse`].
+    pub(crate) fn from_process_args() -> Self {
+        let mut command = cli_command();
+        let matches = command.get_matches_mut();
+        Self::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command).exit())
+    }
 }
 
 /// Top-level `akmon` subcommands.
@@ -3331,7 +3366,7 @@ fn sandbox_warning_applies(command: Option<&Commands>) -> bool {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::from_process_args();
 
     // Trust-path commands never touch the project sandbox: dispatch them before resolving the
     // working directory, so offline verification prints no git/sandbox noise (F-15).
@@ -4621,6 +4656,30 @@ mod tests {
     #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn evidence_commands_accept_but_do_not_show_agent_flags() {
+        cli_command().debug_assert();
+        let parsed = |args: &[&str]| {
+            let matches = cli_command()
+                .try_get_matches_from(args)
+                .expect("evidence command with agent flags");
+            Cli::from_arg_matches(&matches).expect("cli")
+        };
+        let sid = "550e8400-e29b-41d4-a716-446655440000";
+        let cli = parsed(&["akmon", "verify", sid, "--model", "m", "--plan"]);
+        assert_eq!(cli.model, "m");
+        assert!(cli.plan);
+        let cli = parsed(&["akmon", "--model", "m", "bundle", "export", sid, "-y"]);
+        assert_eq!(cli.model, "m");
+        assert!(cli.yes);
+        assert!(
+            cli_command()
+                .try_get_matches_from(["akmon", "verify", sid, "--continue", "--session", "x"])
+                .is_err(),
+            "flag conflicts still apply"
+        );
     }
 
     #[test]

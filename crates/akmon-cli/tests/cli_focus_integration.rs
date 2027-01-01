@@ -336,3 +336,54 @@ fn locked_journal_is_journal_locked_for_replay_diff_and_imports() {
         assert_eq!(v["category"], "journal_locked", "{args:?}: {v}");
     }
 }
+
+#[test]
+fn evidence_command_help_leaves_out_agent_options() {
+    let tmp = tempdir().expect("tmp");
+    for args in [
+        &["seal"][..],
+        &["bundle"],
+        &["bundle", "export"],
+        &["bundle", "verify"],
+        &["otel"],
+        &["otel", "import"],
+        &["verify"],
+        &["inspect"],
+        &["redact"],
+        &["diff"],
+        &["replay"],
+        &["audit", "verify"],
+        &["evidence", "verify"],
+    ] {
+        for flag in ["--help", "-h"] {
+            let out = akmon(tmp.path(), &[args, &[flag]].concat());
+            assert_eq!(out.status.code(), Some(0), "{args:?}");
+            let help = String::from_utf8_lossy(&out.stdout);
+            for agent in ["Agent options", "--max-budget-usd", "--anthropic-key"] {
+                assert!(!help.contains(agent), "{args:?} {flag} shows {agent}");
+            }
+        }
+    }
+    for args in [&["--help"][..], &["chat", "--help"], &["policy", "--help"]] {
+        let out = akmon(tmp.path(), args);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("--max-budget-usd"),
+            "{args:?} must keep the agent options"
+        );
+    }
+}
+
+#[test]
+fn evidence_usage_errors_do_not_name_agent_keys_from_the_environment() {
+    let tmp = tempdir().expect("tmp");
+    let out = Command::new(akmon_bin_path())
+        .current_dir(tmp.path())
+        .env("ANTHROPIC_API_KEY", "test")
+        .args(["seal", "trace.json"])
+        .output()
+        .expect("run akmon");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--key <SIGNER_PK8>"), "{stderr}");
+    assert!(!stderr.contains("anthropic"), "{stderr}");
+}
