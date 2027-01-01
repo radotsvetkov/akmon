@@ -180,9 +180,7 @@ fn read_system(value: Option<&AnyValue>) -> Slot {
             } else {
                 SlotState::Captured
             },
-            content_missing: json
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(part_lacks_content)),
+            content_missing: body_lacks_content(&json, false),
             value: Some(json),
         },
     }
@@ -260,9 +258,13 @@ pub(crate) fn message_has_content(message: &Value) -> bool {
     match message.get("parts") {
         Some(Value::Array(parts)) => parts.iter().any(part_has_content),
         Some(other) if !is_blank(other) => true,
-        _ => ["content", "tool_calls"]
-            .iter()
-            .any(|key| message.get(*key).is_some_and(|v| !is_blank(v))),
+        _ => ["content", "tool_calls"].iter().any(|key| {
+            message.get(*key).is_some_and(|value| match value {
+                // A list of parts that only name their type holds nothing.
+                Value::Array(parts) => parts.iter().any(|part| !part_lacks_content(part)),
+                other => !is_blank(other),
+            })
+        }),
     }
 }
 
@@ -290,37 +292,117 @@ pub(crate) fn part_has_content(part: &Value) -> bool {
     }
 }
 
+/// The fields that hold what a message says, besides `parts` and `content`.
+const SPOKEN: [&str; 6] = [
+    semconv::BODY_TOOL_CALLS,
+    "function_call",
+    "refusal",
+    "reasoning",
+    "reasoning_content",
+    "audio",
+];
+
 /// True when a message object was recorded without what it says, as by a source that strips the
 /// content of some messages. An empty text is content that was recorded.
-fn message_lacks_content(message: &Value) -> bool {
+pub(crate) fn message_lacks_content(message: &Value) -> bool {
     let Some(object) = message.as_object() else {
         return false;
     };
-    if let Some(Value::Array(parts)) = object.get("parts") {
-        return parts.is_empty() || parts.iter().any(part_lacks_content);
+    let is_tool = matches!(
+        object.get(semconv::BODY_ROLE).and_then(Value::as_str),
+        Some("tool" | "function")
+    );
+    let bodies = [
+        object.get("parts").map(|v| (v, false)),
+        object.get(semconv::BODY_CONTENT).map(|v| (v, is_tool)),
+    ];
+    let mut bodies = bodies.into_iter().flatten().peekable();
+    let has_body = bodies.peek().is_some();
+    let mut recorded = false;
+    for (body, is_tool) in bodies {
+        let lacks = body_lacks_content(body, is_tool);
+        if lacks && !is_blank(body) {
+            return true;
+        }
+        recorded |= !lacks;
     }
-    !object.iter().any(|(key, value)| match key.as_str() {
-        semconv::BODY_ROLE | semconv::BODY_INDEX | semconv::BODY_FINISH_REASON | "type" => false,
-        semconv::BODY_CONTENT => !value.is_null(),
-        _ => !is_blank(value),
-    })
+    !recorded
+        && !object.iter().any(|(key, value)| {
+            let spoken = SPOKEN.contains(&key.as_str());
+            // Without a body, a field that is not known may be what this producer calls it.
+            (spoken || (!has_body && !is_message_label(key))) && !is_blank(value)
+        })
 }
 
-/// The same for one part of a message.
+/// True for the fields that say which message it is, not what it says.
+fn is_message_label(key: &str) -> bool {
+    matches!(
+        key,
+        semconv::BODY_ROLE
+            | semconv::BODY_INDEX
+            | semconv::BODY_FINISH_REASON
+            | semconv::BODY_ID
+            | "type"
+            | "name"
+            | "tool_call_id"
+            | "call_id"
+            | "status"
+            | "timestamp"
+    )
+}
+
+/// True when the body of a message (its `parts` or `content`) was recorded without content: it is
+/// `null`, `[]` or `{}`, or a list in which any part lacks its content. A list can also be given as
+/// JSON text. What a tool returned (`is_tool`) can be any JSON, so there only `null` and typed parts
+/// are judged: an empty result is a result.
+pub(crate) fn body_lacks_content(body: &Value, is_tool: bool) -> bool {
+    let typed = |item: &Value| item.get("type").is_some_and(Value::is_string);
+    let item_lacks = |item: &Value| (!is_tool || typed(item)) && part_lacks_content(item);
+    match body {
+        Value::Null => true,
+        Value::String(text) if text.trim_start().starts_with('[') => match parse_lenient(text) {
+            Some(Value::Array(items)) if items.is_empty() => !is_tool,
+            Some(Value::Array(items)) => {
+                items.iter().all(typed) && items.iter().any(part_lacks_content)
+            }
+            _ => false,
+        },
+        Value::Array(items) => (!is_tool && items.is_empty()) || items.iter().any(item_lacks),
+        Value::Object(object) if object.is_empty() => !is_tool,
+        // An object without a type is an answer that happens to be JSON.
+        Value::Object(_) => typed(body) && part_lacks_content(body),
+        _ => false,
+    }
+}
+
+/// True when one part of a message was recorded without its content.
 fn part_lacks_content(part: &Value) -> bool {
     let Some(object) = part.as_object() else {
-        return false;
+        return part.is_null();
     };
+    let any_of = |keys: &[&str], recorded: fn(&Value) -> bool| {
+        keys.iter()
+            .any(|key| object.get(*key).is_some_and(recorded))
+    };
+    // An empty text is recorded content; `{}` and `[]` are not a text.
+    let is_text = |v: &Value| v.is_string() || !is_blank(v);
     match object.get("type").and_then(Value::as_str) {
-        Some("tool_call_response") => !["response", "result", "content"]
-            .iter()
-            .any(|key| object.contains_key(*key)),
-        Some("text" | "reasoning" | "transcription" | "compaction" | "blob") => {
-            !["content", "text"]
-                .iter()
-                .any(|key| object.get(*key).is_some_and(|v| !v.is_null()))
+        Some("tool_call_response" | "tool_result" | "function_call_output") => {
+            !any_of(&["response", "result", "content", "output"], |v| {
+                !v.is_null()
+            })
         }
-        _ => !part_has_content(part),
+        Some(
+            "text" | "input_text" | "output_text" | "reasoning" | "transcription" | "compaction"
+            | "blob",
+        ) => !any_of(&["content", "text"], is_text),
+        Some(_) => !part_has_content(part),
+        None => {
+            !any_of(&["content", "text"], is_text)
+                && !object
+                    .iter()
+                    .any(|(key, value)| !is_message_label(key) && !is_blank(value))
+        }
     }
 }
 

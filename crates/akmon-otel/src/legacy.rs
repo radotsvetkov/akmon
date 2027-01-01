@@ -20,7 +20,10 @@
 //!   `gen_ai.choice`, did not fail, and ends with that assistant message is it the
 //!   response of this call -> output.
 
-use crate::content::{Slot, SlotState, exact_or_text, is_blank, part_has_content};
+use crate::content::{
+    Slot, SlotState, body_lacks_content, exact_or_text, is_blank, message_lacks_content,
+    part_has_content,
+};
 use crate::json_text::{looks_cut_off, parse_lenient};
 use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv;
@@ -180,26 +183,49 @@ fn reduce_events(events: &[Routed<'_>]) -> LegacyMessages {
     }
 }
 
-/// True when an event has none of the fields that carry the content of a message. An
+/// True when an event, or a part of its content, was recorded without what it says. An
 /// empty text is content that was recorded.
 fn lacks_content(event: &NormalizedEvent) -> bool {
-    let recorded = |key: &str| event.attributes.contains_key(key);
-    let in_message = event
+    // A value that could not be read is damaged, which is reported as such.
+    let body = |key: &str| {
+        let value = event.attributes.get(key)?;
+        (!matches!(value, AnyValue::Invalid)).then(|| value.to_json())
+    };
+    let damaged = event
         .attributes
-        .get(semconv::BODY_MESSAGE)
-        .is_some_and(|message| {
-            let json = message.to_json();
-            let parsed = json.as_str().and_then(parse_lenient);
-            let json = parsed.unwrap_or(json);
-            let Some(object) = json.as_object() else {
-                return true;
-            };
-            object
-                .keys()
-                .any(|key| !MESSAGE_METADATA.contains(&key.as_str()))
-                || nested_message(object).is_none()
-        });
-    !recorded(semconv::BODY_CONTENT) && !recorded(semconv::BODY_TOOL_CALLS) && !in_message
+        .values()
+        .any(|value| matches!(value, AnyValue::Invalid));
+    let is_tool = event.name == semconv::EVENT_TOOL_MESSAGE;
+    let content = body(semconv::BODY_CONTENT);
+    let content_lacks = content
+        .as_ref()
+        .is_none_or(|content| body_lacks_content(content, is_tool));
+    if content_lacks && content.is_some_and(|content| !is_blank(&content)) {
+        return true;
+    }
+    let has_calls = || {
+        body(semconv::BODY_TOOL_CALLS)
+            .is_some_and(|calls| !tool_calls_value_parts(&calls).items.is_empty())
+    };
+    let in_message = || body(semconv::BODY_MESSAGE).is_some_and(|m| !nested_lacks_content(m));
+    content_lacks && !damaged && !has_calls() && !in_message()
+}
+
+/// The same for the `message` of a choice: an object, its JSON text, or the answer itself.
+fn nested_lacks_content(message: Value) -> bool {
+    let parsed = message.as_str().and_then(parse_lenient);
+    let message = match parsed {
+        Some(object @ Value::Object(_)) => object,
+        _ => message,
+    };
+    match message.as_object() {
+        Some(object) if MESSAGE_BODY.iter().any(|key| object.contains_key(*key)) => {
+            message_lacks_content(&message)
+        }
+        // Anything but a message is an answer that happens to be JSON.
+        Some(object) => nested_message(object).is_some(),
+        None => body_lacks_content(&message, false),
+    }
 }
 
 /// The id of the call that a `gen_ai.tool.message` event answers.
@@ -332,6 +358,8 @@ const MESSAGE_KEYS: [&str; 4] = [
     semconv::BODY_TOOL_CALLS,
     PARTS,
 ];
+/// The fields of a message that hold its content.
+const MESSAGE_BODY: [&str; 3] = [semconv::BODY_CONTENT, semconv::BODY_TOOL_CALLS, PARTS];
 /// The fields of a message that say nothing about its content.
 const MESSAGE_METADATA: [&str; 3] = [
     semconv::BODY_ROLE,

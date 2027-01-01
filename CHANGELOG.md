@@ -81,7 +81,7 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - Tool arguments and results were changed by number parsing, for example `"1.10"` became `1.1`. They are kept as sent.
 - Nested spans for one MCP tool call are counted once.
 - Some failed calls were recorded as successful.
-- A message that was recorded without its content, such as one with `"parts": []`, now lowers the capture level to `partial`.
+- A message that was recorded without its content, such as one with `"parts": []` or `"content": null`, now lowers the capture level to `partial`.
 - A trace that repeats content many times can no longer keep the importer busy for minutes, and text of a refused trace can no longer control the terminal.
 - JSON texts nested inside other JSON texts are opened to a fixed depth and kept as text below it, so that a crafted trace cannot overflow the importer's stack.
 

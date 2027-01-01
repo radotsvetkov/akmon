@@ -28,7 +28,7 @@ No tool can prove that everything an agent did was recorded. Verification report
 ### What lowers a trace to `partial`
 
 - A call without its request, response, input or output.
-- A message or message part that was recorded without its content, for example `"parts": []` or a text part with no `content`. An empty string counts as recorded content.
+- A message or message part that was recorded without its content, for example `"parts": []`, `"content": null`, a text part with no `content`, or a tool response that is `null`. An empty string counts as recorded content.
 - Message or tool JSON that is cut off or cannot be read. The fragment is kept, but it does not count as content.
 - An operation Akmon does not recognize that carried message content.
 - Content the source reports as dropped, or content that could not be recorded.
