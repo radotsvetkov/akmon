@@ -74,18 +74,6 @@ pub fn patch_write_relative_paths(patch_text: &str) -> Option<Vec<PathBuf>> {
     Some(paths.into_iter().collect())
 }
 
-/// Starts the list of files in the error for a patch that could not be undone.
-const LEFT_CHANGED: &str = "\nfiles left changed: ";
-
-/// Paths of the files that a failed `patch` or `apply_patch` call left changed, from its error.
-#[must_use]
-pub fn paths_left_changed(error_message: &str) -> Vec<PathBuf> {
-    error_message
-        .rsplit_once(LEFT_CHANGED)
-        .and_then(|(_, list)| serde_json::from_str::<Vec<PathBuf>>(list).ok())
-        .unwrap_or_default()
-}
-
 /// One file of a patch, with its content before and after all segments for it.
 struct PlannedFile {
     resolved: PathBuf,
@@ -219,23 +207,30 @@ async fn write_all(files: &[PlannedFile], ctx: &ToolContext) -> Result<(), ToolO
                 left_changed.push(written.display_path.clone());
             }
         }
-        return Err(error(
-            ToolErrorCode::PermissionDenied,
-            write_failure_message(&file.display_path, &e.to_string(), &left_changed),
+        return Err(write_failure(
+            &file.display_path,
+            &e.to_string(),
+            left_changed,
         ));
     }
     Ok(())
 }
 
-/// Error for a failed write. [`paths_left_changed`] reads the list back.
-fn write_failure_message(path: &str, cause: &str, left_changed: &[String]) -> String {
-    if left_changed.is_empty() {
-        return format!("write failed for {path}: {cause}. No file was changed.");
+/// Result of a failed write to `path`.
+fn write_failure(path: &str, cause: &str, files_left_changed: Vec<String>) -> ToolOutput {
+    if files_left_changed.is_empty() {
+        return error(
+            ToolErrorCode::PermissionDenied,
+            format!("write failed for {path}: {cause}. No file was changed."),
+        );
     }
-    let list = serde_json::Value::from(left_changed.to_vec());
-    format!(
-        "write failed for {path}: {cause}. Files written before it could not be restored.{LEFT_CHANGED}{list}"
-    )
+    ToolOutput::PartialFailure {
+        message: format!(
+            "write failed for {path}: {cause}. Files written before it could not be restored and are left changed: {}",
+            files_left_changed.join(", ")
+        ),
+        files_left_changed,
+    }
 }
 
 /// Applies `segments` to their files: all of them, or none.
@@ -776,12 +771,21 @@ mod tests {
     }
 
     #[test]
-    fn files_that_could_not_be_restored_are_named_and_read_back() {
-        let left = ["a.txt".to_owned(), "x\n\"y\".txt".to_owned()];
-        let message = write_failure_message("b.txt", "disk full", &left);
-        assert!(message.contains("write failed for b.txt: disk full"));
-        assert_eq!(paths_left_changed(&message), left.map(PathBuf::from));
-        let clean = write_failure_message("b.txt", "disk full", &[]);
-        assert!(paths_left_changed(&clean).is_empty());
+    fn files_that_could_not_be_restored_are_named() {
+        let left = vec!["a.txt".to_owned(), "b.txt".to_owned()];
+        let ToolOutput::PartialFailure {
+            message,
+            files_left_changed,
+        } = write_failure("c.txt", "disk full", left.clone())
+        else {
+            panic!("expected a partial failure");
+        };
+        assert!(message.contains("write failed for c.txt: disk full"));
+        assert!(message.contains("a.txt, b.txt"));
+        assert_eq!(files_left_changed, left);
+        assert!(matches!(
+            write_failure("c.txt", "disk full", Vec::new()),
+            ToolOutput::Error { .. }
+        ));
     }
 }

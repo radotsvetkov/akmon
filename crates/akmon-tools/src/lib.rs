@@ -37,7 +37,7 @@ pub use ask_followup::AskFollowupTool;
 pub use context::{ToolContext, project_hash_for_root};
 pub use diff_render::{colorize_unified_diff, render_diff, unified_diff_text};
 pub use edit::EditTool;
-pub use git::{GitTool, git_call_is_read_only, try_auto_commit_after_file_tool};
+pub use git::{GitTool, git_call_is_read_only, git_command_line, try_auto_commit_after_file_tool};
 pub use journaling::JournalingTool;
 pub use list_directory::ListDirectoryTool;
 pub use mcp_client::{McpTool, discover_mcp_tools};
@@ -45,7 +45,7 @@ pub use memory_write::{
     MemoryWriteTool, format_relevant_memories_block, load_relevant_memories, memory_write_path,
 };
 pub use output::{ToolErrorCode, ToolOutput};
-pub use patch::{PatchTool, patch_write_relative_paths, paths_left_changed};
+pub use patch::{PatchTool, patch_write_relative_paths};
 pub use read_file::{DEFAULT_MAX_READ_BYTES, ReadFileTool};
 pub use schema_validate::validate_tool_arguments;
 pub use search::{DEFAULT_MAX_SEARCH_FILE_BYTES, DEFAULT_MAX_SEARCH_RESULTS, SearchTool};

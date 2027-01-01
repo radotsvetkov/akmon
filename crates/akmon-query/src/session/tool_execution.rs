@@ -68,7 +68,9 @@ pub async fn execute_single_tool_call(
 pub(super) fn summarize_tool_output(output: &ToolOutput) -> (bool, String) {
     match output {
         ToolOutput::Success { content } => (true, content.clone()),
-        ToolOutput::Error { message, .. } => (false, message.clone()),
+        ToolOutput::Error { message, .. } | ToolOutput::PartialFailure { message, .. } => {
+            (false, message.clone())
+        }
         ToolOutput::Question { question, .. } => (false, question.clone()),
     }
 }
@@ -253,7 +255,9 @@ where
             self.note_file_changes(&tool_result);
             let message = match &tool_result.output {
                 ToolOutput::Success { content } => content.clone(),
-                ToolOutput::Error { message, .. } => message.clone(),
+                ToolOutput::Error { message, .. } | ToolOutput::PartialFailure { message, .. } => {
+                    message.clone()
+                }
                 ToolOutput::Question { .. } => {
                     return self
                         .fail_tool_batch(
@@ -368,10 +372,13 @@ where
                 .and_then(Value::as_str)
                 .and_then(akmon_tools::patch_write_relative_paths)
                 .unwrap_or_default(),
-            // A patch that could not be undone after a failed write names what it left changed.
-            ("patch" | "apply_patch", ToolOutput::Error { message, .. }) => {
-                akmon_tools::paths_left_changed(message)
-            }
+            // Never read from the message: the model can choose text that appears in it.
+            (
+                _,
+                ToolOutput::PartialFailure {
+                    files_left_changed, ..
+                },
+            ) => files_left_changed.iter().map(PathBuf::from).collect(),
             _ => Vec::new(),
         };
         for path in changed {

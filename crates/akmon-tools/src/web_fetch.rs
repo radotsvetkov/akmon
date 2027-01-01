@@ -373,7 +373,7 @@ mod tests {
                 assert!(message.contains("localhost"), "{message}");
             }
             ToolOutput::Success { .. } => panic!("expected error"),
-            ToolOutput::Question { .. } => panic!("unexpected question"),
+            other => panic!("unexpected output: {other:?}"),
         }
     }
 
@@ -406,7 +406,7 @@ mod tests {
                 "{message}"
             ),
             ToolOutput::Success { .. } => panic!("expected error"),
-            ToolOutput::Question { .. } => panic!("unexpected question"),
+            other => panic!("unexpected output: {other:?}"),
         }
     }
 
@@ -416,7 +416,7 @@ mod tests {
         match e {
             ToolOutput::Error { message, .. } => assert!(message.contains("metadata"), "{message}"),
             ToolOutput::Success { .. } => panic!("expected error"),
-            ToolOutput::Question { .. } => panic!("unexpected question"),
+            other => panic!("unexpected output: {other:?}"),
         }
     }
 
@@ -426,7 +426,7 @@ mod tests {
         match e {
             ToolOutput::Error { message, .. } => assert!(message.contains("scheme"), "{message}"),
             ToolOutput::Success { .. } => panic!("expected error"),
-            ToolOutput::Question { .. } => panic!("unexpected question"),
+            other => panic!("unexpected output: {other:?}"),
         }
     }
 

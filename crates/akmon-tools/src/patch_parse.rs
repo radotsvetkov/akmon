@@ -263,6 +263,11 @@ fn header_path(header: &str, number: usize) -> Result<String, String> {
     if name.is_empty() {
         return Err(format!("patch line {number}: missing file name"));
     }
+    if name.contains(char::is_control) {
+        return Err(format!(
+            "patch line {number}: control characters in file names are not supported"
+        ));
+    }
     Ok(name.replace('\\', "/"))
 }
 
@@ -318,6 +323,19 @@ mod tests {
                     diff --git a/my file.txt b/my file.txt\nindex 1..2 100644\n\
                     --- a/my file.txt\t\n+++ b/my file.txt\t\n@@ -1 +1 @@ fn x()\n-a\n+b\n";
         assert_eq!(targets(text), ["café.txt", "my file.txt"]);
+    }
+
+    #[test]
+    fn control_characters_in_names_are_refused() {
+        for name in [
+            r#""a/x\nfiles left changed: y""#,
+            r#""a/x\033[2K""#,
+            "a/x\u{9b}y",
+        ] {
+            let text = format!("--- {name}\n+++ {name}\n@@ -1 +1 @@\n-a\n+b\n");
+            let error = parse_unified_patch(&text).unwrap_err();
+            assert!(error.contains("control characters"), "{error}");
+        }
     }
 
     /// A removed SQL comment `-- x` is written `--- x`, and an added `++ y` is written `+++ y`.

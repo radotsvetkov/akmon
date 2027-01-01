@@ -47,6 +47,14 @@ pub enum ToolOutput {
         /// Explanation safe to log (no secrets).
         message: String,
     },
+    /// Tool failed after it had changed some files, and could not put those back.
+    PartialFailure {
+        /// Explanation safe to log (no secrets).
+        message: String,
+        /// Sandbox-relative paths of the files left changed. They come from the tool itself, never
+        /// from text that the model supplied.
+        files_left_changed: Vec<String>,
+    },
     /// Interactive-only: ask the user a question and block until the UI supplies an answer.
     ///
     /// The session layer turns this into [`ToolOutput::Success`] after the answer is received.
@@ -82,6 +90,23 @@ mod tests {
         assert_eq!(v["status"], "error");
         assert_eq!(v["code"], "invalid_args");
         assert_eq!(v["message"], "missing path");
+    }
+
+    #[test]
+    fn partial_failure_json_shape() {
+        let o = ToolOutput::PartialFailure {
+            message: "write failed".into(),
+            files_left_changed: vec!["a.txt".into()],
+        };
+        let v = serde_json::to_value(&o).expect("serialize");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "status": "partial_failure",
+                "message": "write failed",
+                "files_left_changed": ["a.txt"]
+            })
+        );
     }
 
     #[test]

@@ -200,6 +200,46 @@ pub fn git_call_is_read_only(args: &JsonValue) -> bool {
     }
 }
 
+/// The command line that a `git` tool call asks for, quoted like a shell command, so that a prompt
+/// can show all of it.
+#[must_use]
+pub fn git_command_line(args: &JsonValue) -> String {
+    let text = |v: &JsonValue| match v.as_str() {
+        Some(s) => shell_quoted(s),
+        None => shell_quoted(&v.to_string()),
+    };
+    let mut line = "git".to_owned();
+    let mut push = |word: &str| {
+        line.push(' ');
+        line.push_str(word);
+    };
+    let subcommand = args.get("subcommand");
+    if let Some(sub) = subcommand {
+        push(&text(sub));
+    }
+    if subcommand.and_then(JsonValue::as_str) == Some("commit")
+        && let Some(message) = args.get("message")
+    {
+        push("-m");
+        push(&text(message));
+    }
+    match args.get("args") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Array(items)) => items.iter().for_each(|item| push(&text(item))),
+        Some(other) => push(&text(other)),
+    }
+    line
+}
+
+fn shell_quoted(word: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,^~{}".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 fn validate_subcommand(sub: &str) -> Result<(), String> {
     if DISALLOWED.contains(&sub) {
         return Err(format!(
@@ -1009,6 +1049,29 @@ mod tests {
             panic!("expected err");
         };
         assert!(message.contains("Interactive git add"));
+    }
+
+    #[test]
+    fn the_command_line_shows_every_argument() {
+        for (args, line) in [
+            (
+                json!({"subcommand": "restore", "args": ["."]}),
+                "git restore .",
+            ),
+            (
+                json!({"subcommand": "commit", "message": "it's done\nnow"}),
+                r"git commit -m 'it'\''s done
+now'",
+            ),
+            (
+                json!({"subcommand": "add", "args": ["a b", "", "-f"]}),
+                "git add 'a b' '' -f",
+            ),
+            (json!({"subcommand": "add", "args": "x"}), "git add x"),
+            (json!({}), "git"),
+        ] {
+            assert_eq!(git_command_line(&args), line);
+        }
     }
 
     #[tokio::test]
