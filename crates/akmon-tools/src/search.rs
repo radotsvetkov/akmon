@@ -110,7 +110,7 @@ struct SearchRun {
     files_skipped: usize,
 }
 
-/// `.env`, `.env.local`, ... but not the placeholder files that are meant to be committed.
+/// `.env`, `.env.local`, `.env-prod`, `.envrc`, ... but not the placeholder files that are meant to be committed.
 fn is_env_secret_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -119,7 +119,7 @@ fn is_env_secret_file(path: &Path) -> bool {
     let Some(rest) = name.strip_prefix(".env") else {
         return false;
     };
-    (rest.is_empty() || rest.starts_with('.'))
+    (!rest.starts_with(|c: char| c.is_alphanumeric()) || rest == "rc")
         && !matches!(rest, ".example" | ".sample" | ".template" | ".dist")
 }
 
@@ -660,5 +660,23 @@ mod tests {
         assert!(v["files_skipped"].as_u64() >= Some(2), "{v}");
         assert_eq!(files(&search(&ctx, ".env").await), [".env"]);
         assert_eq!(files(&search(&ctx, ".git").await), [".git/config"]);
+    }
+
+    #[test]
+    fn env_files_are_recognised_by_every_common_spelling() {
+        for name in [
+            ".env",
+            ".env.local",
+            ".env-prod",
+            ".env_prod",
+            ".env~",
+            ".envrc",
+            ".ENV",
+        ] {
+            assert!(is_env_secret_file(Path::new(name)), "{name}");
+        }
+        for name in [".env.example", ".environment.md", ".envoy", "env.rs"] {
+            assert!(!is_env_secret_file(Path::new(name)), "{name}");
+        }
     }
 }
