@@ -68,7 +68,12 @@ impl ManifestTimestamp {
         }
     }
 
-    pub(super) fn from_value(value: &Value) -> Result<Self, String> {
+    /// Reads one raw entry of the field.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the entry is not an object with the expected string fields.
+    pub fn from_value(value: &Value) -> Result<Self, String> {
         Self::deserialize(value).map_err(|_| {
             "the entry lacks a scheme, target, or token, or one is mistyped".to_owned()
         })

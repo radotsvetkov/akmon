@@ -36,7 +36,7 @@ const TOOL: &str = "agef-verify";
 signature_verified in --format json)\n  \
 1 — verification failed, including a malformed, corrupt, truncated, or oversized archive\n  \
 2 — usage error (invalid arguments)\n  \
-3 — I/O or environment error (bundle or key file missing/unreadable, invalid key file)"
+3 — I/O or environment error (bundle, key, or CA file missing/unreadable, or not a key/certificate)"
 )]
 struct Cli {
     /// Path to a `.akmon` bundle file.
@@ -71,6 +71,18 @@ struct Cli {
     /// recognized, and bundles with redacted content.
     #[arg(long, value_enum, value_name = "LEVEL")]
     require_capture: Option<RequireCapture>,
+    /// Trusted CA certificate (PEM) for RFC 3161 timestamps. Repeatable. There are no built-in
+    /// roots: without this option no timestamp is trusted. Revocation is not checked.
+    #[arg(long = "tsa-ca", value_name = "PEM")]
+    tsa_ca: Vec<PathBuf>,
+    /// Extra TSA certificate (PEM) for a timestamp token that does not carry its signer's
+    /// certificate. Repeatable. Not trusted by itself; it must chain to a `--tsa-ca`.
+    #[arg(long = "tsa-cert", value_name = "PEM")]
+    tsa_cert: Vec<PathBuf>,
+    /// Fail (exit 1) unless at least one timestamp is accepted: signed by a TSA under a `--tsa-ca`,
+    /// over this bundle's head or over a signature that a `--verify-key` verified.
+    #[arg(long, default_value_t = false)]
+    require_timestamp: bool,
     /// Maximum total decompressed size of the bundle in bytes (decompression-bomb guard).
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_BUNDLE_DECODED_BYTES)]
     max_decoded_bytes: u64,
@@ -138,7 +150,9 @@ fn run_verify(cli: Cli) -> ExitCode {
         cli.require_operator,
         &cli.require_operator_keys,
         matches!(cli.require_capture, Some(RequireCapture::Full)),
-    ) {
+    )
+    .and_then(|policy| policy.with_timestamps(&cli.tsa_ca, &cli.tsa_cert, cli.require_timestamp))
+    {
         Ok(policy) => policy,
         Err(err) => return fail(format, err.category, err.message, 3),
     };

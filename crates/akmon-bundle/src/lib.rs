@@ -84,6 +84,7 @@ pub use spki::{ED25519_SPKI_DER_LEN, ed25519_spki_der, ed25519_spki_pem};
 pub use timestamp::{
     MAX_TIMESTAMPS, MAX_TOKEN_BYTES, ManifestTimestamp, TimestampOutcome, TimestampReport,
     TimestampRequest, TimestampTarget, TokenError, TsaTrust, check_new_token, token_from_response,
+    token_gen_time,
 };
 pub use verify::{
     BundleVerificationReport, BundleViolation, MAX_STORED_VIOLATIONS, verify_bundle,

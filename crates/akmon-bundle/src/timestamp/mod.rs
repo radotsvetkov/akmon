@@ -135,6 +135,13 @@ pub struct TimestampReport {
 }
 
 impl TimestampReport {
+    /// Whether the token itself is good: signed by a TSA under a trusted CA over the named bytes.
+    /// [`Self::accepted`] asks for more.
+    #[must_use]
+    pub fn token_verified(&self) -> bool {
+        self.outcome == TimestampOutcome::Verified.as_str()
+    }
+
     fn new(scheme: &str, target: &str, outcome: TimestampOutcome, detail: Option<String>) -> Self {
         Self {
             scheme: sanitize_bounded(scheme, 80),
@@ -192,6 +199,15 @@ pub struct TimestampVerification {
     pub reports: Vec<TimestampReport>,
     /// Non-fatal findings about accepted timestamps.
     pub warnings: Vec<ReportViolation>,
+}
+
+/// The time a DER token claims. Reading it establishes nothing.
+///
+/// # Errors
+///
+/// Fails when the token cannot be read.
+pub fn token_gen_time(token: &[u8]) -> Result<OffsetDateTime, TokenError> {
+    token::parse(token).map(|t| t.info.gen_time)
 }
 
 fn rfc3339(time: OffsetDateTime) -> String {
