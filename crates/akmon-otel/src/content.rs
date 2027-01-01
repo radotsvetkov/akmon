@@ -181,13 +181,31 @@ pub(crate) fn json_or_text(value: Option<&AnyValue>) -> Option<Value> {
 /// A string holding a JSON object or array is parsed, unless that would change it
 /// (see [`parse_exact`]); every other string is kept verbatim, so `"1.10"` stays
 /// `"1.10"`. An explicit `{}` or `[]` is a real (empty) value; only a missing
-/// attribute, `null` and a blank string are absent. A plain string that was cut
-/// off by an attribute length limit cannot be told apart from a complete one.
-pub(crate) fn read_tool_value(value: Option<&AnyValue>) -> Option<Value> {
-    match value? {
-        AnyValue::String(raw) if matches!(raw.trim(), "" | "null") => None,
-        AnyValue::String(raw) => Some(exact_or_text(raw)),
-        other => Some(other.to_json()).filter(|v| !v.is_null()),
+/// attribute, `null` and a blank string are absent. JSON that an attribute length
+/// limit cut off is kept verbatim but is not captured content; plain text that was
+/// cut off cannot be told apart from a complete one.
+pub(crate) fn read_tool_value(value: Option<&AnyValue>) -> Slot {
+    let (state, value) = match value {
+        None | Some(AnyValue::Empty) => return Slot::default(),
+        Some(AnyValue::Invalid) => (SlotState::Unparseable, None),
+        Some(AnyValue::String(raw)) if matches!(raw.trim(), "" | "null") => {
+            return Slot::default();
+        }
+        Some(AnyValue::String(raw)) if looks_cut_off(raw) => {
+            (SlotState::Unparseable, Some(Value::String(raw.clone())))
+        }
+        Some(AnyValue::String(raw)) => (SlotState::Captured, Some(exact_or_text(raw))),
+        Some(other) => (readable(other), Some(other.to_json())),
+    };
+    Slot { state, value }
+}
+
+/// A structured value counts as captured unless part of it could not be read.
+fn readable(value: &AnyValue) -> SlotState {
+    if value.has_invalid() {
+        SlotState::Unparseable
+    } else {
+        SlotState::Captured
     }
 }
 
@@ -324,7 +342,7 @@ pub(crate) fn carries_content(span: &NormalizedSpan) -> bool {
     .any(|slot| matches!(slot.state, SlotState::Captured | SlotState::Unparseable))
         || [semconv::TOOL_CALL_ARGUMENTS, semconv::TOOL_CALL_RESULT]
             .iter()
-            .any(|key| read_tool_value(span.attributes.get(*key)).is_some())
+            .any(|key| read_tool_value(span.attributes.get(*key)).state != SlotState::Absent)
 }
 
 /// One assistant turn extracted from the output messages (OTEL-12).
@@ -434,16 +452,18 @@ mod tests {
     #[test]
     fn empty_tool_values_are_captured_but_missing_ones_are_not() {
         for v in [text(""), text("  "), text("null"), AnyValue::Empty] {
-            assert_eq!(read_tool_value(Some(&v)), None, "{v:?}");
+            assert_eq!(read_tool_value(Some(&v)), Slot::default(), "{v:?}");
         }
-        assert_eq!(read_tool_value(Some(&text("{}"))), Some(json!({})));
-        assert_eq!(read_tool_value(Some(&text("[]"))), Some(json!([])));
-        assert_eq!(
-            read_tool_value(Some(&AnyValue::Kvlist(Vec::new()))),
-            Some(json!({}))
-        );
-        assert_eq!(read_tool_value(Some(&text("rainy"))), Some(json!("rainy")));
-        assert_eq!(read_tool_value(Some(&text("1.10"))), Some(json!("1.10")));
+        let read = |v: AnyValue| {
+            let slot = read_tool_value(Some(&v));
+            assert!(slot.is_captured(), "{v:?}");
+            slot.value
+        };
+        assert_eq!(read(text("{}")), Some(json!({})));
+        assert_eq!(read(text("[]")), Some(json!([])));
+        assert_eq!(read(AnyValue::Kvlist(Vec::new())), Some(json!({})));
+        assert_eq!(read(text("rainy")), Some(json!("rainy")));
+        assert_eq!(read(text("1.10")), Some(json!("1.10")));
     }
 
     #[test]

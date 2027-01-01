@@ -5,7 +5,7 @@
 //! id, ...) is therefore always recorded in the session config object as well, next
 //! to the sequence number of the event it belongs to.
 
-use crate::content::{json_or_text, read_tool_value};
+use crate::content::{Slot, json_or_text, read_tool_value};
 use crate::objects::metadata_envelope_bytes;
 use crate::otlp::{NormalizedEvent, NormalizedSpan};
 use crate::semconv::{self, GenAiEventClass, classify_event};
@@ -296,15 +296,17 @@ pub(crate) fn response_envelope(span: &NormalizedSpan) -> Vec<u8> {
     metadata_envelope_bytes("response", attrs)
 }
 
-/// The first captured value of a tool attribute over the spans of one call, and
-/// whether another span captured a different one.
-pub(crate) fn tool_value(spans: &[&NormalizedSpan], key: &str) -> (Option<Value>, bool) {
-    let mut captured = spans
-        .iter()
-        .filter_map(|s| read_tool_value(s.attributes.get(key)));
-    let first = captured.next();
-    let differs = captured.any(|other| first.as_ref() != Some(&other));
-    (first, differs)
+/// The value of a tool attribute over the spans of one call: the first captured one,
+/// or else the first one that was recorded at all.
+pub(crate) fn tool_value(spans: &[&NormalizedSpan], key: &str) -> Slot {
+    let mut best = Slot::default();
+    for span in spans {
+        let slot = read_tool_value(span.attributes.get(key));
+        if slot.state > best.state {
+            best = slot;
+        }
+    }
+    best
 }
 
 /// Inserts a string attribute when present.

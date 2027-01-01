@@ -8,10 +8,10 @@ use crate::calls::{
 use crate::content::{self, ContentSources, Slot, SpanContent, assistant_contents};
 use crate::objects::{metadata_envelope_bytes, real_content_bytes, tool_error_bytes};
 use crate::otlp::NormalizedSpan;
-use crate::semconv::{self, Operation};
+use crate::semconv::{self, CaptureLevel, Operation};
 use crate::spans::SpanTimes;
 use crate::structural::{Entries, insert_time};
-use crate::tools::Emitting;
+use crate::tools::{Call, Emitting};
 use akmon_journal::AttemptStatus;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -19,8 +19,6 @@ use time::OffsetDateTime;
 
 /// Most calls whose metadata is recorded in the config object.
 const MAX_CALLS: usize = 100_000;
-/// Most source span ids listed for one tool call.
-const MAX_MERGED_IDS: usize = 64;
 /// Most distinct sets of tool definitions recorded.
 const MAX_TOOL_DEFINITIONS: usize = 1_000;
 
@@ -98,14 +96,13 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    /// Plans one call: a provider span, or the spans of one tool execution with
-    /// the outermost first.
-    pub(crate) fn call(&mut self, group: &[Emitting<'_>]) {
-        let Some(outermost) = group.first() else {
+    /// Plans one call.
+    pub(crate) fn call(&mut self, call: &Call<'_>) {
+        let Some(outermost) = call.spans.first() else {
             return;
         };
         if outermost.op == Operation::ExecuteTool {
-            self.tool_call(group);
+            self.tool_call(call, outermost);
         } else {
             self.provider_call(outermost);
         }
@@ -252,25 +249,22 @@ impl Builder {
     }
 
     /// Plans a tool call from the spans that describe it, outermost first.
-    fn tool_call(&mut self, group: &[Emitting<'_>]) {
-        let Some(outermost) = group.first() else {
-            return;
-        };
-        let spans: Vec<&NormalizedSpan> = group.iter().map(|e| e.span).collect();
+    fn tool_call(&mut self, call: &Call<'_>, outermost: &Emitting<'_>) {
+        let spans: Vec<&NormalizedSpan> = call.spans.iter().map(|e| e.span).collect();
         let first = |key: &str| spans.iter().find_map(|s| s.attr_str(key));
         let tool_name = first(semconv::TOOL_NAME).unwrap_or("unknown");
-        let (args, args_differ) = tool_value(&spans, semconv::TOOL_CALL_ARGUMENTS);
-        let (result, results_differ) = tool_value(&spans, semconv::TOOL_CALL_RESULT);
-        for (value, key) in [
+        let args = tool_value(&spans, semconv::TOOL_CALL_ARGUMENTS);
+        let result = tool_value(&spans, semconv::TOOL_CALL_RESULT);
+        for (slot, key) in [
             (&args, semconv::TOOL_CALL_ARGUMENTS),
             (&result, semconv::TOOL_CALL_RESULT),
         ] {
             let referenced = spans.iter().any(|s| content_ref(s, key).is_some());
-            self.count_slot(value.is_some(), referenced);
-            self.sources.attributes |= value.is_some();
+            self.count_slot(slot, referenced);
+            self.sources.attributes |= slot.value.is_some();
         }
 
-        let input = args.as_ref().map_or_else(
+        let input = args.value.as_ref().map_or_else(
             || {
                 let mut attrs = Map::new();
                 insert_str(&mut attrs, "tool_name", Some(tool_name));
@@ -292,9 +286,14 @@ impl Builder {
                 "status_error".to_owned(),
                 Value::Bool(spans.iter().any(|s| s.status.is_error)),
             );
-            tool_error_bytes(error, result)
+            let level = match (result.is_captured(), &result.value) {
+                (true, _) => CaptureLevel::Full,
+                (false, Some(_)) => CaptureLevel::Partial,
+                (false, None) => CaptureLevel::Structural,
+            };
+            tool_error_bytes(error, result.value, level)
         } else {
-            result.as_ref().map_or_else(
+            result.value.as_ref().map_or_else(
                 || {
                     let mut attrs = Map::new();
                     insert_str(&mut attrs, "tool_name", Some(tool_name));
@@ -309,16 +308,15 @@ impl Builder {
             let count = u64::try_from(merged.len()).unwrap_or(u64::MAX);
             self.stats.tool_spans_merged += count;
             metadata.insert("merged_spans".to_owned(), Value::from(count));
-            let ids = merged.iter().take(MAX_MERGED_IDS);
-            metadata.insert(
-                "merged_span_ids".to_owned(),
-                ids.map(|s| Value::String(s.span_id.clone())).collect(),
-            );
-            if args_differ || results_differ {
-                metadata.insert("merged_content_differs".to_owned(), Value::Bool(true));
-            }
+            let ids = merged.iter().map(|s| Value::String(s.span_id.clone()));
+            metadata.insert("merged_span_ids".to_owned(), ids.collect());
         }
-        let times = group.iter().fold(outermost.times, widen);
+        insert_str(
+            &mut metadata,
+            "enclosing_tool_span_id",
+            call.enclosing_tool.as_deref(),
+        );
+        let times = call.spans.iter().fold(outermost.times, widen);
         self.record_call("tool_call", outermost.span, times, metadata);
         self.events.push(PlannedEvent::ToolCall {
             tool_id: tool_name.to_owned(),
@@ -374,19 +372,19 @@ impl Builder {
 
     fn count_message_slot(&mut self, slot: &Slot, span: &NormalizedSpan, key: &str) {
         let referenced = content_ref(span, key).is_some();
-        self.count_slot(slot.is_captured(), referenced);
-        if slot.is_unparseable() {
-            self.stats.content_slots_unparseable += 1;
-        }
+        self.count_slot(slot, referenced);
     }
 
-    /// Counts one content slot. `referenced` matters only when it is not real.
-    fn count_slot(&mut self, real: bool, referenced: bool) {
+    /// Counts one content slot. `referenced` matters only when it is not captured.
+    fn count_slot(&mut self, slot: &Slot, referenced: bool) {
         self.stats.content_slots_total += 1;
-        if real {
+        if slot.is_captured() {
             self.stats.content_slots_real += 1;
         } else if referenced {
             self.stats.content_slots_referenced += 1;
+        }
+        if slot.is_unparseable() {
+            self.stats.content_slots_unparseable += 1;
         }
     }
 }

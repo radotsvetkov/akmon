@@ -272,6 +272,17 @@ impl AnyValue {
         }
     }
 
+    /// True when this value, or a value nested in it, could not be read.
+    #[must_use]
+    pub(crate) fn has_invalid(&self) -> bool {
+        match self {
+            Self::Invalid => true,
+            Self::Array(values) => values.iter().any(Self::has_invalid),
+            Self::Kvlist(entries) => entries.iter().any(|(_, v)| v.has_invalid()),
+            _ => false,
+        }
+    }
+
     /// Converts a JSON value into an `AnyValue`.
     ///
     /// Scalars map to their OTLP counterparts. Nested objects and arrays, and

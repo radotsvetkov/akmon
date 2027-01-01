@@ -33,11 +33,37 @@ pub(crate) fn parse_lenient(raw: &str) -> Option<Value> {
     }
 }
 
-/// True when the text looks like a cut-off JSON structure: it opens one but is not
-/// valid JSON.
+/// Endings that loggers and SDKs put where they cut a text.
+const CUT_MARKERS: [&str; 4] = ["...", "\u{2026}", "[truncated]", "<truncated>"];
+
+/// True when the text is a cut-off JSON object or array: it opens one and ends before
+/// it is closed, possibly with a truncation marker. Other text that is not JSON, such
+/// as `[INST] be terse`, and several JSON documents in a row are not cut off.
 pub(crate) fn looks_cut_off(raw: &str) -> bool {
+    if !is_container(raw) {
+        return false;
+    }
+    let mut documents = serde_json::Deserializer::from_str(raw).into_iter::<IgnoredAny>();
+    let Some(Err(err)) = documents.find(Result::is_err) else {
+        return false;
+    };
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).take(2).collect();
-    (compact == "[{" || compact == "{\"") && serde_json::from_str::<IgnoredAny>(raw).is_err()
+    err.is_eof()
+        || ((compact == "[{" || compact == "{\"") && without_cut_marker(raw).len() < raw.len())
+}
+
+/// True when `cut` is the beginning of `whole`, cut off.
+pub(crate) fn is_fragment_of(cut: &str, whole: &str) -> bool {
+    cut.len() < whole.len() && looks_cut_off(cut) && whole.starts_with(without_cut_marker(cut))
+}
+
+/// The text without trailing whitespace and truncation marker.
+fn without_cut_marker(raw: &str) -> &str {
+    let raw = raw.trim_end();
+    CUT_MARKERS
+        .iter()
+        .find_map(|marker| raw.strip_suffix(marker))
+        .unwrap_or(raw)
 }
 
 fn is_container(raw: &str) -> bool {
@@ -210,5 +236,27 @@ mod tests {
         assert!(looks_cut_off(r#" [ {"type":"te"#));
         assert!(!looks_cut_off("[INST] be terse"));
         assert!(!looks_cut_off(r#"[{"type":"text"}]"#));
+        for cut in [
+            "[",
+            "[\"a\",\"b",
+            "[[1,",
+            "{\"a\":1}\n{\"b\":",
+            "[{\"a\":1...",
+        ] {
+            assert!(looks_cut_off(cut), "{cut}");
+        }
+        for text in [
+            "{\"a\":1}\n{\"b\":2}\n",
+            "[1] a footnote",
+            "{'a': 1}",
+            "{\"a\": x}",
+        ] {
+            assert!(!looks_cut_off(text), "{text}");
+        }
+        assert!(is_fragment_of(
+            "{\"a\":\"/etc/pas...",
+            "{\"a\":\"/etc/passwd\"}"
+        ));
+        assert!(!is_fragment_of("{\"a\":\"/etc/pas", "{\"a\":\"/usr\"}"));
     }
 }

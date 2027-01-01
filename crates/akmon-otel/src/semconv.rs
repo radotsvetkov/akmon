@@ -317,8 +317,8 @@ impl Operation {
 /// is real only when its value is an array of messages of which at least one holds
 /// content; a value cut off by an attribute length limit is not. A tool slot is
 /// real when the attribute is present, including an explicit `{}` or `[]` (a tool
-/// without parameters); missing, `null` and blank values are not. Content that is
-/// only referenced by a `gen_ai.*_ref` URI is never real.
+/// without parameters); missing, `null` and blank values, and JSON that was cut off,
+/// are not. Content that is only referenced by a `gen_ai.*_ref` URI is never real.
 ///
 /// `full` is lowered to `partial` when the trace itself shows that content is
 /// missing: a span with an unrecognised operation carried content, system

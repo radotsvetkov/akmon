@@ -4,14 +4,19 @@
 //! the same call. Counting all of them would overstate how often the agent acted,
 //! so nested duplicates become one tool call that lists every source span id.
 
+use crate::calls::failure;
 use crate::content::read_tool_value;
+use crate::json_text::is_fragment_of;
 use crate::otlp::NormalizedSpan;
 use crate::semconv::{self, Operation};
 use crate::spans::{SpanRole, SpanTimes};
-use std::collections::{HashMap, HashSet};
+use crate::value::AnyValue;
+use std::collections::HashMap;
 
 /// How many ancestors are searched for an outer span of the same call.
 const MAX_ANCESTORS: usize = 64;
+/// Most spans merged into one tool call.
+const MAX_GROUP: usize = 64;
 
 /// A span that produces an event, with its classification and times.
 pub(crate) struct Emitting<'a> {
@@ -20,24 +25,38 @@ pub(crate) struct Emitting<'a> {
     pub(crate) times: SpanTimes,
 }
 
-/// Groups `emitting` (already in event order) into calls. Each group lists its
-/// outermost span first; provider calls are always alone. Groups keep the order of
-/// their outermost span.
+/// One call: a provider span, or the spans that describe one tool execution.
+pub(crate) struct Call<'a> {
+    /// The spans, outermost first.
+    pub(crate) spans: Vec<Emitting<'a>>,
+    /// The span id of the tool call this one ran inside, when that is a call of its
+    /// own. Nested calls that are not merged stay related through it.
+    pub(crate) enclosing_tool: Option<String>,
+}
+
+/// Groups `emitting` (already in event order) into calls. Provider calls are always
+/// alone. Calls keep the order of their outermost span.
 ///
-/// Two tool spans are the same execution when they name the same tool (or one of
-/// them names none) and
+/// A tool span may be another record of the tool span around it when they name the
+/// same tool (or one of them names none) and
 ///
 /// - share a tool call id and one is an ancestor of the other, with no model call
 ///   or agent in between; or
 /// - share a tool call id, and the inner one is an MCP span that lies within the
 ///   outer one's time range (trace context was not propagated to the server); or
-/// - are direct parent and child, without contradicting call ids or arguments.
+/// - are direct parent and child, and not both carry a call id.
+///
+/// Merging must never lose a call, so it needs more than that. Every span of a group
+/// is nested in the previous one: when a span encloses several candidates they are
+/// separate executions, and none of them is merged into it. And no two spans of a
+/// group may contradict each other in name, call id, arguments, result or outcome. A
+/// span that fails either test stays a call of its own.
 ///
 /// A repeated call id that is not nested is a retry and stays a separate call.
 pub(crate) fn group_calls<'a>(
     emitting: Vec<Emitting<'a>>,
     roles: &HashMap<&'a str, (&'a NormalizedSpan, SpanRole)>,
-) -> Vec<Vec<Emitting<'a>>> {
+) -> Vec<Call<'a>> {
     let positions: HashMap<&str, usize> = emitting
         .iter()
         .enumerate()
@@ -48,85 +67,98 @@ pub(crate) fn group_calls<'a>(
         .iter()
         .map(|e| {
             (e.op == Operation::ExecuteTool)
-                .then(|| enclosing_ancestor(e.span, roles))
+                .then(|| enclosing_same_call(e.span, roles))
                 .flatten()
                 .and_then(|id| positions.get(id).copied())
         })
         .collect();
-    link_contained_in_time(&emitting, &mut outer);
+    // First the spans without a link, then the siblings that now share an outer span.
+    link_contained_in_time(&emitting, &mut outer, false);
+    link_contained_in_time(&emitting, &mut outer, true);
 
-    let roots = resolve_roots(&outer);
-    let mut members: HashMap<usize, Vec<Emitting<'a>>> = HashMap::new();
-    for (i, call) in emitting.into_iter().enumerate() {
-        let root = roots.get(i).copied().unwrap_or(i);
-        let group = members.entry(root).or_default();
-        if i == root {
-            group.insert(0, call);
-        } else {
-            group.push(call);
-        }
-    }
-    let mut groups: Vec<(usize, Vec<Emitting<'a>>)> = members.into_iter().collect();
-    groups.sort_by_key(|(root, _)| *root);
-    groups.into_iter().map(|(_, group)| group).collect()
-}
-
-/// Follows the links of every span to its outermost one. Each link is walked once,
-/// and a parent cycle resolves to one of its own members.
-fn resolve_roots(outer: &[Option<usize>]) -> Vec<usize> {
-    let mut roots: Vec<Option<usize>> = vec![None; outer.len()];
-    for start in 0..outer.len() {
-        let mut path = HashSet::new();
-        let mut current = start;
-        let root = loop {
-            if let Some(known) = roots.get(current).copied().flatten() {
-                break known;
-            }
-            if !path.insert(current) {
-                break current;
-            }
-            match outer.get(current).copied().flatten() {
-                Some(next) => current = next,
-                None => break current,
-            }
-        };
-        for i in path {
-            if let Some(slot) = roots.get_mut(i) {
-                *slot = Some(root);
-            }
-        }
-    }
-    roots
+    let mut slots: Vec<Option<Emitting<'a>>> = emitting.into_iter().map(Some).collect();
+    chains(&slots, &outer)
         .into_iter()
-        .enumerate()
-        .map(|(i, root)| root.unwrap_or(i))
+        .map(|chain| {
+            let spans: Vec<Emitting<'a>> = chain
+                .into_iter()
+                .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+                .collect();
+            let enclosing_tool = spans
+                .first()
+                .filter(|e| e.op == Operation::ExecuteTool)
+                .and_then(|e| enclosing_tool(e.span, roles))
+                .filter(|(outer, _)| spans.iter().all(|e| e.span.span_id != outer.span_id))
+                .map(|(outer, _)| outer.span_id.clone());
+            Call {
+                spans,
+                enclosing_tool,
+            }
+        })
         .collect()
 }
 
-/// The nearest ancestor span that records the same tool execution.
-fn enclosing_ancestor<'a>(
+/// Splits the proposed links (`outer[i]` encloses `i`) into chains of positions,
+/// outermost first, whose members agree pairwise. Every position is in exactly one
+/// chain, and the chains are ordered by their first member.
+fn chains(calls: &[Option<Emitting<'_>>], outer: &[Option<usize>]) -> Vec<Vec<usize>> {
+    let mut inner: Vec<Vec<usize>> = vec![Vec::new(); outer.len()];
+    for (i, link) in outer.iter().enumerate() {
+        if let Some(candidates) = link.and_then(|o| inner.get_mut(o)) {
+            candidates.push(i);
+        }
+    }
+    let only_inner = |i: usize| match inner.get(i).map(Vec::as_slice) {
+        Some(&[only]) => Some(only),
+        _ => None,
+    };
+    // A chain starts where no span encloses it unambiguously. Only the members of a
+    // parent cycle have no such start; they are picked up last, in event order.
+    let starts = (0..outer.len()).filter(|&i| {
+        outer
+            .get(i)
+            .copied()
+            .flatten()
+            .is_none_or(|o| only_inner(o).is_none())
+    });
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    let mut seen = vec![false; outer.len()];
+    for start in starts.chain(0..outer.len()) {
+        let mut chain: Vec<usize> = Vec::new();
+        let mut next = Some(start);
+        while let Some(i) = next {
+            if std::mem::replace(seen.get_mut(i).unwrap_or(&mut true), true) {
+                break;
+            }
+            let fits = chain.len() < MAX_GROUP
+                && chain.iter().all(|&member| {
+                    let span = |i: usize| calls.get(i).and_then(Option::as_ref).map(|e| e.span);
+                    matches!((span(member), span(i)), (Some(a), Some(b)) if agree(a, b))
+                });
+            if !fits {
+                chains.push(std::mem::take(&mut chain));
+            }
+            chain.push(i);
+            next = only_inner(i);
+        }
+        chains.push(chain);
+    }
+    chains.retain(|chain| !chain.is_empty());
+    chains.sort_by_key(|chain| chain.first().copied());
+    chains
+}
+
+/// The nearest tool span around `span` and how many levels up it is. A model call or
+/// an agent in between ends the search: the inner tool is then a new call.
+fn enclosing_tool<'a>(
     span: &NormalizedSpan,
     roles: &HashMap<&'a str, (&'a NormalizedSpan, SpanRole)>,
-) -> Option<&'a str> {
-    let call_id = call_id(span);
+) -> Option<(&'a NormalizedSpan, usize)> {
     let mut parent = span.parent_span_id.as_str();
     for distance in 0..MAX_ANCESTORS {
         let (ancestor, role) = roles.get(parent)?;
         match role {
-            SpanRole::Known(Operation::ExecuteTool) => {
-                let ancestor_id = self::call_id(ancestor);
-                let same_call = match (call_id, ancestor_id) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => {
-                        distance == 0
-                            && same_name(span, ancestor)
-                            && !arguments_differ(span, ancestor)
-                    }
-                };
-                return (same_call && names_agree(span, ancestor))
-                    .then_some(ancestor.span_id.as_str());
-            }
-            // A model call or agent in between means the inner tool is a new call.
+            SpanRole::Known(Operation::ExecuteTool) => return Some((ancestor, distance)),
             SpanRole::Known(_) => return None,
             SpanRole::Unrecognised(_) | SpanRole::NotGenAi => {
                 parent = ancestor.parent_span_id.as_str();
@@ -136,14 +168,29 @@ fn enclosing_ancestor<'a>(
     None
 }
 
-/// Links MCP spans to a span with the same call id that encloses them in time.
-/// Call ids are not unique across agents, so contradicting arguments prevent it.
-fn link_contained_in_time(emitting: &[Emitting<'_>], outer: &mut [Option<usize>]) {
-    let mut by_call: HashMap<&str, Vec<usize>> = HashMap::new();
+/// The id of the enclosing tool span, when it may record the same tool execution.
+fn enclosing_same_call<'a>(
+    span: &NormalizedSpan,
+    roles: &HashMap<&'a str, (&'a NormalizedSpan, SpanRole)>,
+) -> Option<&'a str> {
+    let (ancestor, distance) = enclosing_tool(span, roles)?;
+    let same_call = match (call_id(span), call_id(ancestor)) {
+        (Some(a), Some(b)) => a == b,
+        _ => distance == 0 && same_name(span, ancestor),
+    };
+    (same_call && agree(ancestor, span)).then_some(ancestor.span_id.as_str())
+}
+
+/// Links MCP spans to the innermost span with the same call id that encloses them in
+/// time. With `siblings`, this is done among the spans that share an outer span (the
+/// server's trace context skipped the client span); otherwise among the unlinked ones.
+fn link_contained_in_time(emitting: &[Emitting<'_>], outer: &mut [Option<usize>], siblings: bool) {
+    let mut by_call: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
     for (i, call) in emitting.iter().enumerate() {
-        if call.op == Operation::ExecuteTool && outer.get(i).copied().flatten().is_none() {
+        let link = outer.get(i).copied().flatten();
+        if call.op == Operation::ExecuteTool && link.is_some() == siblings {
             if let Some(id) = call_id(call.span) {
-                by_call.entry(id).or_default().push(i);
+                by_call.entry((link, id)).or_default().push(i);
             }
         }
     }
@@ -153,24 +200,41 @@ fn link_contained_in_time(emitting: &[Emitting<'_>], outer: &mut [Option<usize>]
                 .get(i)
                 .map(|e| (e.times.start, std::cmp::Reverse(e.times.end), i))
         });
-        let mut container: Option<usize> = None;
+        // The spans still open at the start of the next one, outermost first.
+        let mut open: Vec<usize> = Vec::new();
         for i in same {
-            let inside = container.and_then(|c| Some((c, emitting.get(c)?, emitting.get(i)?)));
-            match inside {
-                Some((c, big, small))
-                    if small.times.end <= big.times.end
-                        && small.span.attributes.contains_key(semconv::MCP_METHOD_NAME)
-                        && names_agree(big.span, small.span)
-                        && !arguments_differ(big.span, small.span) =>
-                {
-                    if let Some(slot) = outer.get_mut(i) {
-                        *slot = Some(c);
-                    }
-                }
-                _ => container = Some(i),
+            let Some(small) = emitting.get(i) else {
+                continue;
+            };
+            let end = |i: usize| emitting.get(i).map(|e| e.times.end);
+            while open.last().is_some_and(|&o| end(o) < Some(small.times.end)) {
+                open.pop();
             }
+            if let Some(&o) = open.last() {
+                let same_call = small.span.attributes.contains_key(semconv::MCP_METHOD_NAME)
+                    && emitting
+                        .get(o)
+                        .is_some_and(|big| agree(big.span, small.span));
+                if let Some(slot) = outer.get_mut(i).filter(|_| same_call) {
+                    *slot = Some(o);
+                }
+            }
+            open.push(i);
         }
     }
+}
+
+/// True when nothing the two spans recorded says that they are different executions.
+fn agree(a: &NormalizedSpan, b: &NormalizedSpan) -> bool {
+    let ids_agree = match (call_id(a), call_id(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    ids_agree
+        && names_agree(a, b)
+        && !values_differ(a, b, semconv::TOOL_CALL_ARGUMENTS)
+        && !values_differ(a, b, semconv::TOOL_CALL_RESULT)
+        && !outcomes_differ(a, b)
 }
 
 fn call_id(span: &NormalizedSpan) -> Option<&str> {
@@ -196,8 +260,32 @@ fn names_agree(a: &NormalizedSpan, b: &NormalizedSpan) -> bool {
     }
 }
 
-/// Both spans captured arguments, and they are different (a recursive tool).
-fn arguments_differ(a: &NormalizedSpan, b: &NormalizedSpan) -> bool {
-    let read = |s: &NormalizedSpan| read_tool_value(s.attributes.get(semconv::TOOL_CALL_ARGUMENTS));
-    matches!((read(a), read(b)), (Some(x), Some(y)) if x != y)
+/// Both spans recorded the attribute, with different values. A value that was cut off
+/// does not contradict the whole one.
+fn values_differ(a: &NormalizedSpan, b: &NormalizedSpan, key: &str) -> bool {
+    let (a, b) = (a.attributes.get(key), b.attributes.get(key));
+    match (read_tool_value(a).value, read_tool_value(b).value) {
+        (Some(x), Some(y)) => {
+            let cut = match (a.and_then(AnyValue::as_str), b.and_then(AnyValue::as_str)) {
+                (Some(a), Some(b)) => is_fragment_of(a, b) || is_fragment_of(b, a),
+                _ => false,
+            };
+            x != y && !cut
+        }
+        _ => false,
+    }
+}
+
+/// One span failed although the other one returned a result, as with a failed attempt
+/// inside a call that succeeded in the end.
+fn outcomes_differ(a: &NormalizedSpan, b: &NormalizedSpan) -> bool {
+    let has_result = |s: &NormalizedSpan| {
+        let result = read_tool_value(s.attributes.get(semconv::TOOL_CALL_RESULT));
+        result.value.is_some()
+    };
+    match (failure(a).is_some(), failure(b).is_some()) {
+        (true, false) => has_result(b),
+        (false, true) => has_result(a),
+        _ => false,
+    }
 }

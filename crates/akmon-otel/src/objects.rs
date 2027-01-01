@@ -35,19 +35,18 @@ pub fn metadata_envelope_bytes(field: &str, attributes: Map<String, Value>) -> V
 ///
 /// `ToolCall` events carry no status field, so a failed tool execution records
 /// its failure in the output object: the error details plus the captured result
-/// (when the source telemetry captured one).
+/// (when the source telemetry captured one). `capture_level` describes that result.
 #[must_use]
-pub fn tool_error_bytes(error: Map<String, Value>, result: Option<Value>) -> Vec<u8> {
-    let capture_level = if result.is_some() {
-        "full"
-    } else {
-        "structural"
-    };
+pub fn tool_error_bytes(
+    error: Map<String, Value>,
+    result: Option<Value>,
+    capture_level: CaptureLevel,
+) -> Vec<u8> {
     let value = json!({
         "akmon_otel_tool_error": true,
         "schema": "akmon-otel-tool-error-v1",
         "field": "tool_output",
-        "capture_level": capture_level,
+        "capture_level": capture_level.as_str(),
         "error": Value::Object(error),
         "result": result.unwrap_or(Value::Null),
     });
