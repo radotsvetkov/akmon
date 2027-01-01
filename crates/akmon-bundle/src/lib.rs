@@ -28,6 +28,7 @@ pub mod sanitize;
 pub mod sentinel;
 pub mod signing;
 pub mod spki;
+mod tar_header;
 pub mod timestamp;
 pub mod verify;
 

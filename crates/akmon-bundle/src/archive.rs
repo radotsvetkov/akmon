@@ -4,6 +4,7 @@ use crate::BundleError;
 use crate::events::{EventsReader, EventsWriter};
 use crate::manifest::Manifest;
 use crate::objects::object_filename;
+use crate::tar_header::check_header;
 use akmon_journal::{AGEF_SPEC_VERSION, Event, Hash, HashAlgorithm};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -148,7 +149,8 @@ pub fn write_bundle<W: Write>(
 /// directory entry named exactly `objects/`; symlinks, hard links, devices, and other entry types
 /// are rejected. So are PAX extension headers and GNU long-name entries (no AGEF name needs them)
 /// and non-zero padding after an entry: each could carry any amount of text that no check looks at
-/// and no signature covers.
+/// and no signature covers. For the same reason the entry headers may not hold owner names, a link
+/// target, or anything else that reading the entry does not use.
 ///
 /// Strict mode also requires the file to end where the archive ends: exactly one zstd frame, whose
 /// decoded bytes after the tar end-of-archive marker are all zero. A concatenated second archive,
@@ -233,6 +235,7 @@ pub fn read_bundle_with_limits<R: Read>(
                 continue;
             }
             if entry_type.is_dir() && path_str == "objects/" {
+                check_header(entry.header().as_bytes())?;
                 if entry.size() != 0 {
                     return Err(BundleError::InvalidArchive(
                         "the objects/ directory entry carries data (not covered by the session head)"
@@ -249,6 +252,9 @@ pub fn read_bundle_with_limits<R: Read>(
             return Err(BundleError::UnknownBundleFile(format!(
                 "{path_str} (non-regular tar entry type {entry_type:?})"
             )));
+        }
+        if strict {
+            check_header(entry.header().as_bytes())?;
         }
         let mut bytes = Vec::new();
         entry
@@ -960,6 +966,34 @@ mod tests {
         };
         read_strict(&with_leading_blocks(&object(0))).expect("zero padding is fine");
         assert_rejected(&with_leading_blocks(&object(b'h')), "padding");
+    }
+
+    #[test]
+    fn t_read_bundle_rejects_text_in_entry_headers() {
+        let tar = zstd::decode_all(sample_bundle().as_slice()).expect("decode");
+        for (range, needle) in [
+            (157..257, "link name"),
+            (265..297, "user name"),
+            (297..329, "group name"),
+            (345..512, "prefix or padding"),
+            (50..100, "name field"),
+        ] {
+            let mut changed = tar.clone();
+            changed[range].fill(b'h');
+            let mut header = tar::Header::new_gnu();
+            header.as_mut_bytes().copy_from_slice(&changed[..512]);
+            header.set_cksum();
+            changed[..512].copy_from_slice(header.as_bytes());
+            let bytes = zstd::encode_all(changed.as_slice(), 1).expect("encode");
+            assert_rejected(&bytes, needle);
+            let lenient = ReadBundleOptions {
+                allow_extra_files: true,
+                ..ReadBundleOptions::default()
+            };
+            if needle != "name field" {
+                read_bundle(Cursor::new(bytes), &lenient).expect("lenient mode reads it");
+            }
+        }
     }
 
     /// The sample bundle, its tar stream (decoded), and the same stream as one zstd frame.
