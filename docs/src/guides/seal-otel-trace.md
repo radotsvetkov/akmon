@@ -1,6 +1,6 @@
 # Seal an OpenTelemetry trace from any agent
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 If your agent emits OpenTelemetry GenAI traces, Akmon can seal a session from it without touching the agent. This guide covers getting the trace out, sealing it, and deciding how much content to capture.
 

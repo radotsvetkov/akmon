@@ -1,6 +1,6 @@
 # Trust and threat model
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 ## Who this is for
 
@@ -38,14 +38,18 @@ These boundaries are deliberate. State them plainly to anyone who consumes the e
 - **A signature proves which key signed, not who holds it.** Binding a key to a person or
   organization is out of band. Akmon has no view into who controls a private key. If you want a name,
   you must establish key ownership through your own channels.
-- **It does not prove when.** The signature covers the session head, not a time. Event timestamps
-  come from the producer's clock and the manifest's `created_at`/`ended_at` are unsigned. Use an
-  RFC 3161 timestamp alongside the bundle when time matters (see
-  [Trusted timestamps](../guides/trusted-timestamps.md)).
-- **An import is only as complete as its trace.** A session imported from OpenTelemetry records
-  `capture_level` `full`, `partial`, or `structural` depending on how much message content the trace
-  carried. It is never replayable, and spans the instrumentation never emitted cannot be detected.
-  See [Capture levels](./capture-levels.md).
+- **Without a trusted timestamp, it does not prove when.** The signature covers the session head, not
+  a time. Event times are covered by the head, but they come from the producer's clock or from the
+  trace, so they are claims. The manifest's `created_at` and `ended_at` are not signed at all. An
+  RFC 3161 timestamp in the bundle shows that the signature existed **no later than** the time of a
+  time-stamping authority you trust. It still does not show when the session ran. See
+  [Trusted timestamps](../guides/trusted-timestamps.md).
+- **It does not prove that everything was recorded.** No tool can. An imported session contains what
+  the OpenTelemetry trace contained. Akmon reports the gaps it can see: spans whose parent is missing,
+  operations it skipped, attributes and events the source says it dropped, references to content stored
+  elsewhere, and log records it could not match. It cannot see an action that left no trace, a span
+  removed together with everything that pointed to it, or plain text that was cut off. See
+  [Capture levels](./capture-levels.md).
 
 ## Cryptographic design
 
@@ -63,9 +67,15 @@ These boundaries are deliberate. State them plainly to anyone who consumes the e
   self-asserted identity fields. It is independent of the head signature and never alters the event
   chain.
 
-Signatures live in `manifest.signatures[]` (AGEF v0.1.2) and operator attestations live in
-`manifest.operator_attestations[]` (AGEF v0.1.3). Akmon implements AGEF v0.1.3. Ed25519 is provided
-by the `ring` crate, which is already in the tree.
+- **Trusted timestamp.** An optional RFC 3161 token from a time-stamping authority. It covers an
+  `AGEF-TIMESTAMP-v1` statement, which names the head, the key and the signature, or it covers the
+  `AGEF-SIG-v1` statement directly. Verification checks the token offline against a CA certificate you
+  supply, at the time the token states. Revocation is not checked.
+
+Signatures live in `manifest.signatures[]` (AGEF v0.1.2), operator attestations in
+`manifest.operator_attestations[]` (AGEF v0.1.3), and timestamps in `manifest.timestamps[]` (AGEF
+v0.1.4). Bundles still declare AGEF v0.1.3; a timestamp is recognized by its field. Signature checks use
+the `ring` crate, and the certificate chain of a timestamp is checked with `rustls-webpki`.
 
 ## Threat scenarios and how they are handled
 
@@ -76,15 +86,23 @@ by the `ring` crate, which is already in the tree.
 - **Transplanting an attestation onto another session.** The operator attestation binds the head and
   the session id, so an attestation lifted from one bundle does not verify against a different
   session. Accountability claims cannot be moved between records.
-- **Stripping signatures or attestations (honest limitation).** Signatures and operator attestations
-  are additive manifest metadata. An intermediary who controls the file can remove them and the
+- **Stripping signatures, attestations or timestamps (honest limitation).** All three are additive
+  manifest metadata. An intermediary who controls the file can remove them and the
   remaining record still verifies for integrity. Cryptography cannot prove the absence of something
   that was removed. The mitigation is policy, not math: a verifier that cares must pass
-  `--require-signature` and/or `--require-operator` (or `--require-operator-key`) and supply the
-  trusted keys. Presence cannot be proven cryptographically. It can only be required by the verifier.
+  `--require-signature`, `--require-operator` (or `--require-operator-key`) and `--require-timestamp` as
+  needed, and supply the trusted keys and the TSA's CA certificate. Presence cannot be proven cryptographically. It can only be required by the verifier.
 - **Substituting a different signing key.** Verification only trusts keys you supply. A bundle signed
   by an unknown key reports `unverified_no_key`, not `verified`. You decide which keys are
   authoritative.
+- **Relabelling a signature.** The `key_id` written in the manifest is a label and is not signed.
+  Reports show the id of the key that actually verified an entry. The label is reported separately as
+  `claimed_key_id`, with a warning when the two differ.
+- **Redacting to hide something.** A redacted bundle is a new record with a new head. It has to be
+  signed again, and verifiers list how many objects were redacted. Redacted content fails
+  `--require-capture full`.
+- **Cutting a trace short before import.** Sealing protects a trace from the moment it is sealed.
+  Before that, whoever holds the trace can edit it. Seal soon, and close to the source.
 
 ## Key trust model
 
@@ -102,11 +120,9 @@ Whether you trust that key is your decision, made outside Akmon.
 
 ## Supply chain
 
-- Implemented in Rust.
-- A `cargo-deny` gate keeps advisory-bearing crates out of the dependency tree.
-- Ed25519 is provided by `ring`, already present in the tree, so the trust layer adds no new
-  cryptographic dependency.
-- Build inputs are kept reproducible.
+- Implemented in Rust, with dependencies pinned in `Cargo.lock`.
+- `cargo-deny` checks dependencies against known advisories.
+- Ed25519 is provided by `ring`.
 - An SBOM and `SHA256SUMS` are published with each release so you can pin and verify what you ran.
 
 ## What a verifier must do, in order
@@ -120,8 +136,11 @@ Each step is independent. A later step does not rescue an earlier failure.
 3. **Operator attestation.** If you require named accountability, pass `--require-operator` (or
    `--require-operator-key`) with the trusted operator key. A pass proves which operator key claimed
    the session.
-4. **Capture level.** If you require full message content, pass `--require-capture full`. A
-   `partial` or `structural` session fails this check, which is the correct and honest outcome.
+4. **Capture level and omissions.** If you require full message content, pass `--require-capture full`.
+   A `partial`, `structural` or `unknown` session fails this check, and so does one with redacted
+   content. Read the list of known omissions too: `full` is about the calls that were recorded.
+5. **Time.** If the date matters, pass `--tsa-ca` with the TSA's CA certificate and
+   `--require-timestamp`. A pass shows the signature existed no later than the stated time.
 
 The mechanics of running each step, including the standalone verifier and the plain `openssl` path,
 are covered in [Verifying evidence (for auditors)](./verifying-evidence.md).

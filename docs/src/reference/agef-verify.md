@@ -1,6 +1,6 @@
 # agef-verify
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 `agef-verify` is a small, standalone verifier for `.akmon` bundles. It is what you give an auditor. It does not include the agent, the journal, or any network code, and it runs fully offline.
 

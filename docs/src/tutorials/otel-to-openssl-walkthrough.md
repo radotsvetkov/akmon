@@ -1,6 +1,6 @@
 # Walkthrough: a metadata-only OTEL trace to an OpenSSL proof
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 This is the step-by-step version of what [`akmon seal`](../reference/seal.md) does in one command, run against a checked-in fixture so you can see every intermediate result. The one-command equivalent is:
 

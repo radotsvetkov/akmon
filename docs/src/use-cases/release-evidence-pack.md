@@ -1,6 +1,6 @@
 # Assemble a signed evidence pack for a regulated release
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 ## Who this is for
 

@@ -1,6 +1,6 @@
 # Audit log
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 The audit log is the tamper-evident decision trail of a reference-agent session. When Akmon's own bundled agent runs, it writes a per-session JSONL audit log where each row is hash-linked to the row before it. Every policy decision and tool outcome is recorded in order, and the order cannot be changed after the fact without detection.
 

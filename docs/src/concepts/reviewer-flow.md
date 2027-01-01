@@ -1,6 +1,6 @@
 # Regulated Reviewer Flow
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 ## Who this is for
 
@@ -17,7 +17,8 @@ It covers both kinds of session Akmon handles: sessions imported from another ag
 
 1. A `.akmon` bundle, or a completed Akmon run with a session ID.
 2. The signer's public key (64 hex characters) for any signature you must check, established through your own out-of-band trust process.
-3. OpenSSL 3.x if you intend to reproduce the proof with plain `openssl`.
+3. The TSA's CA certificate, obtained from the TSA, if you must check a trusted time.
+4. OpenSSL 3.x if you intend to reproduce the proof with plain `openssl`.
 
 ## Steps
 
@@ -34,7 +35,7 @@ akmon bundle verify session.akmon \
 
 "Verified" attaches to the key, not to the self-asserted operator name. A bundle that carries an attestation but is verified without a trusted key reports `unverified_no_key`, which is informational, not a failure.
 
-An auditor who does not run the full Akmon CLI can use the standalone binary for the same integrity and signature checks:
+An auditor who does not run the full Akmon CLI can use the standalone binary for the same checks:
 
 ```bash
 agef-verify session.akmon --verify-key signer.pub --require-signature
@@ -46,7 +47,16 @@ agef-verify session.akmon --verify-key signer.pub --require-signature
 akmon bundle verify session.akmon --verify-key signer.pub --require-capture full
 ```
 
-This fails on `partial` and `structural` sessions, which is the honest result. Decide up front which categories of change require full content and gate accordingly.
+This fails on `partial`, `structural` and `unknown` sessions, and when content was redacted. Decide up front which categories of change require full content and gate accordingly.
+
+Read the "known omissions" in the report as well. `full` describes the calls that were recorded. Nobody can prove that every call was.
+
+If the date matters, require a trusted timestamp:
+
+```bash
+akmon bundle verify session.akmon --verify-key signer.pub --require-signature \
+  --tsa-ca tsa-ca.pem --require-timestamp
+```
 
 ### 3. Reproduce the proof offline with openssl (when zero-trust verification is required)
 
@@ -92,7 +102,7 @@ akmon redact "${SESSION_ID}" \
 akmon bundle sign "${SESSION_ID}-sanitized.akmon" --key signer.pk8
 ```
 
-A redacted bundle is a new derivative with its own head; sign it again and keep the original sealed bundle under retention.
+A redacted bundle is a new derivative with its own head; sign it again (and timestamp it again if the date matters) and keep the original sealed bundle under retention.
 
 ## Verification
 
@@ -100,6 +110,7 @@ A handoff is review-ready when:
 
 - `akmon bundle verify ... --require-signature` exits `0`, and the signature checks against a key you trust out of band,
 - the capture level matches what the use case requires (`--require-capture full` where mandated),
+- the known omissions and redacted objects in the report are understood and accepted,
 - for zero-trust handoff, `openssl pkeyutl -verify ...` prints `Signature Verified Successfully`,
 - for full-capture sessions, replay is pass or divergences are explicitly accepted,
 - any redacted bundle still passes `akmon bundle verify` before it leaves your control.

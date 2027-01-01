@@ -1,6 +1,6 @@
 # How Akmon works
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 ## Who this is for
 
@@ -27,8 +27,9 @@ trace. What changes is only how much the record can claim, and that claim is car
 `capture_level`.
 
 The OpenTelemetry importer reads OTLP/JSON GenAI traces in the structured form (semantic conventions
-v1.37 through v1.42) and the legacy v1.36-and-earlier message-event form. It counts which content
-slots actually hold content and records the [capture level](./capture-levels.md) accordingly.
+v1.37 up to the standalone GenAI conventions v0.1.0) and the legacy v1.36-and-earlier message-event
+form. Input can be one document or JSON Lines, with spans and log records. It counts which content
+slots hold content, records the [capture level](./capture-levels.md), and lists what it had to leave out.
 
 ## The AGEF substrate
 
@@ -49,7 +50,7 @@ Every session, from either producer, lands on the same substrate: the AGEF forma
 
 ## The additive trust layers
 
-Provenance and accountability are layered on top of the AGEF substrate without touching it. This is
+Provenance, accountability and time are layered on top of the AGEF substrate without touching it. This is
 the important property: adding or checking trust never changes the event chain or the head.
 
 - **`manifest.signatures[]` (AGEF v0.1.2).** Zero or more Ed25519 detached signatures over the
@@ -61,11 +62,16 @@ the important property: adding or checking trust never changes the event chain o
   `AGEF-OPERATOR-v1` operator-identity claims, each binding the head and session id to self-asserted
   identity fields. Added by [`akmon bundle attest`](../reference/bundle-attest.md).
 
-Both fields are optional. A bundle with neither still verifies for integrity. Because they are
+- **`manifest.timestamps[]` (AGEF v0.1.4).** Zero or more RFC 3161 tokens from a time-stamping
+  authority, each over one signature or over the head statement. Added by
+  [`akmon bundle timestamp`](../reference/bundle-timestamp.md) or `akmon seal --tsa-url`.
+
+All three fields are optional. A bundle with none of them still verifies for integrity. Because they are
 additive metadata, an intermediary can strip them, so a verifier that requires them must say so with
 the require flags and supply trusted keys. See [Trust and threat model](./trust-model.md).
 
-Akmon implements AGEF v0.1.3. Ed25519 is provided by the `ring` crate.
+Bundles declare AGEF v0.1.3. The timestamp field comes from v0.1.4 and is recognized by its presence.
+Ed25519 is provided by the `ring` crate.
 
 ## The verification chain
 
@@ -79,18 +85,21 @@ earlier failure, and each stage trusts only the keys and requirements you supply
 3. **Operator attestation.** Check `manifest.operator_attestations[]` against a trusted operator
    public key. With `--require-operator` or `--require-operator-key` a missing or unverifiable
    attestation is a hard failure. "Verified" attaches to the key, not the self-asserted name.
-4. **Capture level.** With `--require-capture full`, a `partial` or `structural` session fails. This
-   keeps a metadata-only record from being treated as a full one.
+4. **Capture level.** With `--require-capture full`, a `partial`, `structural` or `unknown` session
+   fails, and so does one with redacted content.
+5. **Trusted time.** Check `manifest.timestamps[]` against a TSA's CA certificate (`--tsa-ca`). With
+   `--require-timestamp` a missing or unproven time is a hard failure.
 
-These stages are exposed by [`akmon bundle verify`](../reference/bundle-verify.md).
+These stages are exposed by [`akmon bundle verify`](../reference/bundle-verify.md) and
+[`agef-verify`](../reference/agef-verify.md).
 
 ## The standalone verifier and the openssl path
 
 Verification does not require a full Akmon install, and the strongest form does not require Akmon at
 all.
 
-- **`agef-verify`.** A standalone binary that performs the bundle integrity, signature, operator, and
-  capture checks without the full Akmon CLI. Install it on its own (Homebrew tap or release binary).
+- **`agef-verify`.** A standalone binary that performs the bundle integrity, signature, operator,
+  capture and timestamp checks without the full Akmon CLI. Install it on its own (Homebrew tap or release binary).
   See [agef-verify](../reference/agef-verify.md).
 - **Plain `openssl`.** [`akmon bundle prove-openssl`](../reference/bundle-prove-openssl.md) writes the
   exact signed statement bytes, the raw signature, and the public key in PEM form, plus the precise
@@ -98,9 +107,8 @@ all.
   `openssl` alone: no Akmon binary, no cloud, no need to trust the producer. This step needs OpenSSL
   3.x; the macOS LibreSSL `openssl` cannot verify Ed25519.
 
-That openssl path is the point of the whole design. The record is portable and content-addressed, the
-signature is a standard detached Ed25519 signature over a canonical statement, and the only thing a
-verifier needs is the public key they already trust.
+The OpenSSL path shows that the key holder signed head H. Tying H to the bundle's contents is what the
+hash-chain check in `agef-verify` does.
 
 ## Crate layout
 

@@ -1,6 +1,6 @@
 # akmon bundle prove-openssl
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 ## Who this is for
 

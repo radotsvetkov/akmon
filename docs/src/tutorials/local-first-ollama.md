@@ -1,6 +1,6 @@
 # Tutorial: Local-first developer flow (Ollama)
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 Time estimate: 15-25 minutes  
 Complexity: Beginner

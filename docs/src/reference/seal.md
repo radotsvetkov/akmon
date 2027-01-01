@@ -1,6 +1,6 @@
 # akmon seal
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 Seal a session into one signed, self-verified `.akmon` bundle in a single command. `akmon seal` runs the whole evidence chain that otherwise takes four or five commands, and refuses to report success unless the result verifies.
 

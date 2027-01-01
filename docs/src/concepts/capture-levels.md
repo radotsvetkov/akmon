@@ -1,28 +1,58 @@
 # Capture levels
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
-Every Akmon session records how much of the original session it actually contains. The level is part of the signed session record, so it cannot be raised after sealing, and a metadata-only record can never pass for a full recording.
+Every Akmon session records how much of the original session it actually contains. The level comes from the session record itself, so it cannot be raised after sealing without breaking the signature.
 
-## The three levels
+## The levels
 
 Akmon counts **content slots**: the request and the response of every provider (model) call, and the input and the output of every tool call.
 
 | Level | Meaning | Typical source |
 | --- | --- | --- |
 | `full` | Every slot holds real captured content. | The bundled reference agent; an OpenTelemetry trace with message content enabled. |
-| `partial` | Some slots hold content, some do not. | A trace where content capture was enabled for some calls, or some content was dropped. |
-| `structural` | No slot holds content. The record has the shape of the session: which models and tools were called, in what order, when, with what outcome. | An OpenTelemetry trace with default settings (content capture off). |
+| `partial` | Some slots hold content, some do not, or content was seen that could not be imported. | A trace where content was captured for some calls, or cut off. |
+| `structural` | No slot holds content. The record shows which models and tools were called, in what order, when, and with what outcome. | An OpenTelemetry trace with default settings (content capture off). |
+| `unknown` | The record of how the session was captured is missing, redacted or not recognized. | A bundle from another producer, or one whose capture record was redacted. |
 
-Message content is opt-in in the OpenTelemetry GenAI conventions, so many production traces are `structural`. That is still useful evidence of what the agent did; it is not evidence of what it said.
+Message content is opt-in in the OpenTelemetry GenAI conventions, so many production traces are `structural`. That is still evidence of what the agent did. It is not evidence of what it said.
 
 Embeddings calls never count as full, because their output is a vector, not message content.
+
+## What `full` does not mean
+
+`full` means that every **recorded** call has its content. It does not mean that every call was recorded. A trace that was cut in half can still be `full` if both halves of each remaining call are there.
+
+No tool can prove that everything an agent did was recorded. Verification reports say so, and list the omissions Akmon could detect.
+
+### What lowers a trace to `partial`
+
+- A call without its request, response, input or output.
+- Message or tool JSON that is cut off or cannot be read. The fragment is kept, but it does not count as content.
+- An operation Akmon does not recognize that carried message content.
+- Content the source reports as dropped, or content that could not be recorded.
+- Content that is stored elsewhere and only referenced by a link (`gen_ai.*_ref`).
+
+### What is reported without changing the level
+
+- Spans whose parent is not in the input. The trace may be cut off.
+- Skipped operations, by name and count, for example an agent wrapper span or a speech recording.
+- Attributes or events the source says it dropped.
+- Log records that match no imported call.
+
+These appear as warnings on import and seal, in `known_omissions` in the JSON output of `akmon seal`, and under "known omissions" in verification reports. They are part of the signed record.
+
+### What cannot be detected
+
+- An action the instrumentation never recorded.
+- A span removed before import, if no remaining span names it as its parent.
+- Plain text that was cut off. Broken JSON can be recognized; a shortened sentence cannot.
 
 ## Where to see it
 
 - `akmon otel import` prints the level and the slot count, for example `capture level: full (4/4 content slots captured)`.
-- `akmon seal` prints the level only, for example `capture level: full` (with a note when it is `structural`). Its `--format json` output has it as `capture_level`.
-- `agef-verify` and `akmon bundle verify` show it in the human output (`capture: FULL …`), in JSON (`capture.level`), and in the Markdown report.
+- `akmon seal` prints the level and the known omissions. In its JSON output they are `capture_level` and `known_omissions`.
+- `agef-verify` and `akmon bundle verify` show both in human and Markdown output. In JSON, read `capture_origin` (`native`, `otel_import` or `unknown`) and `capture.level`. Sessions from the reference agent have no `capture` object; `capture_origin` is then `native`, and the recording is full.
 
 ## Requiring a level
 
@@ -30,13 +60,16 @@ Embeddings calls never count as full, because their output is a vector, not mess
 agef-verify audit.akmon --verify-key signer.pub --require-signature --require-capture full
 ```
 
-`--require-capture full` fails on `partial` and `structural`. Decide up front which kinds of evidence need full content, and gate on it.
+`--require-capture full` fails on `partial`, `structural` and `unknown`. It also fails when content was redacted, for reference-agent sessions too. The reported level stays what it was at capture; the report lists the redacted objects separately.
+
+Decide up front which kinds of evidence need full content, and gate on it.
 
 ## Full capture is not replay
 
-Replay (`akmon replay`) needs every provider response and tool output, recorded by Akmon itself, so only sessions from the bundled reference agent can be replayed. An imported trace, even at `full`, is an evidence record, not an execution, and replay refuses it.
+Replay (`akmon replay`) needs every provider response and tool output as recorded by Akmon itself, so it works for sessions from the bundled reference agent. An imported trace, even at `full`, is a record and not an execution. Replay refuses it.
 
 ## See also
 
 - [akmon otel import](../reference/otel-import.md)
+- [akmon redact](../reference/redact.md)
 - [What verification proves](./verifying-evidence.md)

@@ -1,6 +1,6 @@
 # akmon diff
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 ## Synopsis
 

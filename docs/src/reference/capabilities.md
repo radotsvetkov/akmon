@@ -1,6 +1,6 @@
 # Capabilities reference
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
 A map of what Akmon 3.0.0 can do. The core job is sealing an agent session into one signed file a stranger can verify offline; the bundled reference agent is one way to produce sessions.
 

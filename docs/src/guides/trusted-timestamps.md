@@ -1,72 +1,157 @@
 # Trusted timestamps
 
-Documented for Akmon `3.0.0`.
+Documented for Akmon `3.1.0`.
 
-## The gap
+A signature shows **which key** signed a session. It does not show **when**. A trusted timestamp adds the missing part: an independent time-stamping authority (TSA) confirms that the signature existed no later than a given time.
 
-An Akmon signature proves **which key** signed a session head. It does not prove **when**. The event timestamps inside a bundle come from the producer's clock, and the manifest's `created_at` and `ended_at` are not covered by any signature. A key holder could seal a session today and claim it happened last month.
+Without one, every time in a bundle is a claim. Event times come from the producer's clock or from the trace, and the manifest's `created_at` and `ended_at` are not signed at all. A key holder could seal a session today and say it happened last month.
 
-Where time matters (incident reporting, signed and dated test logs, disputes), add a timestamp from an independent RFC 3161 Time-Stamp Authority (TSA). The TSA signs a hash of your data together with its own clock reading, so anyone can later check that the data existed no later than that time.
+Add a timestamp when the date matters: incident records, signed and dated test logs, disputes.
 
-Native support, a `manifest.timestamps[]` field planned for AGEF v0.1.4, is **not shipped yet**. Until then, use the recipe below. It needs only OpenSSL 3 and `curl`, and the token is kept next to the bundle.
+## Add a timestamp
 
-## Recipe
+You need two things from the TSA:
 
-### 1. Write the signed statement
+- its URL. Akmon has no default TSA and contacts one when you pass a URL.
+- its CA certificate as a PEM file, here `tsa-ca.pem`. Download it from the TSA, over a channel you trust.
+
+Seal and timestamp in one step:
+
+```bash
+akmon seal trace.json --key signer.pk8 --output audit.akmon \
+  --tsa-url "$TSA_URL" --tsa-ca tsa-ca.pem
+```
+
+Or add one to a bundle you already sealed:
+
+```bash
+akmon bundle timestamp audit.akmon --tsa-url "$TSA_URL" --tsa-ca tsa-ca.pem
+```
+
+The TSA sees a hash. It does not see the bundle or any content.
+
+If the TSA fails during `akmon seal`, you still get the signed bundle, and the exit code is `4`. Add the timestamp later with `akmon bundle timestamp`.
+
+Timestamp as soon as you seal. The result is "no later than". It says nothing about how much earlier the session ran.
+
+### On a machine without network access
+
+Write the request, carry it to a connected machine, and bring the response back:
+
+```bash
+akmon bundle timestamp audit.akmon --query-out audit.tsq
+
+# on a connected machine
+curl -sS -H 'Content-Type: application/timestamp-query' \
+  --data-binary @audit.tsq -o audit.tsr "$TSA_URL"
+
+# back on the first machine
+akmon bundle timestamp audit.akmon --token audit.tsr --tsa-ca tsa-ca.pem
+```
+
+## Check a timestamp
+
+The verifier gets the TSA's CA certificate **from the TSA, not from you and not from the bundle**. Then, offline:
+
+```bash
+agef-verify audit.akmon --verify-key signer.pub --require-signature \
+  --tsa-ca tsa-ca.pem --require-timestamp
+```
+
+A good result contains a line like this:
+
+```text
+trusted timestamps:
+  - signature by key_id=fed8a5be…b665: existed no later than 2027-01-01T15:08:43Z (+/- 1 s), according to the TSA at the supplied CA; revocation not checked
+```
+
+`--require-timestamp` makes a missing or unproven timestamp a failure. Without it, a bundle whose timestamps were removed still passes, because nobody can prove that something was there before.
+
+There are no built-in TSA roots. `--tsa-ca` takes CA certificates and can be given more than once. Other certificates in the file are ignored, and a file with no CA certificate is refused. If a token does not carry the TSA's own certificate, pass it with `--tsa-cert`; it is used as a helper and is not trusted by itself.
+
+### Outcomes
+
+| Outcome | Meaning | Effect |
+| --- | --- | --- |
+| `verified` | The token is valid under a CA you supplied. | Counts if the signature it covers also verified with your `--verify-key`. |
+| `untrusted_no_anchor` | You gave no CA, or none that fits this token. | Establishes no time. |
+| `unsupported` | The token uses something this build cannot check. | Establishes no time. Check it with OpenSSL. |
+| `malformed` | The entry cannot be read. | Establishes no time. |
+| `invalid` | The token comes from a CA you trust but fails a check, for example it covers other data. | The run fails (exit `1`). |
+
+In JSON, `timestamps[].accepted` and the top-level `timestamp_verified` say whether a time was established. `gen_time` appears for accepted tokens; for the others the field is called `claimed_gen_time`.
+
+## Cross-check with OpenSSL
+
+You do not have to take Akmon's word for it. Export the exact stamped bytes and the token:
 
 ```bash
 akmon bundle prove-openssl audit.akmon --verify-key signer.pub --out-dir proof
 ```
 
-(or seal with `--proof-dir proof`). `proof/statement.bin` is the exact statement your key signed. It commits to the session id and the session head, and so to every event and object in the bundle.
-
-### 2. Create a timestamp request
+This writes `proof/timestamp_1_statement.bin` and `proof/timestamp_1_token.der`, and prints the matching command. It looks like this:
 
 ```bash
-openssl ts -query -data proof/statement.bin -sha256 -cert -out proof/statement.tsq
+openssl ts -verify -data proof/timestamp_1_statement.bin \
+  -in proof/timestamp_1_token.der -token_in \
+  -CAfile tsa-ca.pem -partial_chain -attime 1798816123
 ```
 
-### 3. Send it to a TSA
+`Verification: OK` means the TSA's signature over those bytes is good. The other options have a purpose:
+
+- `-token_in`: the file is a bare token, not a full TSA response.
+- `-partial_chain`: the CA file published by a public TSA is often a certificate that another CA has signed. OpenSSL rejects it as an anchor without this option.
+- `-attime`: the time the token claims, in seconds since 1970. With it the check still works after the TSA's certificate expires. Use the number that `prove-openssl` prints for your bundle.
+
+To read the time itself:
 
 ```bash
-curl -sS -H "Content-Type: application/timestamp-query" \
-  --data-binary @proof/statement.tsq \
-  https://freetsa.org/tsr -o proof/statement.tsr
+openssl ts -reply -in proof/timestamp_1_token.der -token_in -text
 ```
 
-FreeTSA is a free public service, convenient for trying this out. **For legal weight in the EU, use a qualified trust service provider** that issues qualified electronic time stamps under eIDAS (Art. 41, with Implementing Regulation (EU) 2025/1929, which references RFC 3161 and ETSI EN 319 422). A qualified time stamp carries a legal presumption that its date and time are accurate. Find providers on the EU Trusted List.
+If the token does not include the TSA's certificate, the printed command also has `-untrusted tsa-cert.pem`. Get that certificate from the TSA.
 
-Do this as soon as you seal. A timestamp proves the head existed no later than the stamped time; it says nothing about earlier.
+Two things OpenSSL does not do here: it does not check revocation, and it does not tie the statement to the bundle's contents. `agef-verify` does the second.
 
-### 4. Keep the token with the bundle
+## Tokens Akmon cannot check
 
-Store `proof/statement.tsr` next to `audit.akmon` in your archive and send it to verifiers with the bundle. It is not secret.
+`unsupported` is not a verdict on the token. It means this build cannot decide. Common causes:
 
-### 5. Verify (any machine, offline)
+- an ECDSA P-384 key with SHA-512, or another signature algorithm Akmon does not implement;
+- a critical certificate policy or a name constraint Akmon does not evaluate;
+- a CA certificate whose extended key usage leaves out time stamping.
 
-Get the TSA's CA certificate (`tsa-ca.pem`) and signing certificate (`tsa.crt`) from the TSA, through a channel you trust. Then:
+**FreeTSA is the example you are most likely to meet.** Its tokens use P-384 with SHA-512, as of January 2027. Akmon reports them as `unsupported`. They can still be used:
 
-```bash
-openssl ts -verify -data proof/statement.bin -in proof/statement.tsr \
-  -CAfile tsa-ca.pem -untrusted tsa.crt
-```
+1. Store the token **without** `--tsa-ca`. With it, Akmon refuses a token it cannot check.
+2. Have the verifier run the OpenSSL command above with FreeTSA's CA certificate.
+3. Do not use `--require-timestamp` for that bundle. It fails, because Akmon established no time.
 
-`Verification: OK` means the TSA attests that `statement.bin` existed at the time shown by:
+If you want `agef-verify` to confirm the time by itself, use a TSA whose tokens it supports. Akmon's tests check recorded tokens from DigiCert and Sectigo. Try your TSA once with `--tsa-ca` before you rely on it.
 
-```bash
-openssl ts -reply -in proof/statement.tsr -text
-```
+## Which TSA to use
 
-A verifier then also runs `agef-verify audit.akmon --verify-key signer.pub --require-signature`, which ties the statement to the bundle's contents and to your key.
+- **For trying this out**, any public RFC 3161 service will do. Read its terms first. Free services give no guarantee that they will be there in ten years.
+- **For legal weight in the EU**, use a qualified trust service provider. Under eIDAS (Art. 41), a qualified electronic time stamp is presumed to show the correct date and time. [Implementing Regulation (EU) 2025/1929](https://eur-lex.europa.eu/eli/reg_impl/2025/1929/oj/eng) names the reference standards. Find providers on the EU Trusted List. Akmon does not check whether a TSA is qualified and never says that a timestamp is.
 
-## What this proves, and what it does not
+For records you must keep for many years, consider timestamps from two TSAs. One bundle can hold both.
 
-- Proves: the session head (and therefore the bundle contents) existed no later than the TSA's time.
-- Does not prove: when the session itself ran, or when the signature was made. Timestamping `proof/signature.bin` the same way adds evidence for the signature time.
-- Trust: you now also rely on the TSA's key and clock. Qualified TSAs are supervised under eIDAS; public free services are not.
+## Keep for later
+
+Archive the TSA's CA certificate, and its signing certificate if the token does not carry it, with a note of where you got them. Verifiers will need them, and TSAs replace certificates regularly.
+
+Akmon does not renew timestamps. If an algorithm is about to become weak, add a new timestamp from a stronger TSA while the old one is still trustworthy.
+
+## What a timestamp shows, and what it does not
+
+- It shows that the signature (or the head) existed no later than the TSA's time. The contents existed by then too, because the head commits to them.
+- It does not show when the session ran, or that the event times inside are right.
+- It does not show that the session is complete.
+- You now also rely on the TSA's key and clock. Akmon does not check whether the TSA's certificate was revoked.
 
 ## See also
 
-- [What verification proves](../concepts/verifying-evidence.md)
+- [akmon bundle timestamp](../reference/bundle-timestamp.md)
 - [akmon bundle prove-openssl](../reference/bundle-prove-openssl.md)
-- [Compliance crosswalk](../concepts/compliance.md)
+- [What verification proves](../concepts/verifying-evidence.md)
+- [Retention and archiving](./retention.md)
