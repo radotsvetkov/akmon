@@ -15,6 +15,7 @@ pub mod capture;
 pub mod error;
 pub mod events;
 pub mod import_facts;
+mod json_bounds;
 pub mod manifest;
 pub mod markdown;
 pub mod objects;

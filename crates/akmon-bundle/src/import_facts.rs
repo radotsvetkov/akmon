@@ -4,17 +4,22 @@
 //! by the session head, but they are still the *producer's* statements: a verifier treats every one
 //! as optional, untrusted input. Each field is type-checked on its own, bounded, and sanitized; an
 //! absent field means nothing was reported, and a field of the wrong type is ignored and listed in
-//! [`ImportFacts::ignored_fields`] so that it can be surfaced as a warning.
+//! [`ImportFacts::ignored_fields`] so that it can be surfaced as a warning. Free-form records (call
+//! metadata, structural spans, tool definitions) go through [`crate::json_bounds`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{DeserializeOwned, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::capture::MAX_CAPTURE_LEVEL_CHARS;
+use crate::json_bounds::{JsonBudget, MAX_METADATA_KEYS};
 use crate::sanitize::sanitize_bounded;
 
 /// Most skipped operation names kept from one config object.
@@ -22,6 +27,9 @@ pub const MAX_SKIPPED_OPERATIONS: usize = 100;
 
 /// Most per-call records kept from one config object.
 pub const MAX_RECORDED_CALLS: usize = 1000;
+
+/// Most structural-span records, and most tool definitions, kept from one config object.
+pub const MAX_STRUCTURAL_RECORDS: usize = 1000;
 
 /// Longest producer-supplied string kept (in characters, before escaping).
 const MAX_TEXT_CHARS: usize = 200;
@@ -56,8 +64,8 @@ impl DroppedCounts {
     }
 }
 
-/// Source timing of one imported call, as reported by the source telemetry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Source timing and metadata of one imported call, as reported by the source telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RecordedCall {
     /// Event sequence the record refers to.
     pub sequence: u64,
@@ -69,10 +77,19 @@ pub struct RecordedCall {
     pub started_at: String,
     /// Source span end, RFC 3339.
     pub ended_at: String,
+    /// Everything else the importer recorded for the call (model, token usage, tool call id,
+    /// `content_refs`, `attributes`, ...), at most [`MAX_METADATA_KEYS`] keys. Strings are escaped,
+    /// and a value that is too large to repeat in a report appears as
+    /// `{"akmon_omitted_bytes": n}`; the config object in the bundle holds the original.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+    /// Metadata keys beyond [`MAX_METADATA_KEYS`], not listed in [`Self::metadata`].
+    #[serde(skip_serializing_if = "is_zero")]
+    pub metadata_keys_omitted: u64,
 }
 
 /// Everything beyond the capture level that the importer recorded in the config object.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ImportFacts {
     /// Operations that were present in the trace but not imported (at most
     /// [`MAX_SKIPPED_OPERATIONS`]; see [`Self::skipped_operations_total`]).
@@ -102,6 +119,29 @@ pub struct ImportFacts {
     /// Per-call source timings (at most [`MAX_RECORDED_CALLS`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<RecordedCall>,
+    /// Call records the importer left out because they exceeded its recording limit.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub calls_omitted: u64,
+    /// Structural events the importer left out for the same reason.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub structural_events_omitted: u64,
+    /// Structural spans the importer left out for the same reason.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub structural_spans_omitted: u64,
+    /// Number of structural spans (retrieval, memory, plan) in the config object.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub structural_spans_total: u64,
+    /// Structural spans, bounded and escaped like [`RecordedCall::metadata`] (at most
+    /// [`MAX_STRUCTURAL_RECORDS`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub structural_spans: Vec<Value>,
+    /// Number of distinct tool definition sets in the config object.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tool_definitions_total: u64,
+    /// Tool definition sets that calls refer to by `tool_definitions_index`, bounded and escaped
+    /// like [`RecordedCall::metadata`] (at most [`MAX_STRUCTURAL_RECORDS`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_definitions: Vec<Value>,
     /// Earliest source span start and latest source span end, when reported and well-formed. The
     /// report exposes it at top level, so it is not repeated here in JSON.
     #[serde(skip)]
@@ -125,6 +165,15 @@ impl ImportFacts {
             || self.unparseable_content_slots > 0
             || self.referenced_content_slots > 0
             || self.unjoined_log_records > 0
+            || self.metadata_entries_omitted() > 0
+    }
+
+    /// Metadata records of any kind the importer left out because of its recording limits.
+    #[must_use]
+    pub fn metadata_entries_omitted(&self) -> u64 {
+        self.calls_omitted
+            .saturating_add(self.structural_events_omitted)
+            .saturating_add(self.structural_spans_omitted)
     }
 }
 
@@ -154,11 +203,21 @@ struct RawConfig<'a> {
     activity_window: Option<&'a RawValue>,
     #[serde(borrow, default)]
     calls: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    calls_omitted: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    structural_events_omitted: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    structural_spans_omitted: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    structural_spans: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tool_definitions: Option<&'a RawValue>,
 }
 
 /// An OTEL import config object, parsed defensively.
 pub(crate) struct ParsedOtelConfig {
-    /// `capture_level`, or `None` when absent or not a string.
+    /// `capture_level`, or `None` when absent, not a string, or longer than any defined level.
     pub(crate) capture_level: Option<String>,
     /// `source_semconv`, or `None` when absent or not a string.
     pub(crate) source_semconv: Option<String>,
@@ -215,8 +274,9 @@ struct WireSkipped {
     with_content: u64,
 }
 
+/// The fields of a call record with a fixed meaning.
 #[derive(Deserialize)]
-struct WireCall {
+struct WireTiming {
     sequence: u64,
     kind: String,
     #[serde(default)]
@@ -224,6 +284,56 @@ struct WireCall {
     started_at: String,
     ended_at: String,
 }
+
+/// One `calls[]` element: its fixed fields plus whatever metadata the importer added.
+struct WireCall {
+    timing: WireTiming,
+    metadata: Vec<(String, Box<RawValue>)>,
+    metadata_keys: u64,
+}
+
+impl<'de> Deserialize<'de> for WireCall {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetadataVisitor;
+
+        impl<'de> Visitor<'de> for MetadataVisitor {
+            type Value = (Vec<(String, Box<RawValue>)>, u64);
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut kept, mut total) = (Vec::new(), 0_u64);
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<&'de RawValue>()?;
+                    if TIMING_FIELDS.contains(&key.as_str()) {
+                        continue;
+                    }
+                    total = total.saturating_add(1);
+                    if kept.len() < MAX_METADATA_KEYS {
+                        kept.push((key, value.to_owned()));
+                    }
+                }
+                Ok((kept, total))
+            }
+        }
+
+        let raw = <&'de RawValue>::deserialize(deserializer)?.get();
+        let timing = serde_json::from_str(raw).map_err(serde::de::Error::custom)?;
+        let (metadata, metadata_keys) = serde_json::Deserializer::from_str(raw)
+            .deserialize_map(MetadataVisitor)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            timing,
+            metadata,
+            metadata_keys,
+        })
+    }
+}
+
+/// The keys [`WireTiming`] reads; everything else in a call record is metadata.
+const TIMING_FIELDS: [&str; 5] = ["sequence", "kind", "span_id", "started_at", "ended_at"];
 
 #[derive(Deserialize)]
 struct WireWindow {
@@ -251,18 +361,42 @@ fn parse_window(start: &str, end: &str) -> Option<(OffsetDateTime, OffsetDateTim
     (start <= end).then_some((start, end))
 }
 
-fn recorded_call(wire: WireCall) -> Option<RecordedCall> {
-    if !matches!(wire.kind.as_str(), "provider_call" | "tool_call") {
+fn recorded_call(wire: WireCall, budget: &mut JsonBudget) -> Option<RecordedCall> {
+    let timing = wire.timing;
+    if !matches!(timing.kind.as_str(), "provider_call" | "tool_call") {
         return None;
     }
-    parse_window(&wire.started_at, &wire.ended_at)?;
+    parse_window(&timing.started_at, &timing.ended_at)?;
+    let kept = wire.metadata.len() as u64;
     Some(RecordedCall {
-        sequence: wire.sequence,
-        kind: wire.kind,
-        span_id: sanitize_bounded(&wire.span_id, MAX_TEXT_CHARS),
-        started_at: wire.started_at,
-        ended_at: wire.ended_at,
+        sequence: timing.sequence,
+        kind: timing.kind,
+        span_id: sanitize_bounded(&timing.span_id, MAX_TEXT_CHARS),
+        started_at: timing.started_at,
+        ended_at: timing.ended_at,
+        metadata: wire
+            .metadata
+            .into_iter()
+            .map(|(key, raw)| (sanitize_bounded(&key, MAX_TEXT_CHARS), budget.admit(&raw)))
+            .collect(),
+        metadata_keys_omitted: wire.metadata_keys - kept,
     })
+}
+
+/// Reads an array of free-form records: the bounded, escaped records and how many there are.
+fn free_form_records(
+    raw: Option<&RawValue>,
+    name: &'static str,
+    budget: &mut JsonBudget,
+    ignored: &mut Vec<&'static str>,
+) -> (Vec<Value>, u64) {
+    let Some(list) =
+        field::<BoundedList<Box<RawValue>, MAX_STRUCTURAL_RECORDS>>(raw, name, ignored)
+    else {
+        return (Vec::new(), 0);
+    };
+    let kept = list.items.iter().map(|raw| budget.admit(raw)).collect();
+    (kept, list.total)
 }
 
 /// Parses `bytes` as an OTEL import config object (`akmon_otel_config == true`); `None` otherwise.
@@ -278,7 +412,14 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
     }
 
     let mut ignored = Vec::new();
-    let capture_level = field::<String>(raw.capture_level, "capture_level", &mut ignored);
+    let mut capture_level = field::<String>(raw.capture_level, "capture_level", &mut ignored);
+    if capture_level
+        .as_ref()
+        .is_some_and(|level| level.chars().nth(MAX_CAPTURE_LEVEL_CHARS).is_some())
+    {
+        capture_level = None;
+        ignored.push("capture_level");
+    }
     let source_semconv = field::<String>(raw.source_semconv, "source_semconv", &mut ignored);
 
     let mut count = |value, name| field::<u64>(value, name, &mut ignored).unwrap_or(0);
@@ -287,6 +428,10 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
         count(raw.unparseable_content_slots, "unparseable_content_slots");
     let referenced_content_slots = count(raw.referenced_content_slots, "referenced_content_slots");
     let unjoined_log_records = count(raw.unjoined_log_records, "unjoined_log_records");
+    let calls_omitted = count(raw.calls_omitted, "calls_omitted");
+    let structural_events_omitted =
+        count(raw.structural_events_omitted, "structural_events_omitted");
+    let structural_spans_omitted = count(raw.structural_spans_omitted, "structural_spans_omitted");
 
     let dropped = field::<DroppedCounts>(raw.dropped, "dropped", &mut ignored).unwrap_or_default();
 
@@ -314,13 +459,31 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
         field::<BoundedList<WireCall, MAX_RECORDED_CALLS>>(raw.calls, "calls", &mut ignored);
     let calls_total = recorded.as_ref().map_or(0, |list| list.total);
     let mut calls = Vec::new();
+    let mut budget = JsonBudget::default();
     if let Some(list) = recorded {
         let parsed = list.items.len();
-        calls = list.items.into_iter().filter_map(recorded_call).collect();
+        calls = list
+            .items
+            .into_iter()
+            .filter_map(|wire| recorded_call(wire, &mut budget))
+            .collect();
         if list.malformed || calls.len() != parsed {
             ignored.push("calls[]");
         }
     }
+
+    let (structural_spans, structural_spans_total) = free_form_records(
+        raw.structural_spans,
+        "structural_spans",
+        &mut budget,
+        &mut ignored,
+    );
+    let (tool_definitions, tool_definitions_total) = free_form_records(
+        raw.tool_definitions,
+        "tool_definitions",
+        &mut budget,
+        &mut ignored,
+    );
 
     let window = field::<WireWindow>(raw.activity_window, "activity_window", &mut ignored);
     let activity_window = window.and_then(|w| {
@@ -344,6 +507,13 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
             unjoined_log_records,
             calls_total,
             calls,
+            calls_omitted,
+            structural_events_omitted,
+            structural_spans_omitted,
+            structural_spans_total,
+            structural_spans,
+            tool_definitions_total,
+            tool_definitions,
             activity_window,
             ignored_fields: ignored,
         },
@@ -390,6 +560,74 @@ mod tests {
         assert_eq!(facts.unjoined_log_records, 8);
         assert_eq!(facts.calls[0].kind, "tool_call");
         assert!(facts.activity_window.is_some());
+    }
+
+    #[test]
+    fn t_call_metadata_and_extra_importer_keys_are_carried() {
+        let parsed = parse(&json!({
+            "akmon_otel_config": true,
+            "calls": [{
+                "sequence": 4, "kind": "tool_call", "span_id": "aa",
+                "started_at": "2025-05-23T11:33:20Z", "ended_at": "2025-05-23T11:33:21Z",
+                "tool": "search\u{1b}[31m", "input_tokens": 31,
+                "merged_span_ids": ["bb"], "tool_definitions_index": 0,
+                "content_refs": {"gen_ai.input.messages_ref": "s3://b/k"},
+                "attributes": {"akmon_omitted_bytes": 300_000},
+                "big": "y".repeat(100_000),
+            }],
+            "structural_spans": [{"span_id": "cc", "operation": "retrieval"}],
+            "tool_definitions": [[{"name": "search"}]],
+            "calls_omitted": 2, "structural_events_omitted": 3, "structural_spans_omitted": 4,
+        }));
+        let facts = parsed.facts;
+        assert!(facts.ignored_fields.is_empty(), "{facts:?}");
+        let metadata = &facts.calls[0].metadata;
+        assert_eq!(metadata["tool"], json!("search\\x1b[31m"));
+        assert_eq!(metadata["input_tokens"], json!(31));
+        assert_eq!(metadata["merged_span_ids"], json!(["bb"]));
+        assert_eq!(
+            metadata["content_refs"]["gen_ai.input.messages_ref"],
+            json!("s3://b/k")
+        );
+        assert_eq!(
+            metadata["attributes"],
+            json!({"akmon_omitted_bytes": 300_000})
+        );
+        assert_eq!(metadata["big"], json!({"akmon_omitted_bytes": 100_002}));
+        assert!(!metadata.contains_key("sequence"));
+        assert_eq!(facts.structural_spans[0]["operation"], json!("retrieval"));
+        assert_eq!(facts.tool_definitions_total, 1);
+        assert_eq!(facts.metadata_entries_omitted(), 9);
+        assert!(facts.has_omissions());
+    }
+
+    #[test]
+    fn t_call_metadata_is_bounded_in_total() {
+        let call = |i: usize| {
+            let mut call = json!({
+                "sequence": i, "kind": "provider_call",
+                "started_at": "2025-05-23T11:33:20Z", "ended_at": "2025-05-23T11:33:21Z",
+            });
+            for key in 0..MAX_METADATA_KEYS + 10 {
+                call[format!("k{key:03}")] = json!("z".repeat(1000));
+            }
+            call
+        };
+        let calls: Vec<_> = (0..200).map(call).collect();
+        let facts = parse(&json!({"akmon_otel_config": true, "calls": calls})).facts;
+        assert_eq!(facts.calls.len(), 200);
+        assert_eq!(facts.calls[0].metadata.len(), MAX_METADATA_KEYS);
+        assert_eq!(facts.calls[0].metadata_keys_omitted, 10);
+        let size = serde_json::to_vec(&facts).expect("json").len();
+        assert!(size < 3_000_000, "{size}");
+    }
+
+    #[test]
+    fn t_an_overlong_capture_level_is_ignored() {
+        let parsed =
+            parse(&json!({"akmon_otel_config": true, "capture_level": "A".repeat(1_000_000)}));
+        assert!(parsed.capture_level.is_none());
+        assert_eq!(parsed.facts.ignored_fields, ["capture_level"]);
     }
 
     #[test]

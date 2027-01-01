@@ -28,6 +28,13 @@ use ciborium::Value;
 /// recorded before the marker existed are recognized by the exact shape of their config map.
 pub const NATIVE_CONFIG_MARKER: &str = "akmon_native_config";
 
+/// Longest recorded capture level believed. Every defined level is at most ten characters; a longer
+/// value is treated like one of the wrong type, so it cannot flood a report.
+pub(crate) const MAX_CAPTURE_LEVEL_CHARS: usize = 64;
+
+/// Longest recorded semantic-conventions version kept, in characters; the rest is cut.
+const MAX_SEMCONV_CHARS: usize = 200;
+
 /// Largest native config object considered. Real ones are well under a kilobyte; the cap bounds what
 /// decoding an attacker-supplied object can allocate.
 const MAX_NATIVE_CONFIG_BYTES: usize = 1 << 20;
@@ -36,7 +43,7 @@ const MAX_NATIVE_CONFIG_BYTES: usize = 1 << 20;
 ///
 /// Present only when the bundle is an `akmon otel import` (the config object carries
 /// `akmon_otel_config == true`). See [`otel_capture_info`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OtelCaptureInfo {
     /// Recorded capture level: `"full"` (real message content present for every provider call),
     /// `"partial"` (content present for some provider calls only), or `"structural"` (metadata
@@ -63,7 +70,7 @@ pub enum UnknownCapture {
 }
 
 /// Who recorded the session, as far as its config object tells.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CaptureOrigin {
     /// Recorded by Akmon's own agent runtime, which stores full message content.
     Native,
@@ -130,7 +137,12 @@ fn parse_capture_info(bytes: &[u8]) -> Option<OtelCaptureInfo> {
     let config = parse_otel_config(bytes)?;
     Some(OtelCaptureInfo {
         capture_level: config.capture_level.unwrap_or_else(|| "unknown".to_owned()),
-        source_semconv: config.source_semconv.unwrap_or_default(),
+        source_semconv: config.source_semconv.map_or_else(String::new, |v| {
+            match v.char_indices().nth(MAX_SEMCONV_CHARS) {
+                Some((cut, _)) => format!("{}...", &v[..cut]),
+                None => v,
+            }
+        }),
         facts: config.facts,
     })
 }
@@ -280,6 +292,44 @@ mod tests {
         let contents = bundle_with_config(serde_json::to_vec(&config).expect("config bytes"));
         let info = otel_capture_info(&contents).expect("otel config present");
         assert_eq!(info.capture_level, "full");
+    }
+
+    #[test]
+    fn t_overlong_strings_do_not_reach_the_report() {
+        let config = serde_json::json!({
+            "akmon_otel_config": true,
+            "capture_level": "A".repeat(100_000),
+            "source_semconv": "B".repeat(100_000),
+        });
+        let contents = bundle_with_config(serde_json::to_vec(&config).expect("config bytes"));
+        let info = otel_capture_info(&contents).expect("otel config present");
+        assert_eq!(info.capture_level, "unknown");
+        assert!(info.source_semconv.len() < 300);
+        let report =
+            crate::evaluate_bundle("b".to_owned(), &contents, &crate::VerifyPolicy::default());
+        assert!(crate::markdown(&report).len() < 20_000);
+        assert!(crate::human_lines(&report).concat().len() < 20_000);
+    }
+
+    #[test]
+    fn t_structural_wording_does_not_blame_the_source() {
+        let config = serde_json::json!({"akmon_otel_config": true, "capture_level": "structural"});
+        let contents = bundle_with_config(serde_json::to_vec(&config).expect("config bytes"));
+        let policy = crate::VerifyPolicy {
+            require_capture_full: true,
+            ..Default::default()
+        };
+        let report = crate::evaluate_bundle("b".to_owned(), &contents, &policy);
+        let json = serde_json::to_string(&report).expect("json");
+        for text in [
+            crate::markdown(&report),
+            crate::human_lines(&report).join("\n"),
+            json,
+        ] {
+            let text = text.to_lowercase();
+            assert!(text.contains("no message content was imported"), "{text}");
+            assert!(!text.contains("source telemetry did not"), "{text}");
+        }
     }
 
     #[test]

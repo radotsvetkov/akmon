@@ -359,6 +359,10 @@ pub fn omission_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             facts.unjoined_log_records,
             "log record(s) that could not be matched to a span",
         ),
+        (
+            facts.metadata_entries_omitted(),
+            "metadata record(s) left out of the import record because they exceeded the importer's limits",
+        ),
     ];
     lines.extend(
         counts
