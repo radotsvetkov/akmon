@@ -18,7 +18,12 @@ akmon chat
 akmon chat --model qwen2.5-coder:7b
 ```
 
-Override base URL if needed (see [Environment variables](../reference/env-vars.md) for `AKMON_OLLAMA_URL`).
+If Ollama runs at another address, pass it for one run or save it:
+
+```bash
+akmon --ollama-url http://192.168.1.20:11434 chat
+akmon config ollama-url set http://192.168.1.20:11434
+```
 
 ## When to use
 

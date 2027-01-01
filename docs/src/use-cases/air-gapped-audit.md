@@ -4,7 +4,7 @@ Documented for Akmon `3.1.0`.
 
 ## Who this is for
 
-An auditor, regulator, or counterparty who received a `.akmon` bundle and a public key and needs to check it independently. You may be on an air-gapped machine, you may not run Akmon, This page shows three ways to verify and how to read the outcome.
+An auditor, regulator, or counterparty who received a `.akmon` bundle and a public key and needs to check it independently. You may be on an air-gapped machine, and you may not run Akmon. This page shows three ways to verify and how to read the outcome.
 
 ## What you should have
 
@@ -31,7 +31,7 @@ akmon bundle verify /path/to/session.akmon \
   --require-capture full
 ```
 
-Drop the require flags you do not need. Without `--require-signature`, an unsigned or unknown-key bundle is reported, not failed; with it, missing provenance is a hard failure. The same applies to the operator, timestamp and capture requirements.
+Drop the require flags you do not need. Without `--require-signature`, an unsigned bundle still passes, and so does one that your key did not sign. The headline then starts with `KEY MISMATCH`, but the exit code is `0`. With the flag, both fail. The same applies to the operator, timestamp and capture requirements.
 
 ### 2. The standalone verifier
 
@@ -64,7 +64,7 @@ That writes `statement.bin` (the exact signed bytes), `signature.bin` (the raw 6
 openssl pkeyutl -verify -pubin -inkey ./proof/pubkey.pem -rawin -in ./proof/statement.bin -sigfile ./proof/signature.bin
 ```
 
-A valid signature prints a success line and exits `0`. To check the operator attestation, run the same command against `operator_pubkey.pem`, `operator_statement.bin`, and `operator_signature.bin`. The exact commands are also printed by `prove-openssl`. If the bundle has timestamps, it also writes each token with the `openssl ts -verify` command for it.
+A valid signature prints a success line and exits `0`. To check the operator attestation, run the same command against `operator_pubkey.pem`, `operator_statement.bin`, and `operator_signature.bin`. The exact commands are also printed by `prove-openssl`. If the bundle has timestamps, it also writes each token and prints the `openssl ts -verify` command for it.
 
 OpenSSL 3.x note: you need OpenSSL 3.x for this step. The macOS system `openssl` is LibreSSL and cannot verify Ed25519; it lacks `-rawin` and cannot load the key. Use an OpenSSL 3.x build.
 
@@ -74,7 +74,7 @@ A verification result is not a single yes or no. Read each signal for what it ac
 
 - Verified. Integrity holds, and any provenance or accountability you required checked out against a key you supplied. You can conclude the record was not altered since it was sealed, and that the holders of the named keys sealed it and, if attested, claimed it. You cannot conclude that everything was recorded, that the agent was correct, or that any particular person holds the key.
 - Invalid (hard fail). Integrity failed, or a check you required did not pass. Do not rely on the record. If integrity failed, the bytes were altered or corrupted and nothing downstream is trustworthy. Stop here.
-- Unverified, no key (`unverified_no_key`). The bundle carries a signature or attestation, but you did not supply a matching trusted key, so provenance is not yet established. This is not a failure on its own. Obtain the right key out of band and re-run, or require it explicitly if its absence should fail.
+- Unverified, no key (`unverified_no_key`). The bundle carries a signature or attestation, but you did not supply a matching trusted key, so provenance is not yet established. If you did supply a key, the headline says `KEY MISMATCH`. This is not a failure on its own. Obtain the right key out of band and re-run, or require it explicitly if its absence should fail.
 - Unattributed. No operator attestation is present, or none verifies against a key you trust. The record may still have integrity and a valid head signature, but no operator key has claimed accountability. If you need a named, key-backed claim, treat this as insufficient and require it.
 - Capture level `full`, `partial`, `structural` or `unknown`. It says how much of the session content was recorded, and it is part of the signed record. If your evidence needs full message content, require it with `--require-capture full`; every other level fails that check, and so does a bundle with redacted content. `full` means each recorded call has its content, not that every call was recorded. See [Capture levels](../concepts/capture-levels.md).
 - Omissions and redactions. Reports list what the importer knows it left out, and every redacted object with its reason. Read both before you rely on the record.

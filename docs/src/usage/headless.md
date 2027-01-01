@@ -40,13 +40,22 @@ akmon --policy-profile dev --shell-allow "cargo *" \
 - `--policy-profile dev` allows writes to `src/`, `tests/`, `docs/` and a few project files, and shell commands such as `cargo`. See [Policy profiles](../features/policy-profiles.md).
 - `--shell-allow <PATTERN>` switches the `shell` tool on. Without it the model has no shell, whatever the policy says.
 
-**A denied request does not fail the run.** The model is told about the denial and may finish without doing the work. The exit code is then `0` and `status` is `success`. Check the report:
+**A refused request does not fail the run.** The model is told about it and may finish without doing the work. The exit code is then `0` and `status` is `success`. Check the report:
 
 ```bash
-jq -e '.status == "success" and .reliability_metrics.policy_denials_total == 0' run.json
+jq -e '.status == "success"
+  and .reliability_metrics.policy_denials_total == 0
+  and .reliability_metrics.tool_calls_failure == 0' run.json
 ```
 
-`unattended_denials` lists each request that was denied because nobody could be asked, with the reason. Denials by a policy rule are counted in `policy_denials_total` but are not in that list. A command that no `--shell-allow` pattern matches shows up as a failed entry in `tool_calls`, and in neither of the two.
+| What happened | `unattended_denials` | `policy_denials_total` | `tool_calls_failure` |
+| --- | --- | --- | --- |
+| Needed an approval, and nobody could be asked | listed, with the reason | counted | counted |
+| Denied by a policy rule | no | counted | counted |
+| Command matches no `--shell-allow` pattern, or `--shell-allow` is missing | no | **no** | counted |
+| Command ran and exited with an error | no | no | **no** |
+
+`tool_calls_failure` also counts harmless failures, such as reading a file that does not exist, so this gate is strict. For a command that ran, the exit code is inside `message` of its `tool_calls` entry. To be sure that tests pass, run them in a CI step of their own.
 
 ## CI governance flow
 
@@ -54,6 +63,7 @@ jq -e '.status == "success" and .reliability_metrics.policy_denials_total == 0' 
 # run
 akmon --policy-profile dev --shell-allow "cargo *" --yes --output json \
   --task "run cargo test and summarize failures" | tee run.json
+# put the jq check from above here
 SESSION_ID="$(jq -r '.session_id' run.json)"
 
 # seal the session into a signed bundle and self-verify it
@@ -76,7 +86,7 @@ Headless JSON includes:
 - additive `replay_metadata`,
 - additive `reliability_metrics`.
 
-Gate CI on the exit code, `exit_reason` and the denial counts together.
+Gate CI on the exit code, `status`, `policy_denials_total` and `tool_calls_failure` together.
 
 ## Continuing a conversation
 
@@ -84,7 +94,13 @@ Gate CI on the exit code, `exit_reason` and the denial counts together.
 
 If the conversation cannot be loaded, or belongs to another project, Akmon stops before it calls the model.
 
-The link between the two sessions is in the run report (`resumed_session_id`), not in the sealed bundle. Keep `run.json` if the link matters.
+The new session records which one it continues, so the link is inside the sealed bundle and covered by the signature. It is the field `akmon_continues_session` in the session's config object. Verification reports do not print it. `run.json` has the same id as `resumed_session_id`. To read it from a bundle:
+
+```bash
+mkdir -p unpacked
+zstd -dc session.akmon | tar -xf - -C unpacked
+grep -rahoE 'akmon_continues_session.{2}[0-9a-f-]{36}' unpacked/objects
+```
 
 ## Exit code guidance
 

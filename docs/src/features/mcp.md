@@ -121,5 +121,5 @@ Policy and tool rows in the legacy [audit log](./audit-log.md) carry `mcp_server
 
 - **A call is denied:** the message in `tool_calls` or the audit row names the check that refused it. Work through the four rules above.
 - **The tool is missing:** check that the server is enabled and that `akmon config mcp add` listed tools.
-- **`akmon config mcp test` reports a status such as 501:** the test sends a plain request, and a server that answers `POST` only may refuse it. Calls can still work.
+- **`akmon config mcp test` fails:** it exits non-zero when a server cannot be reached or does not answer as expected, so a script can rely on it.
 - **Slow responses:** return smaller payloads from the server.

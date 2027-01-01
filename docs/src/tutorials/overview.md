@@ -40,7 +40,7 @@ You are accountable for a change and must put your name, backed by a key, behind
 
 ## The auditor verifying
 
-You received a `.akmon` bundle and a public key, possibly on an air-gapped machine, and you do not run Akmon. You check integrity, signature, operator attestation, capture level any trusted timestamp, and you read what the outcome does and does not show.
+You received a `.akmon` bundle and a public key, possibly on an air-gapped machine, and you do not run Akmon. You check integrity, signature, operator attestation, capture level and any trusted timestamp, and you read what the outcome does and does not show.
 
 | Page | Outcome |
 | --- | --- |

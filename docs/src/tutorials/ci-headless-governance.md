@@ -36,11 +36,17 @@ SESSION_ID="$(jq -r '.session_id' run.json)"
 
 Nobody can approve anything in CI, so Akmon denies whatever the policy does not allow. `--policy-profile dev` allows `cargo` commands, and `--shell-allow` switches the shell tool on.
 
-A denied request does not fail the run: the exit code is still `0`. Fail the job yourself:
+A refused request does not fail the run: the exit code is still `0`. Fail the job yourself:
 
 ```bash
-jq -e '.status == "success" and .reliability_metrics.policy_denials_total == 0' run.json
+jq -e '.status == "success"
+  and .reliability_metrics.policy_denials_total == 0
+  and .reliability_metrics.tool_calls_failure == 0' run.json
 ```
+
+You need both counts. A command that no `--shell-allow` pattern matches, or any command when `--shell-allow` is missing, is **not** a policy denial. It only counts as a failed tool call. The gate is strict: one failed tool call of any kind, such as reading a file that does not exist, fails the job. `.tool_calls[]` in the report says what failed.
+
+The gate does not show that a command succeeded. A command that ran and exited with an error still has `"success": true`; its exit code is inside `message`. If the job depends on the tests passing, run them in a CI step of their own.
 
 2. Check the session in the local journal.
 
@@ -69,7 +75,9 @@ Exit `0` means the bundle is intact, signed by the trusted key, and holds the co
   run: |
     akmon --policy-profile dev --shell-allow "cargo *" --yes --output json \
       --max-budget-usd 2.00 --task "run cargo test and summarize failures" | tee run.json
-    jq -e '.status == "success" and .reliability_metrics.policy_denials_total == 0' run.json
+    jq -e '.status == "success"
+      and .reliability_metrics.policy_denials_total == 0
+      and .reliability_metrics.tool_calls_failure == 0' run.json
 
 - name: Extract session ID
   run: echo "SESSION_ID=$(jq -r '.session_id' run.json)" >> $GITHUB_ENV
@@ -112,7 +120,10 @@ See [Verify evidence on an air-gapped machine](../use-cases/air-gapped-audit.md)
 - If CI fails before Akmon starts, check provider credentials in the runner environment.
 - If `akmon seal` rejects the key, regenerate it with `akmon bundle keygen`; `openssl genpkey` emits PKCS#8 v1, which Akmon rejects.
 - If `agef-verify --require-signature` fails but `seal` succeeded, the CI secret does not match the published `signer.pub`.
-- If policy denials block the run, read `unattended_denials` and `policy_denials_total` in the run report, then adjust the profile, the packs or `--shell-allow`.
+- If the gate in step 1 fails, look for the cause in `run.json`:
+  - `unattended_denials` lists requests that needed an approval. Allow them in the profile or a pack.
+  - Denials by a policy rule count in `policy_denials_total`. The message in `tool_calls` names the rule.
+  - `command not in allowlist` or `tool not found: shell` in `tool_calls` means that `--shell-allow` is missing or too narrow. Neither appears in the two fields above.
 
 ## See also
 

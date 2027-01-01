@@ -161,7 +161,7 @@ Expected result: all commands succeed and print usage or version output.
 
 ## Using over SSH
 
-Akmon is a single static binary. Copy it to any remote machine:
+Akmon is a single binary. Copy the one for the remote machine's platform:
 
 ```bash
 scp ~/bin/akmon user@remote:~/bin/

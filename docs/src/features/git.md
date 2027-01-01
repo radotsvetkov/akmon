@@ -21,10 +21,10 @@ Prefer the `git` tool. Under a configured policy it leaves out the contents of f
 
 Git commands run through the `shell` tool get these checks:
 
-- Always refused: `--output` (except for `archive` and `format-patch`, which may write inside the workspace); `--upload-pack`, `--receive-pack` and `--exec`; `git clone` with `-u`, `-c`, `--config` or `--template`; `git difftool -x` and `--extcmd`; `git grep -O`.
+- Always refused: `--output` (except for `archive` and `format-patch`, which may write inside the workspace); `--upload-pack`, `--receive-pack` and `--exec` on commands that talk to a remote; `git clone` with `-u`, `-c`, `--config` or `--template`; `git difftool -x` and `--extcmd`; `git grep -O`.
 - Refused under a configured policy: a command that names a file policy denies reading, including `git add` and `git commit` of it, and `git grep --untracked`. `git rm`, `git check-ignore` and `git ls-files` still work.
 
-These are checks on names and known options, not a sandbox. A whole-tree command such as `git log -p`, a glob or an object id can still print a committed file that is denied by name. A rule that allows all of `git` allows everything git can do, including aliases and hooks.
+These are checks on names and known options, not a sandbox. A whole-tree command such as `git log -p`, a glob or an object id can still print a committed file that is denied by name. A rule that allows all of `git` allows everything git can do. Git can start other programs through `-c` settings, aliases, hooks and `rebase --exec`, and those are not refused. Allow narrow prefixes such as `git log`, or use the `git` tool.
 
 ## Auto-commit strategy
 

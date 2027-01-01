@@ -35,7 +35,7 @@ akmon --policy-profile dev --shell-allow "cargo *" --yes --output json \
 SESSION_ID="$(jq -r '.session_id' run.json)"
 ```
 
-The policy is needed: with `--output json` Akmon never asks, and denies writes and commands that no policy allows. Check `unattended_denials` and `policy_denials_total` in `run.json` ([Headless mode](../usage/headless.md)).
+The policy is needed: with `--output json` Akmon never asks, and denies writes and commands that no policy allows. The run can still exit `0`, so check `policy_denials_total` and `tool_calls_failure` in `run.json`. A command refused by `--shell-allow` is only in the second. See [Headless mode](../usage/headless.md).
 
 For work done by another agent that is OpenTelemetry-instrumented, export its trace as OTLP/JSON. Its capture level (`full`, `partial`, or `structural`) depends on whether the instrumentation recorded message content.
 
@@ -58,10 +58,10 @@ akmon seal /path/to/trace.json \
 3. If the reviewer needs to know when a bundle was sealed, add a trusted timestamp. Either pass `--tsa-url` and `--tsa-ca` to `akmon seal` in step 2, or add one afterwards:
 
 ```bash
-akmon bundle timestamp "release/${SESSION_ID}.akmon" --tsa-url https://tsa.example.com --tsa-ca tsa-ca.pem
+akmon bundle timestamp "release/${SESSION_ID}.akmon" --tsa-url "$TSA_URL" --tsa-ca tsa-ca.pem
 ```
 
-This needs network access to the authority. Exit code `4` means there is no usable timestamp. Keep the CA certificate with your records. See [Trusted timestamps](../guides/trusted-timestamps.md).
+This needs network access to the authority. [Two public authorities we tested](../guides/trusted-timestamps.md#two-public-tsas-we-tested) are in the guide. Exit code `4` means there is no usable timestamp. Keep the CA certificate with your records.
 
 See [Record who approved an AI change](./operator-sign-off.md) for the operator key setup and its limits: the attestation proves the holder of the operator key approved the session, not that the named person did. Trust attaches to the key, established out of band.
 
@@ -78,7 +78,7 @@ A reference-agent session passes `--require-capture full`. An imported trace pas
 
 ## What the reviewer receives and how they check it
 
-Hand the reviewer the signed `.akmon` bundles and the public keys (`signer.pub`, and `operator.pub` if accountability matters). Send the public keys over a separate, trusted channel, not in the same package as the bundles: the `.pub` files `akmon seal` writes next to each bundle are convenience copies for you to send that way. The reviewer establishes key trust through their own process, verifies with the keys they received out-of-band (never a `.pub` that arrived with the bundle):
+Hand the reviewer the signed `.akmon` bundles and the public keys (`signer.pub`, and `operator.pub` if accountability matters). Send the public keys over a separate, trusted channel, not in the same package as the bundles: the `.pub` files `akmon seal` writes next to each bundle are convenience copies for you to send that way. The reviewer establishes key trust through their own process, and verifies with the keys they received out of band (never a `.pub` that arrived with the bundle):
 
 - With Akmon: `akmon bundle verify <bundle> --verify-key signer.pub --require-signature`.
 - Without the full agent: `agef-verify <bundle> --verify-key signer.pub --require-signature`.

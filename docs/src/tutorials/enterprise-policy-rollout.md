@@ -14,7 +14,7 @@ Platform and security teams introducing policy governance for AI agents, moving 
 - A staged rollout flow across `dev`, `staging`, and `prod`.
 - An organizational policy pack with deterministic merge behavior.
 - A run report that records a hash of the policy in force (`policy_hash`).
-- A signed bundle that holds each permission decision, verifiable offline.
+- A signed bundle that holds the policy engine's allow or deny result for each call it checked, verifiable offline.
 
 ## Prerequisites
 
@@ -90,7 +90,23 @@ jq '.replay_metadata.policy_hash' staging-run.json
 
 The same effective policy gives the same hash. Compare it across runs to see whether the policy changed.
 
-**The `policy_hash` is not in the signed bundle**, and the run report is not signed. What the bundle holds is every permission decision the agent made, allowed or denied, with the check that decided it (for example `tool:name`). If a reviewer needs the hash, keep `staging-run.json` with the bundle and protect it with your own controls.
+**The `policy_hash` is not in the signed bundle**, and the run report is not signed. If a reviewer needs the hash, keep `staging-run.json` with the bundle and protect it with your own controls.
+
+The bundle does hold the policy engine's result, `allowed` or `denied`, for each call it checked. Read it with care:
+
+- The id next to a result is coarse: `tool:<name>`, `tool:auto`, `mcp:auto`, `unattended` or `interactive`. It does not name the rule. An allowed call and a call denied by a path rule can both have `tool:auto`.
+- **A command refused by the `--shell-allow` list is recorded as `allowed`**, because the policy allowed the `shell` tool. The refusal appears only as the failed result of the tool call.
+- A call to a tool that is switched off, such as `shell` without `--shell-allow`, has no permission result at all. It too appears only as a failed call.
+
+So do not conclude from `allowed` that something ran. Check the results too. `tool_calls` in the run report has them as text. `akmon inspect` shows them as binary, so to find refusals in a bundle, unpack it and search:
+
+```bash
+mkdir -p unpacked
+zstd -dc "${SESSION_ID}.akmon" | tar -xf - -C unpacked
+grep -raoE 'command not in allowlist|tool not found' unpacked/objects
+```
+
+No output means that neither text was found.
 
 ## Hand reviewers a signed bundle
 
