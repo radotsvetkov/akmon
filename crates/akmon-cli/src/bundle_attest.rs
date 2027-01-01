@@ -19,8 +19,8 @@ use std::process::ExitCode;
 
 use akmon_bundle::report::ToolErrorV1;
 use akmon_bundle::{
-    Manifest, OperatorIdentity, SigningError, WriteBundleOptions, build_operator_attestation,
-    key_id, public_key_from_pkcs8, sanitize_display, write_bundle,
+    Manifest, OperatorIdentity, SigningError, build_operator_attestation, key_id,
+    public_key_from_pkcs8, sanitize_display,
 };
 use akmon_journal::AGEF_SPEC_VERSION;
 use clap::Args;
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bundle_cmd::{
     BundleImportFormat, BundleStepError, bundle_export_output_display,
-    manifest_unsigned_and_unattested, read_bundle_verified_for_signing,
+    manifest_unsigned_and_unattested, read_bundle_verified_for_signing, replace_bundle_file,
 };
 
 /// Arguments for `akmon bundle attest`.
@@ -185,44 +185,15 @@ pub fn run_bundle_attest(args: &BundleAttestArgs) -> ExitCode {
     let kid = key_id(&public_key);
     let public_key_hex = hex::encode(&public_key);
 
-    // 5. Write atomically (temp + rename) so a failed write never clobbers the input bundle.
+    // 4. Write, sync, read back, and verify a temp file before the rename, so a failed write never
+    //    clobbers the input bundle.
     let out_path = args.output.clone().unwrap_or_else(|| args.bundle.clone());
     let tmp_path = out_path.with_extension("akmon-attest-tmp");
-    let mut out_file = match std::fs::File::create(&tmp_path) {
-        Ok(f) => f,
-        Err(err) => {
-            return fail(
-                "io_error",
-                format!("cannot create temp file {}: {err}", tmp_path.display()),
-                3,
-            );
-        }
-    };
-    if let Err(err) = write_bundle(
-        &mut out_file,
-        &contents.manifest,
-        &contents.events,
-        &contents.objects,
-        &WriteBundleOptions::default(),
-    ) {
-        drop(out_file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return fail("bundle_error", format!("bundle write failed: {err}"), 3);
-    }
-    drop(out_file);
-    if let Err(err) = std::fs::rename(&tmp_path, &out_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return fail(
-            "io_error",
-            format!(
-                "cannot finalize attested bundle {}: {err}",
-                out_path.display()
-            ),
-            3,
-        );
+    if let Err((category, msg, code)) = replace_bundle_file(&tmp_path, &out_path, &contents) {
+        return fail(&category, msg, code);
     }
 
-    // 6. Surface the result (files now exist, so paths can be canonicalized).
+    // 5. Surface the result (files now exist, so paths can be canonicalized).
     let output_display = bundle_export_output_display(out_path.as_path());
     match args.format {
         BundleImportFormat::Json => {

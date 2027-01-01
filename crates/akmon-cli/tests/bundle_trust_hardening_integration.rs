@@ -694,6 +694,6 @@ fn t_failed_write_never_replaces_or_leaves_a_bundle() {
         "--role",
         "approver",
     ]);
-    assert_ne!(attested.status.code(), Some(0), "{attested:?}");
+    assert_eq!(attested.status.code(), Some(3), "{attested:?}");
     assert_eq!(std::fs::read(&bundle).expect("read"), before);
 }
