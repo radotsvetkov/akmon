@@ -2,11 +2,14 @@
 
 #![warn(missing_docs)]
 
+mod dispatch;
 mod divergence;
 mod engine;
 mod error;
+mod legacy_usage;
 mod mode;
 mod provider;
+mod recorded_request;
 mod report;
 mod tool;
 

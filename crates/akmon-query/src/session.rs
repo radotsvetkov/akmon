@@ -33,6 +33,7 @@ use crate::context::{
     build_subagent_task_messages, context_limit_for_model,
 };
 use crate::context_manager::ContextManager;
+use crate::dispatch_playback::DispatchPlayback;
 use crate::journal::{JournalHandle, emit_session_start, emit_user_turn};
 use crate::microcompact::{
     MICROCOMPACT_KEEP_RECENT_DEFAULT, MICROCOMPACT_KEEP_RECENT_GROQ, apply_microcompact_context,
@@ -269,6 +270,8 @@ where
     tool_latency_samples_ms: Vec<u64>,
     /// MCP context keyed by model tool-call id, for audit enrichment.
     mcp_call_context_by_id: HashMap<String, McpAuditContext>,
+    /// Recorded decisions that replace policy evaluation while replaying a session.
+    dispatch_playback: Option<Arc<dyn DispatchPlayback>>,
     /// AGEF journal store and session graph for this [`AgentSession`].
     journal: JournalHandle<S, G>,
     /// Set after [`crate::journal::emit_session_start`] succeeds in [`Self::new`]. [`Drop`] skips [`SessionEnd`](akmon_journal::EventKind::SessionEnd) until this is true.
@@ -353,6 +356,7 @@ where
             reliability_metrics: RunReliabilityMetrics::default(),
             tool_latency_samples_ms: Vec::new(),
             mcp_call_context_by_id: HashMap::new(),
+            dispatch_playback: None,
             journal,
             journal_started: AtomicBool::new(true),
             ended: AtomicBool::new(false),
@@ -686,6 +690,13 @@ where
     #[cfg(test)]
     pub(crate) fn test_set_permission_allow_all_writes(&mut self, allow: bool) {
         self.permission_allow_all_writes = allow;
+    }
+
+    /// Replays tool dispatch from recorded decisions instead of evaluating policy.
+    ///
+    /// Only for sessions whose every tool returns recorded output: see [`DispatchPlayback`].
+    pub fn set_dispatch_playback(&mut self, playback: Arc<dyn DispatchPlayback>) {
+        self.dispatch_playback = Some(playback);
     }
 
     /// Enables or disables plan-mode system prompts for subsequent model calls.
@@ -1561,6 +1572,10 @@ Resume from the mid-sentence or mid-block point where the response was cut."
             mcp_context: Option<McpAuditContext>,
         }
         let mut approved: Vec<ApprovedSlot> = Vec::new();
+        let playback = self.dispatch_playback.clone();
+        if let Some(playback) = &playback {
+            playback.begin_batch(&tool_calls);
+        }
         let mut write_file_calls_this_message: u32 = 0;
 
         for (idx, call) in tool_calls.iter().enumerate() {
@@ -1748,6 +1763,59 @@ Complete and verify the current file(s), then continue in the next turn.";
                     },
                     success: false,
                     arguments: args.clone(),
+                    latency_ms: 0,
+                });
+                continue;
+            }
+
+            if let Some(playback) = &playback {
+                let mut denied_by: Option<String> = None;
+                for gate in playback.gates_for_call(&name, &args) {
+                    self.warn_emit_permission_gate(
+                        &gate.policy_id,
+                        &gate.decision,
+                        name.as_str(),
+                        &args,
+                        &gate.decision_path,
+                    );
+                    if !gate.is_allowed() {
+                        denied_by = Some(gate.policy_id);
+                        break;
+                    }
+                }
+                let Some(policy_id) = denied_by else {
+                    approved.push(ApprovedSlot {
+                        original_index: idx,
+                        id,
+                        name,
+                        arguments: args,
+                        tool_idx,
+                        mcp_context: None,
+                    });
+                    continue;
+                };
+                let msg = format!("recorded decision denied tool `{name}` ({policy_id})");
+                self.record_policy_denial();
+                self.apply_event(
+                    event_tx,
+                    AgentEvent::ToolCallCompleted {
+                        id: id.clone(),
+                        name: name.clone(),
+                        success: false,
+                        message: msg.clone(),
+                    },
+                    task,
+                )
+                .await?;
+                slots[idx] = Some(ToolCallResult {
+                    call_id: id,
+                    tool_name: name,
+                    output: ToolOutput::Error {
+                        code: akmon_tools::ToolErrorCode::PermissionDenied,
+                        message: msg,
+                    },
+                    success: false,
+                    arguments: args,
                     latency_ms: 0,
                 });
                 continue;
@@ -2212,6 +2280,10 @@ Complete and verify the current file(s), then continue in the next turn.";
             });
         }
 
+        if let Some(playback) = &playback {
+            approved.sort_by_cached_key(|a| playback.execution_rank(&a.name, &a.arguments));
+        }
+
         for a in &approved {
             if let Some(ctx) = &a.mcp_context {
                 self.mcp_call_context_by_id
@@ -2239,6 +2311,7 @@ Complete and verify the current file(s), then continue in the next turn.";
             let interactive_tools = question_answer_rx.is_some();
 
             let mut unordered: FuturesUnordered<_> = FuturesUnordered::new();
+            let mut collected: Vec<(usize, ToolCallResult)> = Vec::new();
             for a in approved {
                 let tool = Arc::clone(&self.tools[a.tool_idx]);
                 let args = a.arguments;
@@ -2256,9 +2329,12 @@ Complete and verify the current file(s), then continue in the next turn.";
                     let result = execute_single_tool_call(&pending, tool.as_ref(), &ctx).await;
                     (orig, result)
                 });
+                // Playback follows the recorded completion order, so nothing runs concurrently.
+                if playback.is_some() {
+                    collected.extend(unordered.next().await);
+                }
             }
 
-            let mut collected: Vec<(usize, ToolCallResult)> = Vec::new();
             while let Some(pair) = unordered.next().await {
                 collected.push(pair);
             }
@@ -2338,6 +2414,7 @@ Complete and verify the current file(s), then continue in the next turn.";
                 )
                 .await?;
                 if self.config.auto_commit
+                    && playback.is_none()
                     && self.sandbox.has_git_root
                     && tool_result.success
                     && let Some(ev) = akmon_tools::try_auto_commit_after_file_tool(

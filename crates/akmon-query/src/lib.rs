@@ -5,6 +5,7 @@
 mod akmon_md_gen;
 mod context;
 mod context_manager;
+mod dispatch_playback;
 mod error;
 mod journal;
 mod microcompact;
@@ -23,6 +24,7 @@ pub use context::{
     is_openai_native_chat_model, system_prompt_for_model,
 };
 pub use context_manager::{COMPACT_RESERVED_BUFFER, COMPACT_TRIGGER, ContextManager};
+pub use dispatch_playback::{DispatchPlayback, RecordedGate};
 pub use error::SessionError;
 pub use journal::{
     JournalHandle, default_journal_dir, journal_contains_session, journal_db_path,

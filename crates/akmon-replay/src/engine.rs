@@ -6,9 +6,9 @@ use akmon_core::{
     AgentConfig, AgentEvent, InteractivePolicyReply, PolicyEngine, PolicyEngineMode, Sandbox,
 };
 use akmon_journal::{
-    AttemptRecord, Event, EventKind, Hash, HashAlgorithm, ObjectStore, RedbObjectStore,
-    RedbSessionGraph, SessionGraph, digest_bytes, journal_db_path, open_journal_read_only,
-    referenced_object_hashes_for_kind, same_journal_dir,
+    AttemptRecord, Event, EventKind, Hash, HashAlgorithm, JournalDirOwner, ObjectStore,
+    RedbObjectStore, RedbSessionGraph, SessionGraph, digest_bytes, open_journal_read_only,
+    open_or_create_journal_store, referenced_object_hashes_for_kind, same_journal_dir,
 };
 use akmon_models::LlmProvider;
 use akmon_query::{AgentSession, JournalHandle};
@@ -17,6 +17,9 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::dispatch::{SourceDispatch, gated_tool_names};
+use crate::legacy_usage::accept_missing_usage;
+use crate::recorded_request::recorded_request_facts;
 use crate::{
     PlaybackProvider, PlaybackProviderConfig, PlaybackTool, PlaybackToolConfig, ReplayDivergence,
     ReplayDivergenceCollector, ReplayDivergenceKind, ReplayError, ReplayMode, ReplayReportV1,
@@ -997,8 +1000,19 @@ where
 
     /// Convenience entrypoint: replay run, mode comparison, and report assembly.
     pub async fn run_to_report(self) -> Result<ReplayReportV1, ReplayError> {
+        let store = Arc::clone(self.source.store());
         let output = self.drive_replay().await?;
-        let engine_divergences = compare(&output);
+        let comparable = ReplayRunOutput {
+            source_history: accept_missing_usage(
+                &output.source_history,
+                &output.replay_history,
+                store.as_ref(),
+            ),
+            replay_history: output.replay_history.clone(),
+            divergences: Vec::new(),
+            ..output
+        };
+        let engine_divergences = compare(&comparable);
         Ok(assemble_report(output, engine_divergences))
     }
 
@@ -1020,6 +1034,8 @@ where
         // the source id would collide with any earlier (or concurrent) replay of the same source.
         replay_config.session_id = Uuid::new_v4();
         let replay_session_id = replay_config.session_id;
+        // Replay only reads the source; recorded file changes must not be committed again.
+        replay_config.auto_commit = false;
 
         let replay_history = if self.config.persist {
             let journal_dir = self.config.persist_journal_dir.as_ref().ok_or(
@@ -1106,7 +1122,11 @@ where
         RS: ObjectStore + Send + Sync + 'static,
         RG: SessionGraph + Send + 'static,
     {
+        // Every decision comes from the recorded gates; the engine is never consulted, and denies
+        // if it ever were.
         let policy = Arc::new(PolicyEngine::new(PolicyEngineMode::DenyAll));
+        emit_session_start(&journal, &self.source_index.source_cwd, &replay_config)?;
+        let journal = JournalHandle::resumed(journal.store, journal.graph);
         let replay_graph = Arc::clone(&journal.graph);
         let mut session = AgentSession::new(
             replay_config,
@@ -1121,6 +1141,14 @@ where
         .map_err(|err| ReplayError::SessionRunFailed {
             reason: format!("create replay session: {err}"),
         })?;
+        if let Some(playback) = self.provider_playbacks.values().next().cloned() {
+            session.set_dispatch_playback(Arc::new(SourceDispatch::from_history(
+                self.source.history(),
+                Arc::clone(self.source.store()),
+                Box::new(move || playback.cursor()),
+                &self.divergences,
+            )));
+        }
         let (event_tx, mut event_rx): (mpsc::Sender<AgentEvent>, mpsc::Receiver<AgentEvent>) =
             mpsc::channel(32);
         let event_drain = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
@@ -1213,30 +1241,40 @@ impl Drop for EphemeralJournalDir {
     }
 }
 
+/// Starts the replay session with the working directory the source recorded, so that replaying from
+/// another directory changes nothing.
+fn emit_session_start<RS: ObjectStore, RG: SessionGraph>(
+    journal: &JournalHandle<RS, RG>,
+    source_cwd: &Path,
+    config: &AgentConfig,
+) -> Result<(), ReplayError> {
+    let failed = |err: String| ReplayError::SessionRunFailed {
+        reason: format!("start replay session: {err}"),
+    };
+    let mut config_bytes = Vec::new();
+    ciborium::ser::into_writer(config, &mut config_bytes).map_err(|e| failed(e.to_string()))?;
+    let put = |bytes: &[u8]| journal.store.put(bytes).map_err(|e| failed(e.to_string()));
+    let kind = EventKind::SessionStart {
+        cwd_hash: put(source_cwd.to_string_lossy().as_bytes())?,
+        config_hash: put(&config_bytes)?,
+    };
+    let mut graph = journal.graph.lock().unwrap_or_else(|p| p.into_inner());
+    graph
+        .append(kind)
+        .map(|_| ())
+        .map_err(|e| failed(e.to_string()))
+}
+
 fn open_persist_journal_handle(
     journal_dir: &Path,
     session_id: Uuid,
 ) -> Result<JournalHandle<RedbObjectStore, RedbSessionGraph>, ReplayError> {
-    std::fs::create_dir_all(journal_dir).map_err(|err| ReplayError::PersistJournalNotWritable {
-        path: journal_dir.to_path_buf(),
-        reason: err.to_string(),
-    })?;
-    let db_path = journal_db_path(journal_dir);
-    let store = if db_path.is_file() {
-        RedbObjectStore::open(db_path.as_path()).map_err(|err| {
-            ReplayError::PersistJournalNotWritable {
+    let store =
+        open_or_create_journal_store(journal_dir, HashAlgorithm::Sha256, JournalDirOwner::User)
+            .map_err(|err| ReplayError::PersistJournalNotWritable {
                 path: journal_dir.to_path_buf(),
                 reason: err.to_string(),
-            }
-        })?
-    } else {
-        RedbObjectStore::create(db_path.as_path(), HashAlgorithm::Sha256).map_err(|err| {
-            ReplayError::PersistJournalNotWritable {
-                path: journal_dir.to_path_buf(),
-                reason: err.to_string(),
-            }
-        })?
-    };
+            })?;
     let store = Arc::new(store);
     let graph = RedbSessionGraph::open_new(Arc::clone(&store), session_id).map_err(|err| {
         ReplayError::PersistJournalNotWritable {
@@ -1319,6 +1357,11 @@ fn build_playback_maps<S: ObjectStore + Send + Sync + 'static>(
         reason: "SessionStart with cwd_hash is required".to_owned(),
     })?;
 
+    // A tool whose every call was denied has gates but no `ToolCall` event.
+    let executed_tools = tool_ids.clone();
+    tool_ids.extend(gated_tool_names(history, store.as_ref()));
+    let mut facts = recorded_request_facts(history, store.as_ref(), &tool_ids);
+
     let mut provider_playbacks = HashMap::new();
     for provider_id in &provider_ids {
         let provider = PlaybackProvider::from_history(
@@ -1328,7 +1371,7 @@ fn build_playback_maps<S: ObjectStore + Send + Sync + 'static>(
                 mode,
                 provider_id: provider_id.clone(),
                 provider_name: provider_id.clone(),
-                model_id: provider_id.clone(),
+                model_id: facts.model.clone().unwrap_or_else(|| provider_id.clone()),
                 context_window_tokens: 200_000,
             },
             Arc::clone(&divergences),
@@ -1344,22 +1387,27 @@ fn build_playback_maps<S: ObjectStore + Send + Sync + 'static>(
 
     let mut tool_playbacks = HashMap::new();
     for tool_id in &tool_ids {
-        let tool = PlaybackTool::from_history(
-            history,
-            Arc::clone(&store),
-            PlaybackToolConfig {
-                mode,
-                tool_id: tool_id.clone(),
-                description: format!("replay playback tool for {tool_id}"),
-            },
-            Arc::clone(&divergences),
-        )
-        .map_err(|err| match err {
-            ReplayError::NoMatchingCalls(_) => ReplayError::MissingToolForReplay {
-                tool_id: tool_id.clone(),
-            },
-            other => other,
-        })?;
+        let config = PlaybackToolConfig {
+            mode,
+            tool_id: tool_id.clone(),
+            description: format!("replay playback tool for {tool_id}"),
+        };
+        let (store, divergences) = (Arc::clone(&store), Arc::clone(&divergences));
+        let mut tool = if executed_tools.contains(tool_id) {
+            PlaybackTool::from_history(history, store, config, divergences).map_err(
+                |err| match err {
+                    ReplayError::NoMatchingCalls(_) => ReplayError::MissingToolForReplay {
+                        tool_id: tool_id.clone(),
+                    },
+                    other => other,
+                },
+            )?
+        } else {
+            PlaybackTool::never_executed(store, config, divergences)
+        };
+        if let Some(schema) = facts.schemas.remove(tool_id) {
+            tool = tool.with_parameters_schema(schema);
+        }
         tool_playbacks.insert(tool_id.clone(), Arc::new(tool));
     }
 

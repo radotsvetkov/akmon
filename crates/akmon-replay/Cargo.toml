@@ -28,4 +28,5 @@ uuid.workspace = true
 [dev-dependencies]
 akmon-journal = { path = "../akmon-journal", features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+mockito = "1"
 tempfile = "3"

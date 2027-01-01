@@ -45,6 +45,7 @@ pub struct PlaybackTool<S: ObjectStore> {
     divergences: ReplayDivergenceCollector,
     state: Mutex<ToolState>,
     config: PlaybackToolConfig,
+    parameters_schema: serde_json::Value,
 }
 
 impl<S: ObjectStore> PlaybackTool<S> {
@@ -86,13 +87,41 @@ impl<S: ObjectStore> PlaybackTool<S> {
         if calls.is_empty() {
             return Err(ReplayError::NoMatchingCalls(config.tool_id.clone()));
         }
-        Ok(Self {
+        Ok(Self::new(calls, store, config, divergences))
+    }
+
+    /// Playback state for a tool the source requested but never ran (every call was denied).
+    /// Executing it records a [`ReplayDivergenceKind::ToolCallUnexpected`] divergence.
+    pub(crate) fn never_executed(
+        store: Arc<S>,
+        config: PlaybackToolConfig,
+        divergences: ReplayDivergenceCollector,
+    ) -> Self {
+        Self::new(Vec::new(), store, config, divergences)
+    }
+
+    fn new(
+        calls: Vec<RecordedToolCall>,
+        store: Arc<S>,
+        config: PlaybackToolConfig,
+        divergences: ReplayDivergenceCollector,
+    ) -> Self {
+        Self {
             calls,
             store,
             divergences,
             state: Mutex::new(ToolState { cursor: 0 }),
             config,
-        })
+            parameters_schema: serde_json::Value::Object(serde_json::Map::new()),
+        }
+    }
+
+    /// Validates arguments against the schema the source session offered to the model, so that
+    /// calls it rejected as invalid are rejected again. The default accepts anything.
+    #[must_use]
+    pub fn with_parameters_schema(mut self, schema: serde_json::Value) -> Self {
+        self.parameters_schema = schema;
+        self
     }
 
     /// Current tool-call cursor index.
@@ -119,6 +148,10 @@ impl<S: ObjectStore + 'static> Tool for PlaybackTool<S> {
 
     fn required_permissions(&self) -> &[Permission] {
         &[]
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        self.parameters_schema.clone()
     }
 
     fn mcp_policy_context(&self) -> Option<McpPolicyContext> {
@@ -191,7 +224,11 @@ fn ensure_present<S: ObjectStore>(store: &S, hash: &Hash) -> Result<(), ReplayEr
     }
 }
 
-fn input_hash<S: ObjectStore>(store: &S, args: &serde_json::Value) -> Result<Hash, String> {
+/// Journal hash of tool call arguments, computed the way the recorder does.
+pub(crate) fn input_hash<S: ObjectStore>(
+    store: &S,
+    args: &serde_json::Value,
+) -> Result<Hash, String> {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(args, &mut bytes)
         .map_err(|err| format!("replay tool input encode failed: {err}"))?;

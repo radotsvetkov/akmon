@@ -3,15 +3,13 @@ use std::sync::{Arc, Mutex};
 use akmon_journal::{AttemptRecord, AttemptStatus, Event, EventKind, Hash, ObjectStore};
 use akmon_models::{
     AttemptObserver, CompletionConfig, CompletionStream, LlmProvider, Message, ModelError,
-    ModelToolCall, StopReason, StreamEvent,
+    StopReason, StreamEvent,
+    stream_record::{ResponseRecord, StreamChunkRecord},
 };
 use async_trait::async_trait;
 use futures::stream;
 #[cfg(test)]
-use serde::Serializer;
-#[cfg(test)]
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::{
     ReplayDivergence, ReplayDivergenceCollector, ReplayDivergenceKind, ReplayError, ReplayMode,
@@ -101,25 +99,6 @@ impl Serialize for ConfigPayload<'_> {
         s.serialize_field("fallback_model", &config.fallback_model)?;
         s.end()
     }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct RecordedResponse {
-    text: String,
-    tool_calls: Vec<ModelToolCall>,
-    stop_reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct RecordedStreamChunk {
-    kind: String,
-    provider: Option<String>,
-    model: Option<String>,
-    message: Option<String>,
-    text: Option<String>,
-    stop_reason: Option<String>,
-    tool_calls: Option<Vec<ModelToolCall>>,
-    usage: Option<akmon_models::UsageReport>,
 }
 
 impl<S: ObjectStore> PlaybackProvider<S> {
@@ -318,9 +297,9 @@ fn request_hash<S: ObjectStore>(
 fn read_response<S: ObjectStore>(
     store: &S,
     attempt: &AttemptRecord,
-) -> Result<RecordedResponse, ModelError> {
+) -> Result<ResponseRecord, ModelError> {
     let Some(hash) = attempt.response_hash.as_ref() else {
-        return Ok(RecordedResponse {
+        return Ok(ResponseRecord {
             text: String::new(),
             tool_calls: Vec::new(),
             stop_reason: Some("end_turn".to_owned()),
@@ -339,14 +318,6 @@ fn read_response<S: ObjectStore>(
     ciborium::de::from_reader(bytes.as_ref()).map_err(|err| ModelError::BackendUnavailable {
         message: format!("replay response decode failed: {err}"),
     })
-}
-
-fn parse_stop_reason(value: Option<&str>) -> StopReason {
-    match value {
-        Some("max_tokens") => StopReason::MaxTokens,
-        Some("tool_use") => StopReason::ToolUse,
-        _ => StopReason::EndTurn,
-    }
 }
 
 fn replay_stream_for_attempt<S: ObjectStore>(
@@ -384,11 +355,11 @@ fn replay_stream_for_attempt<S: ObjectStore>(
                     message: format!("replay stream chunk missing: {}", chunk_hash.to_hex()),
                 });
             };
-            let chunk: RecordedStreamChunk = ciborium::de::from_reader(chunk_bytes.as_ref())
+            let chunk: StreamChunkRecord = ciborium::de::from_reader(chunk_bytes.as_ref())
                 .map_err(|err| ModelError::BackendUnavailable {
                     message: format!("replay stream chunk decode failed: {err}"),
                 })?;
-            out.push(Ok(stream_event_from_chunk(chunk)));
+            out.push(Ok(chunk.into_stream_event()));
         }
         return Ok(out);
     }
@@ -400,123 +371,11 @@ fn replay_stream_for_attempt<S: ObjectStore>(
             }));
         }
         out.push(Ok(StreamEvent::Done {
-            stop_reason: parse_stop_reason(response.stop_reason.as_deref()),
+            stop_reason: StopReason::from_record_label(response.stop_reason.as_deref()),
             tool_calls: response.tool_calls,
         }));
     }
     Ok(out)
-}
-
-fn stream_event_from_chunk(chunk: RecordedStreamChunk) -> StreamEvent {
-    match chunk.kind.as_str() {
-        "provider_ready" => StreamEvent::ProviderReady {
-            provider: chunk.provider.unwrap_or_default(),
-            model: chunk.model.unwrap_or_default(),
-        },
-        "status_hint" => StreamEvent::StatusHint {
-            message: chunk.message.unwrap_or_default(),
-        },
-        "text_delta" => StreamEvent::TextDelta {
-            text: chunk.text.unwrap_or_default(),
-        },
-        "done" => StreamEvent::Done {
-            stop_reason: parse_stop_reason(chunk.stop_reason.as_deref()),
-            tool_calls: chunk.tool_calls.unwrap_or_default(),
-        },
-        "usage_report" => {
-            StreamEvent::UsageReport(chunk.usage.unwrap_or(akmon_models::UsageReport {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_creation_tokens: 0,
-                cache_read_tokens: 0,
-            }))
-        }
-        "error" => StreamEvent::Error {
-            error: ModelError::StreamInterrupted {
-                message: chunk
-                    .message
-                    .unwrap_or_else(|| "replayed stream error".to_owned()),
-            },
-        },
-        _ => StreamEvent::Error {
-            error: ModelError::StreamInterrupted {
-                message: format!("unknown replay stream chunk kind: {}", chunk.kind),
-            },
-        },
-    }
-}
-
-#[cfg(test)]
-fn stream_chunk_from_event(event: &StreamEvent) -> RecordedStreamChunk {
-    match event {
-        StreamEvent::ProviderReady { provider, model } => RecordedStreamChunk {
-            kind: "provider_ready".to_owned(),
-            provider: Some(provider.clone()),
-            model: Some(model.clone()),
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-        StreamEvent::StatusHint { message } => RecordedStreamChunk {
-            kind: "status_hint".to_owned(),
-            provider: None,
-            model: None,
-            message: Some(message.clone()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-        StreamEvent::TextDelta { text } => RecordedStreamChunk {
-            kind: "text_delta".to_owned(),
-            provider: None,
-            model: None,
-            message: None,
-            text: Some(text.clone()),
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-        StreamEvent::Done {
-            stop_reason,
-            tool_calls,
-        } => RecordedStreamChunk {
-            kind: "done".to_owned(),
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: Some(match stop_reason {
-                StopReason::EndTurn => "end_turn".to_owned(),
-                StopReason::MaxTokens => "max_tokens".to_owned(),
-                StopReason::ToolUse => "tool_use".to_owned(),
-            }),
-            tool_calls: Some(tool_calls.clone()),
-            usage: None,
-        },
-        StreamEvent::UsageReport(usage) => RecordedStreamChunk {
-            kind: "usage_report".to_owned(),
-            provider: None,
-            model: None,
-            message: None,
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: Some(usage.clone()),
-        },
-        StreamEvent::Error { error } => RecordedStreamChunk {
-            kind: "error".to_owned(),
-            provider: None,
-            model: None,
-            message: Some(error.to_string()),
-            text: None,
-            stop_reason: None,
-            tool_calls: None,
-            usage: None,
-        },
-    }
 }
 
 fn record_divergence(collector: &ReplayDivergenceCollector, divergence: ReplayDivergence) {
@@ -568,7 +427,7 @@ mod tests {
     }
 
     fn response_hash<S: ObjectStore>(store: &S, text: &str) -> Hash {
-        let response = RecordedResponse {
+        let response = ResponseRecord {
             text: text.to_owned(),
             tool_calls: Vec::new(),
             stop_reason: Some("end_turn".to_owned()),
@@ -581,7 +440,7 @@ mod tests {
     fn stream_hash_for_events<S: ObjectStore>(store: &S, events: &[StreamEvent]) -> Hash {
         let mut chunk_hashes = Vec::new();
         for event in events {
-            let chunk = stream_chunk_from_event(event);
+            let chunk = StreamChunkRecord::from(event);
             let mut bytes = Vec::new();
             ciborium::ser::into_writer(&chunk, &mut bytes).expect("encode chunk");
             let hash = store.put(&bytes).expect("put chunk");
