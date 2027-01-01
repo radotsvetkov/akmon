@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use akmon_core::{
     AgentConfig, AgentError, AgentEvent, AgentState, AuditEvent, InteractivePolicyReply,
-    Permission, PolicyEngineError, PolicyEngineMode, PolicyVerdict, ReplayHashInputs,
-    ReplayMetadata, RunReliabilityMetrics, Sandbox, ToolOutcomeKind, build_replay_metadata,
-    check_iteration_limit, estimate_cost_usd_with_rows, validate_transition,
+    Permission, PolicyDecision, PolicyEngine, PolicyEngineError, PolicyEngineMode, PolicyVerdict,
+    ReplayHashInputs, ReplayMetadata, RunReliabilityMetrics, Sandbox, ToolOutcomeKind,
+    build_replay_metadata, check_iteration_limit, estimate_cost_usd_with_rows, validate_transition,
 };
 use akmon_journal::{ObjectStore, RedbObjectStore, RedbSessionGraph, SessionGraph};
 use akmon_models::{
@@ -1853,6 +1853,41 @@ Complete and verify the current file(s), then continue in the next turn.";
                 continue;
             }
 
+            if mcp_policy_context.is_none()
+                && name != "mcp_tool"
+                && let Some(decision) = evaluate_tool_name_gate(
+                    &self.policy,
+                    session_id.as_str(),
+                    name.as_str(),
+                    &perms,
+                    self.sandbox.primary_root(),
+                )
+            {
+                self.audit_log.push(decision.audit.clone());
+                self.warn_emit_permission_gate(
+                    "tool:name",
+                    if decision.allowed {
+                        "allowed"
+                    } else {
+                        "denied"
+                    },
+                    name.as_str(),
+                    &args,
+                    "evaluate_tool_name_gate (tool-name policy, once per call)",
+                );
+                if !decision.allowed {
+                    policy_denial_message = Some(format!(
+                        "policy denied for tool `{name}`: {}",
+                        decision.reason
+                    ));
+                }
+            }
+            let perms = if policy_denial_message.is_some() {
+                Vec::new()
+            } else {
+                perms
+            };
+
             for perm in perms {
                 if self.permission_allow_all_writes && matches!(perm, Permission::WriteFile { .. })
                 {
@@ -3245,6 +3280,95 @@ fn canonical_policy_subject(raw: &Path, canonical_root: &Path) -> Option<PathBuf
     Some(akmon_core::policy_subject_path(&full, canonical_root))
 }
 
+/// Tools that touch nothing outside the conversation, so an empty permission list is accurate.
+/// Any other tool without declared permissions is denied where policy is fail-closed.
+const SIDE_EFFECT_FREE_TOOLS: &[&str] = &["ask_followup"];
+
+/// Tool-name policy for one non-MCP call, evaluated before its permissions.
+///
+/// Only the fail-closed modes ([`PolicyEngineMode::DenyAll`] and [`PolicyEngineMode::Configured`])
+/// decide here: a `[tools]` rule that denies the name ends the call, and a tool that declares no
+/// permission is denied unless it is in [`SIDE_EFFECT_FREE_TOOLS`], because the per-permission
+/// checks would otherwise never run for it. Returns `None` when the permissions decide.
+fn evaluate_tool_name_gate(
+    policy: &PolicyEngine,
+    session_id: &str,
+    name: &str,
+    perms: &[Permission],
+    sandbox_root: &Path,
+) -> Option<PolicyDecision> {
+    let denied_by_name = match policy.mode() {
+        PolicyEngineMode::Configured(cfg)
+            if !(cfg.tools.allow.is_empty() && cfg.tools.deny.is_empty()) =>
+        {
+            let (verdict, reason) = cfg.evaluate_tool_name(name);
+            matches!(verdict, PolicyVerdict::Deny).then_some(reason)
+        }
+        PolicyEngineMode::Configured(_) | PolicyEngineMode::DenyAll => None,
+        PolicyEngineMode::Interactive
+        | PolicyEngineMode::AutoApproveReads { .. }
+        | PolicyEngineMode::AutoApproveReadsAndFetch { .. } => return None,
+    };
+    let (allowed, reason) = match denied_by_name {
+        Some(reason) => (
+            false,
+            format!("denied: tool `{name}` blocked before permission check ({reason})"),
+        ),
+        None if !perms.is_empty() => return None,
+        None if SIDE_EFFECT_FREE_TOOLS.contains(&name) => {
+            (true, format!("allowed: tool `{name}` has no side effects"))
+        }
+        None => (
+            false,
+            format!("denied: tool `{name}` declares no permission for policy to evaluate"),
+        ),
+    };
+    // The audit record needs a permission; without a declared one it names the tool call itself.
+    let permission = perms
+        .first()
+        .cloned()
+        .unwrap_or_else(|| Permission::ExecuteCommand {
+            command: format!("tool://{name}"),
+            cwd: sandbox_root.to_path_buf(),
+        });
+    let audit = AuditEvent::PolicyEvaluation {
+        session_id: session_id.to_string(),
+        timestamp: Utc::now(),
+        permission,
+        verdict: if allowed {
+            PolicyVerdict::Allow
+        } else {
+            PolicyVerdict::Deny
+        },
+        reason: reason.clone(),
+        mcp_server: None,
+        mcp_tool: None,
+        decision_reason: Some(reason.clone()),
+    };
+    Some(PolicyDecision {
+        allowed,
+        reason,
+        audit,
+    })
+}
+
+/// File a `memory_write` call writes, mirroring how [`akmon_tools::MemoryWriteTool`] names it.
+fn memory_write_target(args: &Value, sandbox_root: &Path) -> PathBuf {
+    let field = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+    let slug: String = field("title")
+        .to_lowercase()
+        .replace(' ', "_")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_')
+        .take(40)
+        .collect();
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".akmon/memory")
+        .join(akmon_tools::project_hash_for_root(sandbox_root))
+        .join(format!("{}__{slug}.md", field("type")))
+}
+
 fn raw_concrete_permissions(
     tool: &dyn Tool,
     name: &str,
@@ -3338,6 +3462,9 @@ fn raw_concrete_permissions(
             }
         }
         "git" => git_concrete_permissions(args),
+        "memory_write" => vec![Permission::WriteFile {
+            path: memory_write_target(args, sandbox_root),
+        }],
         _ => tool.required_permissions().to_vec(),
     }
 }

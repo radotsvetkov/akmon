@@ -112,7 +112,9 @@ async fn write_source_session(
             session_id,
             ..AgentConfig::default()
         },
-        Arc::new(PolicyEngine::new(PolicyEngineMode::DenyAll)),
+        Arc::new(PolicyEngine::new(PolicyEngineMode::AutoApproveReads {
+            confirm_writes: true,
+        })),
         Arc::new(SequenceMockProvider::new(sequences)),
         vec![Box::new(IntegrationSearchTool)],
         Arc::new(Sandbox::new(dir)),
