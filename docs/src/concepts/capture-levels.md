@@ -55,7 +55,7 @@ These appear as warnings on import and seal, in `known_omissions` in the JSON ou
 
 - `akmon otel import` prints the level and the slot count, for example `capture level: full (4/4 content slots captured)`.
 - `akmon seal` prints the level and the known omissions. In its JSON output they are `capture_level` and `known_omissions`.
-- `agef-verify` and `akmon bundle verify` show both in human and Markdown output. In JSON, read `capture_origin` (`native`, `otel_import` or `unknown`) and `capture.level`. Sessions from the reference agent have no `capture` object; `capture_origin` is then `native`, and the recording is full.
+- `agef-verify` and `akmon bundle verify` show both in human and Markdown output. In JSON, read `capture_origin` (`native`, `otel_import` or `unknown`) and `capture.level`. Sessions from the reference agent have no `capture` object in JSON; the text output says `FULL (native Akmon capture)`, `capture_origin` is then `native`, and the recording is full.
 
 ## Requiring a level
 
@@ -69,7 +69,7 @@ Decide up front which kinds of evidence need full content, and gate on it.
 
 ## Full capture is not replay
 
-Replay (`akmon replay`) needs every provider response and tool output as recorded by Akmon itself, so it works for sessions from the bundled reference agent. An imported trace, even at `full`, is a record and not an execution. Replay refuses it.
+Replay (`akmon replay`) needs every provider response and tool output as recorded by Akmon itself, so it works for sessions from the bundled reference agent, in the journal where they were recorded. A session imported from a bundle does not replay, because bundles do not carry the raw model stream. It still passes `--require-capture full`. An imported trace, even at `full`, is a record and not an execution. Replay refuses it.
 
 ## See also
 

@@ -167,7 +167,7 @@ Without `--require-signature`, a pass means **integrity only**. Anyone can build
 | `akmon bundle verify` | The same checks as `agef-verify`. Output as `human`, `json` or `markdown`. |
 | `akmon bundle prove-openssl` | Write the files for a check with stock `openssl`. |
 | `akmon redact <session-id> --object <hash> --reason "…" --output r.akmon` | Write a copy with chosen objects removed. It still verifies, and the report lists what was removed. Sign and timestamp the copy again. The journal and the original bundle still hold the data. |
-| `akmon inspect`, `diff`, `replay` | Read a session, compare two, or play back a session from the bundled agent. Imported traces cannot be replayed. |
+| `akmon inspect`, `diff`, `replay` | Read a session, compare two, or play back a session from the bundled agent. Imported traces and imported bundles cannot be replayed, so keep the journal if you need replay. |
 
 Exit codes: `0` passed, `1` verification failed or refused, `2` usage or bad input, `3` I/O or environment, `4` no usable timestamp from the TSA. After a `4`, `akmon seal` has still written the signed bundle, and `akmon bundle timestamp` has changed nothing.
 

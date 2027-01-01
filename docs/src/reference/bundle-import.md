@@ -76,6 +76,10 @@ akmon bundle import /path/to/audit.akmon --verify-only --format json | jq '.pass
 
 Expected result: `true` for valid bundle, otherwise `false` with violations and exit `1`.
 
+## What you can do with an imported session
+
+You can verify, inspect, compare, redact and export it again. **You cannot replay it**, even if it is a full recording from the bundled agent. Bundles do not carry the raw model stream that [`akmon replay`](./replay.md#keep-the-journal-if-you-want-to-replay-later) needs. Replay works only in the journal where the session was recorded.
+
 ## Validation checks (AGEF alignment)
 
 Import validation aligns with AGEF structural/integrity requirements, including:
@@ -96,6 +100,7 @@ Import validation aligns with AGEF structural/integrity requirements, including:
 - An imported session can be verified, inspected and sealed, but not replayed: a bundle does not carry the raw stream chunks. Run `akmon replay` on the journal that recorded the session.
 - If import exits `2` for collision, rerun with `--rename-to <NEW_UUID>`.
 - If verify-only exits `1`, inspect JSON `violations` categories.
+- If `akmon replay` fails on an imported session, use the original journal.
 - If import exits `3`, check bundle path, journal permissions, and disk availability.
 
 ## See also

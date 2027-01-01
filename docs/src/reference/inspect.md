@@ -52,13 +52,13 @@ Select output format:
 
 ### `--verbose` (optional)
 
-Expands human output from summary to full detail: full hashes, parent hashes, `emitted_at`, and full provider attempt records. Has no effect on JSON output (JSON always includes full detail).
+Expands human output from summary to full detail: full hashes, parent hashes, `emitted_at`, and full provider attempt records, including request and response hashes. Has no effect on JSON output (JSON always includes full detail).
 
 Use it to get the hashes that `akmon redact --object` needs.
 
 ### `--resolve` (optional)
 
-Resolves referenced object hashes from local object storage and includes content-aware renderings (UTF-8 text or binary metadata). Without `--resolve`, inspect shows hash references only.
+Resolves referenced object hashes from local object storage and includes content-aware renderings (UTF-8 text or binary metadata). Human output does not show the content of model requests and responses. Use `--format json` for those. Without `--resolve`, inspect shows hash references only.
 
 ### `--binary <meta|hex|base64>` (optional, default: `meta`)
 

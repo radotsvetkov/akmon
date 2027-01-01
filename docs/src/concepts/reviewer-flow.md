@@ -84,7 +84,7 @@ akmon verify "${SESSION_ID}"
 akmon replay "${SESSION_ID}" --format json | tee replay.json
 ```
 
-Replay applies to sessions from the bundled reference agent. OpenTelemetry imports are refused for replay at any capture level, because an imported trace is an evidence record, not an execution.
+Replay applies to sessions from the bundled reference agent, in the journal where they were recorded. It does not work on a session you received as a bundle and imported, because bundles do not carry the raw model stream. Skip this step then. OpenTelemetry imports are refused for replay at any capture level, because an imported trace is an evidence record, not an execution.
 
 ### 6. Seal, and (if needed) redact for archive or external review
 
@@ -112,7 +112,7 @@ A handoff is review-ready when:
 - the capture level matches what the use case requires (`--require-capture full` where mandated),
 - the known omissions and redacted objects in the report are understood and accepted,
 - for zero-trust handoff, `openssl pkeyutl -verify ...` prints `Signature Verified Successfully`,
-- for full-capture sessions, replay is pass or divergences are explicitly accepted,
+- for reference-agent sessions whose original journal you have, replay is pass or divergences are explicitly accepted,
 - any redacted bundle still passes `akmon bundle verify` before it leaves your control.
 
 ## Troubleshooting

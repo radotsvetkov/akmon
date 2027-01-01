@@ -29,7 +29,7 @@ The record says how much was captured. `full` means every recorded call has its 
 
 | Source | Capture level | Replay | `--require-capture full` |
 | --- | --- | --- | --- |
-| Akmon's own reference agent | `full` | Replays deterministically | Passes |
+| Akmon's own reference agent | `full` | Replays deterministically in its original journal, not from an imported bundle | Passes |
 | OpenTelemetry import with all message content | `full` | Refused (imports are evidence records, not executions) | Passes |
 | OpenTelemetry import with some content | `partial` | Refused | Fails |
 | OpenTelemetry import, metadata only | `structural` | Refused | Fails |

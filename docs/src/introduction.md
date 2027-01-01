@@ -33,7 +33,7 @@ Akmon turns a session into evidence that survives that test:
 Akmon is producer-agnostic.
 
 - **Any agent, through OpenTelemetry.** If your agent emits OpenTelemetry GenAI traces, export one as OTLP/JSON and run `akmon seal trace.json`. See [Seal an OpenTelemetry trace](./guides/seal-otel-trace.md).
-- **The bundled reference agent.** Akmon ships a coding agent that records sessions at full capture. Its sessions can also be replayed from the record with `akmon replay`; imported traces cannot. See [Bundled reference agent](./usage/interactive.md).
+- **The bundled reference agent.** Akmon ships a coding agent that records sessions at full capture. Its sessions can also be replayed with `akmon replay` in the journal where they were recorded; imported traces and imported bundles cannot. See [Bundled reference agent](./usage/interactive.md).
 
 ## What a verified bundle proves, and what it does not
 

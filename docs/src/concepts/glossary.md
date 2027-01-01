@@ -41,7 +41,7 @@ Readers who want consistent terminology across Akmon tutorials, references, and 
 - **Artifact**: an output file produced by a run (for example evidence JSON, audit JSONL, or a `.akmon` bundle).
 - **Evidence artifact**: the bundled agent's legacy `evidence.v1` JSON run summary. Not signed; the signed evidence is the sealed `.akmon` bundle.
 - **Verify**: an integrity check. `akmon verify` validates the on-disk journal hash chain and session invariants; `akmon bundle verify` and `agef-verify` validate a portable bundle, optionally its signature, operator attestation, capture level and timestamp.
-- **Replay**: running a recorded session's loop again from its recorded model responses, tool results and permission decisions, and comparing the outcome (`akmon replay`). No model is called and no tool runs. Only sessions from the bundled reference agent replay; OpenTelemetry imports are refused at any capture level.
+- **Replay**: running a recorded session's loop again from its recorded model responses, tool results and permission decisions, and comparing the outcome (`akmon replay`). No model is called and no tool runs. Only sessions from the bundled reference agent replay, and only in the journal where they were recorded, not after import from a bundle; OpenTelemetry imports are refused at any capture level.
 - **Policy**: an allow and deny control layer over tool, file, network, and shell actions, including profile and pack merging.
 - **Capability**: an action class available to the runtime and model through registered tools and commands.
 - **Audit log**: a JSONL chain capturing auditable events for a session (`.akmon/audit/<session-id>.jsonl`).

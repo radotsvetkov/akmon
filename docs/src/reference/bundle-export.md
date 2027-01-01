@@ -72,6 +72,8 @@ An `.akmon` bundle is a `tar.zst` archive containing:
 - `events.bin`
 - `objects/<hex>`
 
+The bundle holds the full text of every recorded request, response, tool input and tool output. It does not hold the raw pieces in which a model response arrived. `akmon replay` needs those, so **keep the original journal if you may want to replay the session later.**
+
 ## Troubleshooting
 
 - If export fails with output-exists error, choose a new `--output` path.
@@ -83,6 +85,7 @@ An `.akmon` bundle is a `tar.zst` archive containing:
 
 - [akmon seal](./seal.md)
 - `akmon bundle import`: [./bundle-import.md](./bundle-import.md)
+- [akmon replay](./replay.md)
 - `akmon verify`: [./verify.md](./verify.md)
 - `akmon inspect`: [./inspect.md](./inspect.md)
 - [AGEF specification](https://github.com/radotsvetkov/agef)

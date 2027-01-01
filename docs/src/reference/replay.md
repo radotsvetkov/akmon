@@ -22,6 +22,14 @@ Replay then compares the events. A divergence means that this version of the age
 
 Journals from 3.0.0 and earlier, which lack token counts in the recorded stream, still replay.
 
+## Keep the journal if you want to replay later
+
+**A session imported from a sealed bundle cannot be replayed.** Replay feeds the agent the raw pieces of each model response as they arrived. Those pieces are in the original journal, and bundles do not carry them. `akmon replay` on an imported copy exits `3`.
+
+Nothing else is affected. The bundle holds the assembled responses, the tool inputs and the tool outputs, and it passes `--require-capture full`. You can still verify, inspect, compare and redact the imported session.
+
+So if you archive bundles and may want to replay a session one day, keep a copy of its journal directory too. Copy it while no `akmon` process is using it.
+
 ## What you will have at the end
 
 - A replay pass/fail report (`default` or `strict` mode).
@@ -30,7 +38,7 @@ Journals from 3.0.0 and earlier, which lack token counts in the recorded stream,
 ## Prerequisites
 
 - Source session UUID.
-- Journal access to source session.
+- **The journal in which the agent recorded the session.** A copy imported from a bundle does not replay (see below).
 
 ## Steps
 
@@ -127,6 +135,7 @@ $ akmon replay 550e8400-e29b-41d4-a716-446655440000 --journal /custom/journal
 
 - If `--persist` fails, ensure `--persist-to` is provided and writable.
 - If replay cannot load source data, validate `--journal` path and source session UUID.
+- If replay exits `3` on a session that came from `akmon bundle import`, replay it in the original journal instead. This is not a model or network fault.
 - If replay fails with divergences, inspect JSON `divergences` for event-level mismatch details.
 - For integrity-first workflow, run `akmon verify <session-id>` before replay.
 

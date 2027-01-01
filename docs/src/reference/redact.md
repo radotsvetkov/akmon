@@ -33,7 +33,31 @@ akmon redact <session-id> \
   [--format <human|json>]
 ```
 
-1. Create sanitized derivative bundle:
+1. Find the objects that hold the text. **The same text is often stored in more than one object.** A user's question, for example, is in the user turn, in the request of every later model call, and perhaps in a tool input. Export the session, unpack it and search. Each file name in `objects` is the full hash that `--object` needs:
+
+```bash
+akmon bundle export <session-id> --output original.akmon
+mkdir original
+zstd -dc original.akmon | tar -xf - -C original
+(cd original/objects && grep -rlF "text to remove" . | sed 's|^\./||')
+```
+
+This also searches objects that `akmon inspect` shows as binary. Text inside JSON can be escaped (quotes, line breaks), so search for short, plain pieces of it. Delete `original` and `original.akmon` when you are done, because they hold the sensitive text.
+
+To see which event and field an object belongs to, ask `inspect` for JSON. This lists the readable objects that contain the text:
+
+```bash
+akmon inspect <session-id> --resolve --format json | jq -r --arg text "text to remove" '
+  .events[] | .sequence as $n | .kind | .. | objects | . as $o
+  | to_entries[]
+  | select((.key | endswith("_text")) and (.value | type == "string" and contains($text)))
+  | (.key | rtrimstr("_text")) as $field
+  | "\($o[$field + "_hash"])  event \($n)  \($field)"'
+```
+
+The default text output of `inspect` shortens hashes to 8 characters, and `--object` does not accept those. It also leaves out model requests and responses.
+
+2. Create sanitized derivative bundle:
 
 ```bash
 akmon redact <session-id> \
@@ -42,17 +66,15 @@ akmon redact <session-id> \
   --reason "PII removal"
 ```
 
-2. For multiple objects, repeat `--object`. **The same text is often stored in more than one object.** A user's question, for example, is in the user turn, in the request of every later model call, and perhaps in a tool input. Redact each of them.
+Repeat `--object` for every hash you found in step 1.
 
 3. Check that the text is really gone:
 
 ```bash
 mkdir check
 zstd -dc sanitized.akmon | tar -xf - -C check
-grep -rl "text that must not be there" check && echo "STILL PRESENT"
+grep -rlF "text that must not be there" check && echo "STILL PRESENT"
 ```
-
-Text inside JSON can be escaped (quotes, line breaks), so search for short, plain pieces of it.
 
 4. Sign the derivative, add a timestamp if the date matters, and verify it:
 

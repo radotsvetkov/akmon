@@ -84,7 +84,7 @@ Both the inference and the trust chain work without a network. Pull the model on
 
 The run report (`run.json`) also holds reliability metrics and the policy and tool-registry hashes. Those hashes are not in the bundle.
 
-A reference-agent run is `full` capture, so `akmon replay` can play the session back and `akmon bundle verify --require-capture full` passes on its bundle.
+A reference-agent run is `full` capture, so `akmon replay` can play the session back from your journal and `akmon bundle verify --require-capture full` passes on its bundle.
 
 ## How a reviewer validates this
 

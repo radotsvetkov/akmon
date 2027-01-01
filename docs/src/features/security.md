@@ -33,7 +33,7 @@ A signature check needs three inputs: the signed statement bytes, the detached s
 
 The capture level says how much content a record holds.
 
-- A reference-agent session, run by Akmon's own bundled agent, records `full` capture and can be replayed.
+- A reference-agent session, run by Akmon's own bundled agent, records `full` capture and can be replayed in the journal where it was recorded.
 - An OpenTelemetry import (`akmon otel import` or `akmon seal <trace.json>`) records what the trace carried. It is labelled `full` only when every content slot is real; otherwise it is `partial` or `structural`, and `akmon bundle verify --require-capture full` fails on it. `akmon replay` refuses an import at any level: it is a record, not a replayable execution.
 - A record whose configuration is missing, redacted or unrecognised has the level `unknown`. Redacted content is listed in every report.
 

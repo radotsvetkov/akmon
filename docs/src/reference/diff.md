@@ -19,7 +19,7 @@ akmon diff 550e8400-e29b-41d4-a716-446655440000 6ba7b810-9dad-11d1-80b4-00c04fd4
 
 `akmon diff` compares two recorded sessions in the same journal scope and reports structural and field-level divergences. Both UUIDs must exist under the selected journal directory (default: `$XDG_STATE_HOME/akmon/journal` unless `--journal` is set).
 
-Use diff for evidence-side regression checks (two runs of the same workflow), replay validation (source session vs replayed session in one store), and audit explanations (“what changed between these two session heads?”).
+Use diff for evidence-side regression checks (two runs of the same workflow; read [Model requests can differ and still match](#model-requests-can-differ-and-still-match) first), replay validation (source session vs replayed session in one store), and audit explanations (“what changed between these two session heads?”).
 
 Comparison is lockstep by event sequence. When event kinds or counts diverge, diff reports a structural break and stops further alignment for that pair.
 
@@ -48,7 +48,7 @@ Dereference content hashes for comparable fields and attach byte-level summaries
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Compared successfully; sessions are equivalent (`matches: true`) |
+| `0` | Compared successfully; `matches: true`. **Model requests can still differ**, see [below](#model-requests-can-differ-and-still-match) |
 | `1` | Compared successfully; divergences or structural break (`matches: false`) |
 | `2` | Usage error (for example malformed session UUID caught as a load error in edge paths; most parse failures exit via Clap with code 2) |
 | `3` | Infrastructure error (journal resolution failure, missing session, load/precondition failure, store access failure, print failure) |
@@ -85,10 +85,23 @@ Besides event kinds and fields, diff compares every provider-call attempt:
 
 | Divergence kind | Field | Values |
 | --- | --- | --- |
-| `provider_call_request_difference` | `attempts[i].request_hash` | Request hashes |
+| `provider_call_request_difference` (**informational**) | `attempts[i].request_hash` | Request hashes |
 | `provider_call_attempt_count_difference` | `attempts.len` | Attempt counts |
 | `provider_call_attempt_status_difference` | `attempts[i].status` | `success`, `rate_limited`, `network_error`, `server_error`, `client_error`, `cancelled`, `other:<s>` |
 | `provider_call_attempt_error_difference` | `attempts[i].error_message` | Error text, or `none` |
+
+### Model requests can differ and still match
+
+`provider_call_request_difference` is informational. Diff lists it and tags it `[informational]`, but it does not change `matches` or the exit code. The reason is replay: requests from the bundled agent carry details of the machine and the moment, and a replay does not reproduce those.
+
+**So exit `0` does not mean that the models were asked the same thing.** If two traces differ only in an added system message, diff still says `matches: yes`. For a check in CI, test the count of informational differences too:
+
+```bash
+akmon diff <session-a> <session-b> --format json \
+  | jq -e '.matches and .informational_divergence_count == 0'
+```
+
+`jq -e` exits `0` only when both are true. This check suits imported traces. Two runs of the bundled agent usually have different requests, so there read the listed differences instead. Add `--resolve` for a summary of the content.
 
 Since 3.1.0 diff also compares `attempt_number`, `response_hash` and `stream_hash` of every attempt, not just the final response. Attempt start and end times are not compared.
 
