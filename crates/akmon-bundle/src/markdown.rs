@@ -3,8 +3,10 @@
 //! Same rules as [`crate::render`]: every string that comes out of a bundle is escaped, and each
 //! cell states only what was actually established.
 
+use crate::policy::VERIFY_KEY_UNMATCHED_CATEGORY;
 use crate::render::{
-    MAX_RENDERED_ITEMS, activity_source, headline, omission_lines, redacted_object_line,
+    MAX_RENDERED_ITEMS, activity_source, content_variants_line, headline, key_mismatch,
+    omission_lines, redacted_object_line,
 };
 use crate::report::BundleVerifyReportV1;
 use crate::sanitize::sanitize_display;
@@ -37,6 +39,14 @@ pub fn markdown_escape(value: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a `--verify-key` was supplied that signed nothing here.
+fn supplied_key_unmatched(report: &BundleVerifyReportV1) -> bool {
+    report
+        .warnings
+        .iter()
+        .any(|w| w.category == VERIFY_KEY_UNMATCHED_CATEGORY)
 }
 
 /// Head-signature cell for the Markdown checks table.
@@ -74,6 +84,13 @@ fn markdown_signature_cell(report: &BundleVerifyReportV1) -> (String, String) {
         return (
             "INVALID".to_owned(),
             "A signature names a trusted key but does not validate (tampering or corruption)."
+                .to_owned(),
+        );
+    }
+    if has("unverified_no_key") && supplied_key_unmatched(report) {
+        return (
+            "PRESENT, NOT BY THE SUPPLIED KEY".to_owned(),
+            "No supplied --verify-key made this signature. Whoever signed the bundle is not the holder of the key you checked against."
                 .to_owned(),
         );
     }
@@ -220,14 +237,14 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
     line("# AGEF evidence bundle verification report");
     line("");
     let redacted = &report.redacted_objects;
-    let verdict = if report.passed {
-        if report.signature_verified {
-            "PASSED — integrity verified and signature verified"
-        } else {
-            "PASSED — integrity verified (no signature verified)"
+    let verdict = match (report.passed, key_mismatch(report)) {
+        (true, Some(mismatch)) => format!("KEY MISMATCH — {mismatch}"),
+        (true, None) if report.signature_verified => {
+            "PASSED — integrity verified and signature verified".to_owned()
         }
-    } else {
-        "FAILED — do not rely on this bundle"
+        (true, None) => "PASSED — integrity verified (no signature verified)".to_owned(),
+        (false, Some(mismatch)) => format!("FAILED — do not rely on this bundle; {mismatch}"),
+        (false, None) => "FAILED — do not rely on this bundle".to_owned(),
     };
     line(&format!("## VERDICT: {verdict}"));
     line("");
@@ -354,6 +371,13 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
         for omission in &omissions {
             line(&format!("- {}", markdown_escape(omission)));
         }
+    }
+    if let Some(variants) = content_variants_line(report) {
+        line("");
+        line(&format!(
+            "Content variants: {}.",
+            markdown_escape(&variants)
+        ));
     }
     if redacted.count > 0 {
         line("");

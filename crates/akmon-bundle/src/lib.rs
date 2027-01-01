@@ -34,8 +34,8 @@ pub mod verify;
 
 pub use archive::{
     BundleContents, DEFAULT_MAX_BUNDLE_DECODED_BYTES, DEFAULT_MAX_BUNDLE_EVENTS, ReadBundleLimits,
-    ReadBundleOptions, WriteBundleOptions, parse_algorithm, read_bundle, read_bundle_limited,
-    read_bundle_with_limits, read_verified_bundle, write_bundle,
+    ReadBundleOptions, WriteBundleOptions, looks_like_bundle, parse_algorithm, read_bundle,
+    read_bundle_limited, read_bundle_with_limits, read_verified_bundle, write_bundle,
 };
 pub use capture::{
     CaptureOrigin, NATIVE_CONFIG_MARKER, OtelCaptureInfo, UnknownCapture, capture_origin,
@@ -48,17 +48,19 @@ pub use manifest::{Manifest, ManifestSignature, OperatorAttestation, Producer, S
 pub use markdown::{markdown, markdown_escape};
 pub use objects::object_filename;
 pub use policy::{
-    CAPTURE_REQUIREMENT_CATEGORY, OPERATOR_INVALID_CATEGORY, OPERATOR_REQUIREMENT_CATEGORY,
-    PolicyKeyError, SIGNATURE_INVALID_CATEGORY, SIGNATURE_REQUIREMENT_CATEGORY, VerifyPolicy,
-    capture_requirement_unmet, load_operator_key, load_verify_key, policy_violations,
+    CAPTURE_REQUIREMENT_CATEGORY, OPERATOR_INVALID_CATEGORY, OPERATOR_KEY_UNMATCHED_CATEGORY,
+    OPERATOR_REQUIREMENT_CATEGORY, PolicyKeyError, SIGNATURE_INVALID_CATEGORY,
+    SIGNATURE_REQUIREMENT_CATEGORY, VERIFY_KEY_UNMATCHED_CATEGORY, VerifyPolicy,
+    capture_requirement_unmet, load_operator_key, load_public_key_file, load_verify_key,
+    policy_violations, unmatched_key_warnings,
 };
 pub use redaction::{
     RedactedObject, RedactedRole, RedactionSummary, SentinelStatus, scan_redactions,
     sentinel_status,
 };
 pub use render::{
-    capture_human_line, capture_human_suffix, headline, human_lines, omission_lines,
-    print_operator_human_block,
+    capture_human_line, capture_human_suffix, content_variants_line, headline, human_lines,
+    omission_lines, print_operator_human_block,
 };
 pub use report::{
     ActivityWindow, BundleVerifyReportV1, COMPLETENESS_NOTE, CREATED_AT_MISMATCH_CATEGORY,

@@ -32,6 +32,7 @@ pub use crate::policy::{
     CAPTURE_REQUIREMENT_CATEGORY, OPERATOR_INVALID_CATEGORY, OPERATOR_REQUIREMENT_CATEGORY,
     PolicyKeyError, SIGNATURE_INVALID_CATEGORY, SIGNATURE_REQUIREMENT_CATEGORY, VerifyPolicy,
     capture_requirement_unmet, load_operator_key, load_verify_key, policy_violations,
+    unmatched_key_warnings,
 };
 pub use crate::render::{capture_human_line, capture_human_suffix, print_operator_human_block};
 
@@ -817,6 +818,9 @@ pub fn evaluate_bundle(
         timestamps: timestamps.reports,
     };
     let mut report = build_verify_report(bundle_path_display, contents, facts, checks);
+    report
+        .warnings
+        .extend(unmatched_key_warnings(policy, &sig_report, &op_report));
     report
         .warnings
         .extend(key_id_warnings(&sig_report, &op_report));

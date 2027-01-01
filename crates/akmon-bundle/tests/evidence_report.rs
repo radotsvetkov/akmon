@@ -351,6 +351,84 @@ fn t_unmet_signature_requirement_says_why() {
 }
 
 #[test]
+fn t_a_supplied_key_that_did_not_sign_is_the_headline_of_every_format() {
+    let (signer, other) = (key(), key());
+    let trust = |signers: &[&Key], operators: &[&Key]| VerifyPolicy {
+        trusted_keys: signers.iter().map(|k| k.public.clone()).collect(),
+        operator_trusted_keys: operators.iter().map(|k| k.public.clone()).collect(),
+        ..VerifyPolicy::default()
+    };
+    let unsigned = bundle(native_config(), b"hi".to_vec());
+    let mut signed = unsigned.clone();
+    signed.manifest.signatures = Some(vec![signature(&signed, &signer)]);
+
+    for (contents, policy, flag, category) in [
+        (
+            &signed,
+            trust(&[&other], &[]),
+            "--verify-key",
+            "verify_key_did_not_sign",
+        ),
+        (
+            &unsigned,
+            trust(&[&other], &[]),
+            "--verify-key",
+            "verify_key_did_not_sign",
+        ),
+        (
+            &signed,
+            trust(&[&signer], &[&other]),
+            "--operator-key",
+            "operator_key_did_not_sign",
+        ),
+    ] {
+        let report = evaluate(contents, &policy);
+        // Locked decision: only --require-* makes this fail.
+        assert!(report.passed);
+        let expected = format!("the supplied {flag} did NOT sign this bundle");
+        let [human, md, _] = renderings(&report);
+        let human_headline = human.lines().next().expect("headline");
+        let verdict = md
+            .lines()
+            .find(|l| l.starts_with("## VERDICT"))
+            .expect("verdict");
+        for line in [human_headline, verdict] {
+            assert!(line.contains(&expected), "{line}");
+            assert!(
+                !line.contains("verified bundle") && !line.contains("PASSED"),
+                "{line}"
+            );
+        }
+        let v = json_of(&report);
+        assert_eq!(v["warnings"][0]["category"], category);
+        let message = v["warnings"][0]["message"].as_str().expect("message");
+        assert!(message.contains(&expected), "{message}");
+    }
+
+    // One matching key among several is enough, and a requirement reports the mismatch as a failure.
+    let report = evaluate(&signed, &trust(&[&other, &signer], &[]));
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(headline(&report).starts_with("verified bundle"));
+    let required = VerifyPolicy {
+        require_signature: true,
+        ..trust(&[&other], &[])
+    };
+    let report = evaluate(&signed, &required);
+    assert!(!report.passed && report.warnings.is_empty());
+
+    // A failure for another reason must not hide the mismatch.
+    let mut tampered = signed.clone();
+    tampered.manifest.session.head = "00".repeat(32);
+    let failed = evaluate(&tampered, &trust(&[&other], &[]));
+    let headline = headline(&failed);
+    assert!(
+        headline.starts_with("bundle verification FAILED"),
+        "{headline}"
+    );
+    assert!(headline.contains("--verify-key did NOT sign"), "{headline}");
+}
+
+#[test]
 fn t_unmet_operator_requirement_says_why() {
     let c = bundle(native_config(), b"hi".to_vec());
     let report = evaluate(
@@ -479,6 +557,10 @@ fn t_known_omissions_are_surfaced_in_every_format() {
         "unparseable_content_slots": 7,
         "referenced_content_slots": 8,
         "unjoined_log_records": 9,
+        "other_trace_log_records": 10,
+        "content_variants": [{"key": "a", "value": "SECRET"}],
+        "content_variants_omitted": 11,
+        "oversized_values_omitted": 12,
     });
     let report = evaluate(
         &bundle(otel_config("full", &extra), b"hi".to_vec()),
@@ -496,12 +578,21 @@ fn t_known_omissions_are_surfaced_in_every_format() {
             "7 content slot(s) present in the trace but not parseable",
             "8 content slot(s) only referenced by URI",
             "9 log record(s)",
+            "10 log record(s) of another trace",
+            "1 content value(s) in the source telemetry differ",
+            "11 content value(s) that differ",
+            "12 metadata value(s) over the importer's size limit",
             "No tool can prove",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
         }
+        assert!(!text.contains("SECRET"), "{text}");
     }
     let v = json_of(&report);
+    assert_eq!(v["capture"]["content_variants_total"], 1);
+    assert_eq!(v["capture"]["content_variants_omitted"], 11);
+    assert_eq!(v["capture"]["oversized_values_omitted"], 12);
+    assert_eq!(v["capture"]["other_trace_log_records"], 10);
     assert_eq!(v["capture"]["level"], "full");
     assert_eq!(v["capture"]["skipped_operations"][0]["spans"], 3);
     assert_eq!(v["capture"]["unresolved_parent_spans"], 4);

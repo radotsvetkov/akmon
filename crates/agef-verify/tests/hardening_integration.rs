@@ -503,3 +503,40 @@ fn t_unrecognized_capture_record_fails_require_capture_full() {
     assert_eq!(v["capture_origin"], "unknown");
     assert_eq!(v["violations"][0]["category"], "capture_requirement_unmet");
 }
+
+#[test]
+fn t_wrong_files_are_named_as_such() {
+    let dir = tempdir().expect("tempdir");
+    let bundle = dir.path().join("b.akmon");
+    let mut c = valid_bundle();
+    sign(&mut c);
+    write_file(&bundle, &c);
+    let private = dir.path().join("signer.pk8");
+    std::fs::write(&private, generate_pkcs8().expect("keygen")).expect("write");
+    let trace = dir.path().join("trace.json");
+    std::fs::write(&trace, "{\"resourceSpans\": []}").expect("write");
+    let run = |file: &std::path::Path, args: &[&std::ffi::OsStr]| {
+        let out = agef_verify().arg(file).args(args).output().expect("run");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+    let (code, stderr) = run(&bundle, &["--verify-key".as_ref(), private.as_os_str()]);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("this is a private key"), "{stderr}");
+    let (code, stderr) = run(&trace, &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("not an AGEF bundle"), "{stderr}");
+    let (code, stderr) = run(&dir.path().join("none.akmon"), &[]);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("cannot open bundle"), "{stderr}");
+
+    let other = public_key_from_pkcs8(&generate_pkcs8().expect("keygen")).expect("public");
+    let other_file = dir.path().join("other.pub");
+    std::fs::write(&other_file, hex::encode(other)).expect("write");
+    let (code, stderr) = run(&bundle, &["--verify-key".as_ref(), other_file.as_os_str()]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.starts_with("KEY MISMATCH: the supplied --verify-key did NOT sign this bundle"),
+        "{stderr}"
+    );
+}

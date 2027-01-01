@@ -11,6 +11,7 @@ use crate::report::{ContentFacts, ReportViolation};
 use crate::sanitize::{sanitize_bounded, sanitize_display};
 use crate::signing::{
     OperatorVerificationReport, SignatureVerificationReport, key_id, parse_public_key_hex,
+    public_key_from_pkcs8,
 };
 use crate::timestamp::TsaTrust;
 
@@ -30,6 +31,14 @@ pub const SIGNATURE_INVALID_CATEGORY: &str = "signature_invalid";
 /// Category of the violation emitted when an operator attestation names a trusted key but does not
 /// validate.
 pub const OPERATOR_INVALID_CATEGORY: &str = "operator_attestation_invalid";
+
+/// Category of the warning emitted when `--verify-key` was given, `--require-signature` was not, and no
+/// signature in the bundle verifies with a supplied key.
+pub const VERIFY_KEY_UNMATCHED_CATEGORY: &str = "verify_key_did_not_sign";
+
+/// Category of the warning emitted when `--operator-key` was given, no `--require-operator*` was, and no
+/// operator attestation in the bundle verifies with a supplied key.
+pub const OPERATOR_KEY_UNMATCHED_CATEGORY: &str = "operator_key_did_not_sign";
 
 /// Most key ids listed in one message.
 const MAX_LISTED_KEY_IDS: usize = 5;
@@ -161,13 +170,35 @@ pub fn load_tsa_trust(
 }
 
 /// Loads a trusted public key (hex file -> raw 32 bytes). `flag` names the CLI flag in errors.
-fn load_public_key_file(key_path: &Path, flag: &str) -> Result<Vec<u8>, String> {
-    std::fs::read_to_string(key_path)
-        .map_err(|err| format!("cannot read {flag} {}: {err}", key_path.display()))
-        .and_then(|hex_str| {
-            parse_public_key_hex(&hex_str)
-                .map_err(|err| format!("{flag} {}: {err}", key_path.display()))
-        })
+///
+/// # Errors
+///
+/// Says that the file cannot be read, that it holds a private key, or that it is no public key.
+pub fn load_public_key_file(key_path: &Path, flag: &str) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(key_path)
+        .map_err(|err| format!("cannot read {flag} {}: {err}", key_path.display()))?;
+    let fail = |why: String| Err(format!("{flag} {}: {why}", key_path.display()));
+    if is_private_key(&bytes) {
+        return fail(format!(
+            "this is a private key; {flag} takes the public key file (64 hex characters, for example the .pub file next to a sealed bundle). Keep the private key to yourself"
+        ));
+    }
+    match std::str::from_utf8(&bytes).map(parse_public_key_hex) {
+        Ok(Ok(key)) => Ok(key),
+        Ok(Err(err)) => fail(format!(
+            "{err}; {flag} takes a file with the public key as 64 hex characters"
+        )),
+        Err(_) => fail(format!(
+            "this is not a public key; {flag} takes a file with the public key as 64 hex characters"
+        )),
+    }
+}
+
+/// Whether `bytes` are a private key file: PKCS#8 as `akmon bundle keygen` writes it, or PEM.
+fn is_private_key(bytes: &[u8]) -> bool {
+    public_key_from_pkcs8(bytes).is_ok()
+        || bytes.starts_with(b"-----BEGIN")
+            && String::from_utf8_lossy(bytes).contains("PRIVATE KEY-----")
 }
 
 /// Loads a trusted signer public key (hex file -> raw 32 bytes) for `--verify-key`.
@@ -271,6 +302,48 @@ fn unverified_reason<'a>(
         "none of the {count} {entry}(s) was verified by a supplied key (claimed key_id {claimed}; supplied key_id {})",
         key_id_list(supplied.iter().map(String::as_str))
     )
+}
+
+/// Warnings that a key was supplied but signed nothing in this bundle.
+///
+/// Without the matching `--require-*` flag this does not fail the run, so it has to be said where
+/// nobody can miss it: the headline of every rendering is built from these warnings. With the flag,
+/// [`policy_violations`] reports it instead.
+#[must_use]
+pub fn unmatched_key_warnings(
+    policy: &VerifyPolicy,
+    signatures: &SignatureVerificationReport,
+    operators: &OperatorVerificationReport,
+) -> Vec<ReportViolation> {
+    let mut out = Vec::new();
+    if !policy.trusted_keys.is_empty() && !policy.require_signature && !signatures.any_verified() {
+        let reason = unverified_reason(
+            signatures.checks.iter().map(|c| c.claimed_key_id.as_str()),
+            &policy.trusted_keys,
+            "the bundle is unsigned",
+            "signature",
+            "--verify-key",
+        );
+        out.push(ReportViolation::general(
+            VERIFY_KEY_UNMATCHED_CATEGORY,
+            format!("the supplied --verify-key did NOT sign this bundle: {reason}"),
+        ));
+    }
+    let operator_required = policy.require_operator || !policy.required_operator_key_ids.is_empty();
+    if !policy.operator_trusted_keys.is_empty() && !operator_required && !operators.any_verified() {
+        let reason = unverified_reason(
+            operators.checks.iter().map(|c| c.claimed_key_id.as_str()),
+            &policy.operator_trusted_keys,
+            "the bundle carries no operator attestation",
+            "operator attestation",
+            "--operator-key",
+        );
+        out.push(ReportViolation::general(
+            OPERATOR_KEY_UNMATCHED_CATEGORY,
+            format!("the supplied --operator-key did NOT sign this bundle: {reason}"),
+        ));
+    }
+    out
 }
 
 /// Every reason, other than integrity, for which the bundle does not pass under `policy`.

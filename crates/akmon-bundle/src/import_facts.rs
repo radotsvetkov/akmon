@@ -113,6 +113,19 @@ pub struct ImportFacts {
     /// Log records that could not be joined to a span.
     #[serde(skip_serializing_if = "is_zero")]
     pub unjoined_log_records: u64,
+    /// Log records of a trace whose spans were not in the input; they were not imported.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub other_trace_log_records: u64,
+    /// Content values that differ from the content recorded for their call, or belong to no call. They
+    /// are in the config object (`content_variants`), so they are not an omission.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub content_variants_total: u64,
+    /// Such content values the importer left out because of its recording limit.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub content_variants_omitted: u64,
+    /// Metadata values over the importer's size limit, of which only the size was recorded.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub oversized_values_omitted: u64,
     /// Number of per-call records in the config object, including any not kept in [`Self::calls`].
     #[serde(skip_serializing_if = "is_zero")]
     pub calls_total: u64,
@@ -165,6 +178,9 @@ impl ImportFacts {
             || self.unparseable_content_slots > 0
             || self.referenced_content_slots > 0
             || self.unjoined_log_records > 0
+            || self.other_trace_log_records > 0
+            || self.content_variants_omitted > 0
+            || self.oversized_values_omitted > 0
             || self.metadata_entries_omitted() > 0
     }
 
@@ -199,6 +215,14 @@ struct RawConfig<'a> {
     referenced_content_slots: Option<&'a RawValue>,
     #[serde(borrow, default)]
     unjoined_log_records: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    other_trace_log_records: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    content_variants: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    content_variants_omitted: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    oversized_values_omitted: Option<&'a RawValue>,
     #[serde(borrow, default)]
     activity_window: Option<&'a RawValue>,
     #[serde(borrow, default)]
@@ -428,10 +452,21 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
         count(raw.unparseable_content_slots, "unparseable_content_slots");
     let referenced_content_slots = count(raw.referenced_content_slots, "referenced_content_slots");
     let unjoined_log_records = count(raw.unjoined_log_records, "unjoined_log_records");
+    let other_trace_log_records = count(raw.other_trace_log_records, "other_trace_log_records");
+    let content_variants_omitted = count(raw.content_variants_omitted, "content_variants_omitted");
+    let oversized_values_omitted = count(raw.oversized_values_omitted, "oversized_values_omitted");
     let calls_omitted = count(raw.calls_omitted, "calls_omitted");
     let structural_events_omitted =
         count(raw.structural_events_omitted, "structural_events_omitted");
     let structural_spans_omitted = count(raw.structural_spans_omitted, "structural_spans_omitted");
+
+    // Only counted: the values are content, and a report does not repeat content.
+    let content_variants_total = field::<BoundedList<Box<RawValue>, 0>>(
+        raw.content_variants,
+        "content_variants",
+        &mut ignored,
+    )
+    .map_or(0, |list| list.total);
 
     let dropped = field::<DroppedCounts>(raw.dropped, "dropped", &mut ignored).unwrap_or_default();
 
@@ -505,6 +540,10 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
             unparseable_content_slots,
             referenced_content_slots,
             unjoined_log_records,
+            other_trace_log_records,
+            content_variants_total,
+            content_variants_omitted,
+            oversized_values_omitted,
             calls_total,
             calls,
             calls_omitted,
@@ -560,6 +599,26 @@ mod tests {
         assert_eq!(facts.unjoined_log_records, 8);
         assert_eq!(facts.calls[0].kind, "tool_call");
         assert!(facts.activity_window.is_some());
+    }
+
+    #[test]
+    fn t_variants_are_counted_and_each_omitted_count_is_an_omission() {
+        let variants = json!([{"key": "a", "value": "x"}, {"key": "b", "value": 1}]);
+        let facts = parse(&json!({"akmon_otel_config": true, "content_variants": variants})).facts;
+        assert_eq!(facts.content_variants_total, 2);
+        assert!(!facts.has_omissions(), "recorded content is not missing");
+        for name in [
+            "other_trace_log_records",
+            "content_variants_omitted",
+            "oversized_values_omitted",
+        ] {
+            let facts = parse(&json!({"akmon_otel_config": true, name: 3})).facts;
+            assert!(facts.ignored_fields.is_empty(), "{facts:?}");
+            assert!(facts.has_omissions(), "{name}");
+            assert_eq!(serde_json::to_value(&facts).expect("json")[name], 3);
+        }
+        let facts = parse(&json!({"akmon_otel_config": true, "content_variants": 7})).facts;
+        assert_eq!(facts.ignored_fields, ["content_variants"]);
     }
 
     #[test]

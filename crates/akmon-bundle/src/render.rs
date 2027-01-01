@@ -8,6 +8,7 @@
 //! The headline states only what was actually established: integrity alone, a signature verified
 //! by a named trusted key, a signature present but not checked, or no signature at all.
 
+use crate::policy::{OPERATOR_KEY_UNMATCHED_CATEGORY, VERIFY_KEY_UNMATCHED_CATEGORY};
 use crate::redaction::{RedactedObject, RedactedRole};
 use crate::report::{BundleVerifyReportV1, CaptureField, OperatorReport};
 use crate::sanitize::{sanitize_bounded, sanitize_display};
@@ -27,6 +28,25 @@ fn verified_signer_key_ids(report: &BundleVerifyReportV1) -> Vec<String> {
         .collect()
 }
 
+/// States for which supplied key flags no signature was found, for example "the supplied
+/// --verify-key did NOT sign this bundle"; `None` when every supplied kind of key matched.
+pub(crate) fn key_mismatch(report: &BundleVerifyReportV1) -> Option<String> {
+    let flags: Vec<&str> = [
+        (VERIFY_KEY_UNMATCHED_CATEGORY, "--verify-key"),
+        (OPERATOR_KEY_UNMATCHED_CATEGORY, "--operator-key"),
+    ]
+    .into_iter()
+    .filter(|(category, _)| report.warnings.iter().any(|w| w.category == *category))
+    .map(|(_, flag)| flag)
+    .collect();
+    (!flags.is_empty()).then(|| {
+        format!(
+            "the supplied {} did NOT sign this bundle",
+            flags.join(" and the supplied ")
+        )
+    })
+}
+
 /// One-line verdict built from what was actually established (TC-03).
 #[must_use]
 pub fn headline(report: &BundleVerifyReportV1) -> String {
@@ -35,11 +55,13 @@ pub fn headline(report: &BundleVerifyReportV1) -> String {
         redaction_suffix(report),
         capture_human_suffix(report.capture.as_ref())
     );
+    let mismatch = key_mismatch(report);
     if !report.passed {
         let reason = report.violations.first().map_or_else(String::new, |v| {
             format!(" ({})", sanitize_bounded(&v.message, 400))
         });
-        return format!("bundle verification FAILED{reason}{suffix}");
+        let mismatch = mismatch.map_or_else(String::new, |m| format!("; {m}"));
+        return format!("bundle verification FAILED{reason}{mismatch}{suffix}");
     }
     let signature_part = if report.signature_verified {
         format!(
@@ -52,7 +74,12 @@ pub fn headline(report: &BundleVerifyReportV1) -> String {
         "signature present but NOT verified (no trusted --verify-key matched; integrity only)"
             .to_owned()
     };
-    format!("verified bundle: integrity OK; {signature_part}{suffix}")
+    match mismatch {
+        Some(mismatch) => {
+            format!("KEY MISMATCH: {mismatch}; integrity OK; {signature_part}{suffix}")
+        }
+        None => format!("verified bundle: integrity OK; {signature_part}{suffix}"),
+    }
 }
 
 /// Headline suffix saying that the bundle holds redaction sentinels instead of some content.
@@ -199,6 +226,9 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
         for line in omissions {
             push(format!("  - {line}"));
         }
+    }
+    if let Some(line) = content_variants_line(report) {
+        push(format!("content variants: {line}"));
     }
     push(format!("completeness: {}", report.completeness_note));
     push_redactions(report, &mut push);
@@ -371,6 +401,18 @@ pub fn omission_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             "log record(s) that could not be matched to a span",
         ),
         (
+            facts.other_trace_log_records,
+            "log record(s) of another trace, whose spans were not in the input; they were not imported",
+        ),
+        (
+            facts.content_variants_omitted,
+            "content value(s) that differ from the content of their call, left out because of the importer's limits",
+        ),
+        (
+            facts.oversized_values_omitted,
+            "metadata value(s) over the importer's size limit; only their size was recorded",
+        ),
+        (
             facts.metadata_entries_omitted(),
             "metadata record(s) left out of the import record because they exceeded the importer's limits",
         ),
@@ -382,6 +424,18 @@ pub fn omission_lines(report: &BundleVerifyReportV1) -> Vec<String> {
             .map(|(n, what)| format!("{n} {what}")),
     );
     lines
+}
+
+/// Says that the source telemetry contradicted itself, when the importer recorded content that differs
+/// from the content of its call. Nothing is missing then, so this is not one of [`omission_lines`].
+#[must_use]
+pub fn content_variants_line(report: &BundleVerifyReportV1) -> Option<String> {
+    let count = report.capture.as_ref()?.facts.content_variants_total;
+    (count > 0).then(|| {
+        format!(
+            "{count} content value(s) in the source telemetry differ from the content recorded for their call, or belong to no call; they are kept in the session config object (content_variants)"
+        )
+    })
 }
 
 /// One redacted object as plain text (fields are already escaped).

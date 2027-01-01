@@ -167,6 +167,54 @@ pub fn read_bundle<R: Read>(
     read_bundle_limited(reader, options, DEFAULT_MAX_BUNDLE_DECODED_BYTES)
 }
 
+/// First bytes of a zstd frame.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// First bytes of a zstd skippable frame, without the low four bits of the first byte.
+const ZSTD_SKIPPABLE_MAGIC: [u8; 4] = [0x50, 0x2a, 0x4d, 0x18];
+
+/// Refuses anything that is not zstd data, so that a wrong file (a trace, a key) is named as such
+/// instead of failing somewhere inside the decoder. Returns a reader from the first byte.
+fn require_zstd<R: Read>(mut reader: R) -> Result<impl Read, BundleError> {
+    let mut magic = Vec::with_capacity(ZSTD_MAGIC.len());
+    reader
+        .by_ref()
+        .take(ZSTD_MAGIC.len() as u64)
+        .read_to_end(&mut magic)?;
+    let is_zstd = match magic.as_slice() {
+        [first, rest @ ..] if *rest == ZSTD_SKIPPABLE_MAGIC[1..] => {
+            first & 0xf0 == ZSTD_SKIPPABLE_MAGIC[0]
+        }
+        other => other == ZSTD_MAGIC,
+    };
+    if !is_zstd {
+        let what = if magic.is_empty() {
+            "the file is empty"
+        } else {
+            "the file is not zstd data"
+        };
+        return Err(BundleError::InvalidArchive(format!(
+            "this is not an AGEF bundle ({what}); a bundle is the .akmon file that `akmon seal` or `akmon bundle export` writes"
+        )));
+    }
+    Ok(std::io::Cursor::new(magic).chain(reader))
+}
+
+/// Whether `reader` starts like a bundle: zstd data that holds a tar archive. Checks the first tar
+/// header only, so a `true` says nothing about validity.
+#[must_use]
+pub fn looks_like_bundle<R: Read>(reader: R) -> bool {
+    const TAR_MAGIC_AT: usize = 257;
+    const TAR_MAGIC: &[u8] = b"ustar";
+    let Ok(decoder) = require_zstd(reader).map(zstd::Decoder::new) else {
+        return false;
+    };
+    let mut header = Vec::new();
+    let wanted = (TAR_MAGIC_AT + TAR_MAGIC.len()) as u64;
+    decoder.is_ok_and(|decoder| decoder.take(wanted).read_to_end(&mut header).is_ok())
+        && header.get(TAR_MAGIC_AT..) == Some(TAR_MAGIC)
+}
+
 /// Like [`read_bundle`], but with an explicit cap on the total decompressed size in bytes (the
 /// decompression-bomb guard). Exposed so a verifier can let an operator raise the cap deliberately
 /// for a legitimately large session (`--max-decoded-bytes`). The number of events is capped at
@@ -194,7 +242,7 @@ pub fn read_bundle_with_limits<R: Read>(
 ) -> Result<BundleContents, BundleError> {
     let strict = !options.allow_extra_files;
     let max_decoded_bytes = limits.max_decoded_bytes;
-    let mut decoder = zstd::Decoder::new(reader).map_err(|err| {
+    let mut decoder = zstd::Decoder::new(require_zstd(reader)?).map_err(|err| {
         BundleError::InvalidCompression(format!("zstd decoder init failed: {err}"))
     })?;
     if strict {
@@ -571,6 +619,25 @@ mod tests {
     use super::*;
     use crate::manifest::{Producer, SessionMetadata};
     use akmon_journal::EventKind;
+
+    #[test]
+    fn t_a_file_that_is_no_bundle_is_named_as_such() {
+        for (bytes, why) in [
+            (&b"{\"resourceSpans\": []}"[..], "not zstd data"),
+            (b"", "the file is empty"),
+            (&ZSTD_MAGIC[..3], "not zstd data"),
+        ] {
+            let err = read_bundle(bytes, &ReadBundleOptions::default()).expect_err("no bundle");
+            assert!(matches!(err, BundleError::InvalidArchive(_)), "{err}");
+            let text = err.to_string();
+            assert!(text.contains("not an AGEF bundle"), "{text}");
+            assert!(text.contains(why), "{text}");
+            assert!(!looks_like_bundle(bytes));
+        }
+        // Compressed, but no archive inside.
+        let compressed = zstd::encode_all(&b"{}"[..], 0).expect("zstd");
+        assert!(!looks_like_bundle(compressed.as_slice()));
+    }
 
     fn sample_manifest() -> Manifest {
         Manifest {

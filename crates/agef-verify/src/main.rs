@@ -113,7 +113,7 @@ enum RequireCapture {
 /// Resolves and validates a user-supplied bundle path before any read.
 fn validated_bundle_path(path: &Path) -> Result<PathBuf, String> {
     let canonical = dunce::canonicalize(path)
-        .map_err(|err| format!("cannot resolve bundle path {}: {err}", path.display()))?;
+        .map_err(|err| format!("cannot open bundle {}: {err}", path.display()))?;
     let meta = std::fs::metadata(&canonical)
         .map_err(|err| format!("cannot read bundle metadata {}: {err}", canonical.display()))?;
     if !meta.is_file() {
