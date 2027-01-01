@@ -47,6 +47,8 @@ dependencies = [
  "ciborium",
  "hex",
  "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tar",

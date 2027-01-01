@@ -139,6 +139,42 @@ fn markdown_operator_cell(report: &BundleVerifyReportV1) -> (String, String) {
     (claims.join("<br>"), meaning.to_owned())
 }
 
+/// Trusted-timestamp cell for the Markdown checks table.
+fn markdown_timestamp_cell(report: &BundleVerifyReportV1) -> (String, String) {
+    if report.timestamps.is_empty() {
+        return (
+            "NONE".to_owned(),
+            "No trusted timestamp is attached, so nothing outside the producer's own clock says when this was sealed."
+                .to_owned(),
+        );
+    }
+    let lines: Vec<String> = report
+        .timestamps
+        .iter()
+        .map(|t| markdown_escape(&t.line()))
+        .collect();
+    let (result, meaning) = if report.timestamp_verified {
+        (
+            "VERIFIED",
+            "A time-stamping authority under a CA that the verifier chose to trust signed this statement at its own clock time. It does not show when the recorded events happened.",
+        )
+    } else if report.timestamps.iter().any(|t| t.outcome == "invalid") {
+        (
+            "INVALID",
+            "A timestamp comes from a trusted TSA but does not fit this bundle. Do not rely on it.",
+        )
+    } else {
+        (
+            "PRESENT, NOT ESTABLISHED",
+            "No timestamp was accepted, so none of the times below counts as evidence.",
+        )
+    };
+    (
+        result.to_owned(),
+        format!("{meaning} {}", lines.join("<br>")),
+    )
+}
+
 /// Capture-level cell for the Markdown checks table.
 fn markdown_capture_cell(report: &BundleVerifyReportV1) -> (String, String) {
     match report.capture.as_ref() {
@@ -217,6 +253,10 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
     let (op_result, op_meaning) = markdown_operator_cell(report);
     line(&format!(
         "| Operator attestation | {op_result} | {op_meaning} |"
+    ));
+    let (ts_result, ts_meaning) = markdown_timestamp_cell(report);
+    line(&format!(
+        "| Trusted timestamp | {ts_result} | {ts_meaning} |"
     ));
     let (cap_result, cap_meaning) = markdown_capture_cell(report);
     let omissions = omission_lines(report);
@@ -392,12 +432,25 @@ pub fn markdown(report: &BundleVerifyReportV1) -> String {
             "- A trusted operator key signed the operator identity claim shown above for this session head.",
         );
     }
+    for timestamp in report.timestamps.iter().filter(|t| t.accepted) {
+        line(&format!(
+            "- Trusted timestamp, {}.",
+            markdown_escape(&timestamp.line())
+        ));
+    }
     line("");
     line("## What this does not prove");
     line("");
-    line(
-        "- When the session happened. Event timestamps come from the producer's own clock; no trusted external timestamp (for example RFC 3161) is attached or checked by this report.",
-    );
+    if report.timestamp_verified {
+        line(
+            "- When the session happened. Event timestamps come from the producer's own clock; the trusted timestamp only sets a latest possible time for the stamped statement.",
+        );
+        line("- That the TSA certificate was still good. Revocation was not checked.");
+    } else {
+        line(
+            "- When the session happened. Event timestamps come from the producer's own clock; no trusted external timestamp (for example RFC 3161) was established by this report.",
+        );
+    }
     line(&format!(
         "- That the record is complete. {}",
         markdown_escape(&report.completeness_note)

@@ -24,6 +24,10 @@ uuid.workspace = true
 # Ed25519 detached session signatures (AGEF v0.1.2, decision D-18 / S9). ring is
 # already in the dependency tree via rustls, so this adds no new supply-chain surface.
 ring = "0.17"
+# Certificate chains of RFC 3161 timestamp tokens (AGEF v0.1.4). Both crates are already in the tree
+# through rustls. Only the ring backend is enabled.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
+pki-types = { package = "rustls-pki-types", version = "1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"

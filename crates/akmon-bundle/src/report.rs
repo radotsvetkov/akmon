@@ -23,6 +23,9 @@ use crate::signing::{
     OperatorOutcome, OperatorVerificationReport, SignatureOutcome, SignatureVerificationReport,
     verify_manifest_signatures, verify_operator_attestations,
 };
+use crate::timestamp::{
+    TimestampContext, TimestampReport, timestamp_violations, verify_timestamps,
+};
 use crate::verify::{BundleVerificationReport, verify_bundle};
 
 pub use crate::policy::{
@@ -114,6 +117,12 @@ pub struct BundleVerifyReportV1 {
     pub redacted_objects: RedactionSummary,
     /// Fixed statement that recording completeness cannot be proven.
     pub completeness_note: String,
+    /// Results for each `manifest.timestamps[]` entry (empty when there is none). They never affect
+    /// [`Self::integrity_ok`].
+    pub timestamps: Vec<TimestampReport>,
+    /// `true` ONLY when at least one timestamp was accepted: a TSA under a supplied `--tsa-ca` signed
+    /// it, integrity is OK, and the signature it covers (if that is its target) was verified.
+    pub timestamp_verified: bool,
 }
 
 impl BundleVerifyReportV1 {
@@ -641,6 +650,8 @@ pub struct CheckResults {
     pub signatures: Vec<SignatureReport>,
     /// Operator-attestation results.
     pub operators: Vec<OperatorReport>,
+    /// Timestamp results.
+    pub timestamps: Vec<TimestampReport>,
 }
 
 /// Assembles the final [`BundleVerifyReportV1`] from already-computed check results.
@@ -659,6 +670,7 @@ pub fn build_verify_report(
         violations_total,
         signatures,
         operators,
+        timestamps,
     } = checks;
     // A signature or attestation over a head the contents do not hash to authenticates nothing:
     // the top-level flags are gated on integrity so a JSON consumer reading only them cannot
@@ -731,6 +743,8 @@ pub fn build_verify_report(
         activity_window: window,
         redacted_objects: facts.redactions,
         completeness_note: COMPLETENESS_NOTE.to_owned(),
+        timestamp_verified: timestamps.iter().any(|t| t.accepted),
+        timestamps,
     }
 }
 
@@ -749,6 +763,7 @@ pub fn integrity_failure_report(
         violations_total: verification.violations_total,
         signatures: Vec::new(),
         operators: Vec::new(),
+        timestamps: Vec::new(),
     };
     build_verify_report(
         bundle_path_display,
@@ -771,8 +786,24 @@ pub fn evaluate_bundle(
     let op_report = verify_operator_attestations(&contents.manifest, &policy.operator_trusted_keys);
     let facts = ContentFacts::from_bundle(contents);
 
-    let unmet = policy_violations(policy, &sig_report, &op_report, &facts);
     let integrity_ok = verification.is_clean();
+    let timestamps = verify_timestamps(
+        &contents.manifest,
+        &policy.tsa_trust,
+        &TimestampContext {
+            signatures: &sig_report,
+            integrity_ok,
+            last_event: contents.events.last().map(|e| e.emitted_at),
+            now: time::OffsetDateTime::now_utc(),
+        },
+    );
+
+    let mut unmet = policy_violations(policy, &sig_report, &op_report, &facts);
+    unmet.extend(timestamp_violations(
+        &timestamps.reports,
+        &policy.tsa_trust,
+        policy.require_timestamp,
+    ));
     let checks = CheckResults {
         passed: integrity_ok && unmet.is_empty(),
         integrity_ok,
@@ -783,10 +814,12 @@ pub fn evaluate_bundle(
             .collect(),
         signatures: signature_reports(&sig_report),
         operators: operator_reports(&op_report),
+        timestamps: timestamps.reports,
     };
     let mut report = build_verify_report(bundle_path_display, contents, facts, checks);
     report
         .warnings
         .extend(key_id_warnings(&sig_report, &op_report));
+    report.warnings.extend(timestamps.warnings);
     report
 }

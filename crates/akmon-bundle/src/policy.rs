@@ -12,6 +12,7 @@ use crate::sanitize::{sanitize_bounded, sanitize_display};
 use crate::signing::{
     OperatorVerificationReport, SignatureVerificationReport, key_id, parse_public_key_hex,
 };
+use crate::timestamp::TsaTrust;
 
 /// Category of the violation emitted when `--require-capture full` is not satisfied.
 pub const CAPTURE_REQUIREMENT_CATEGORY: &str = "capture_requirement_unmet";
@@ -48,12 +49,16 @@ pub struct VerifyPolicy {
     pub required_operator_key_ids: Vec<String>,
     /// `--require-capture full`.
     pub require_capture_full: bool,
+    /// Trusted TSA CAs (`--tsa-ca`) and extra TSA certificates (`--tsa-cert`).
+    pub tsa_trust: TsaTrust,
+    /// `--require-timestamp`.
+    pub require_timestamp: bool,
 }
 
 /// A key file that could not be loaded while building a [`VerifyPolicy`].
 #[derive(Debug, Clone)]
 pub struct PolicyKeyError {
-    /// Stable category: `verify_key_error` or `operator_key_error`.
+    /// Stable category: `verify_key_error`, `operator_key_error`, or `tsa_certificate_error`.
     pub category: &'static str,
     /// Human-readable description.
     pub message: String,
@@ -106,6 +111,53 @@ impl VerifyPolicy {
         }
         Ok(policy)
     }
+
+    /// Adds the timestamp options: CA files to trust (`--tsa-ca`), certificate files that only help
+    /// to find the signer (`--tsa-cert`), and `--require-timestamp`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first file that cannot be read or holds no usable certificate.
+    pub fn with_timestamps(
+        mut self,
+        tsa_ca: &[PathBuf],
+        tsa_certs: &[PathBuf],
+        require_timestamp: bool,
+    ) -> Result<Self, PolicyKeyError> {
+        self.tsa_trust = load_tsa_trust(tsa_ca, tsa_certs)?;
+        self.require_timestamp = require_timestamp;
+        Ok(self)
+    }
+}
+
+/// Loads `--tsa-ca` files (trusted) and `--tsa-cert` files (not trusted).
+///
+/// # Errors
+///
+/// Returns the first file that cannot be read or holds no usable certificate.
+pub fn load_tsa_trust(
+    tsa_ca: &[PathBuf],
+    tsa_certs: &[PathBuf],
+) -> Result<TsaTrust, PolicyKeyError> {
+    let mut trust = TsaTrust::default();
+    let fail = |flag: &str, path: &Path, why: String| PolicyKeyError {
+        category: "tsa_certificate_error",
+        message: format!("{flag} {}: {why}", path.display()),
+    };
+    let read = |flag: &str, path: &Path| {
+        std::fs::read(path).map_err(|err| fail(flag, path, format!("cannot read: {err}")))
+    };
+    for path in tsa_ca {
+        trust
+            .add_anchors(&read("--tsa-ca", path)?)
+            .map_err(|why| fail("--tsa-ca", path, why))?;
+    }
+    for path in tsa_certs {
+        trust
+            .add_certificates(&read("--tsa-cert", path)?)
+            .map_err(|why| fail("--tsa-cert", path, why))?;
+    }
+    Ok(trust)
 }
 
 /// Loads a trusted public key (hex file -> raw 32 bytes). `flag` names the CLI flag in errors.

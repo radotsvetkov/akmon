@@ -260,6 +260,14 @@ pub fn human_lines(report: &BundleVerifyReportV1) -> Vec<String> {
                 .to_owned(),
         );
     }
+    if report.timestamps.is_empty() {
+        push("trusted timestamps: none".to_owned());
+    } else {
+        push("trusted timestamps:".to_owned());
+        for timestamp in &report.timestamps {
+            push(format!("  - {}", timestamp.line()));
+        }
+    }
     let meta = &report.unsigned_metadata;
     push(format!(
         "unsigned metadata (not covered by any signature): producer={} {} created_at={} ended_at={}",
@@ -287,12 +295,15 @@ fn is_policy_category(category: &str) -> bool {
         CAPTURE_REQUIREMENT_CATEGORY, OPERATOR_INVALID_CATEGORY, OPERATOR_REQUIREMENT_CATEGORY,
         SIGNATURE_INVALID_CATEGORY, SIGNATURE_REQUIREMENT_CATEGORY,
     };
+    use crate::timestamp::{TIMESTAMP_INVALID_CATEGORY, TIMESTAMP_REQUIREMENT_CATEGORY};
     [
         CAPTURE_REQUIREMENT_CATEGORY,
         OPERATOR_INVALID_CATEGORY,
         OPERATOR_REQUIREMENT_CATEGORY,
         SIGNATURE_INVALID_CATEGORY,
         SIGNATURE_REQUIREMENT_CATEGORY,
+        TIMESTAMP_INVALID_CATEGORY,
+        TIMESTAMP_REQUIREMENT_CATEGORY,
     ]
     .contains(&category)
 }
@@ -452,6 +463,8 @@ mod tests {
             activity_window: None,
             redacted_objects: RedactionSummary::default(),
             completeness_note: crate::report::COMPLETENESS_NOTE.to_owned(),
+            timestamps: Vec::new(),
+            timestamp_verified: false,
         }
     }
 

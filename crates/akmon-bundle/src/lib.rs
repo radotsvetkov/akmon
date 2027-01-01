@@ -11,6 +11,7 @@
 //!   and its human and Markdown renderings (see [`render`] and [`mod@markdown`]), with terminal-safe escaping of manifest strings (see [`sanitize`]).
 
 pub mod archive;
+mod base64;
 pub mod capture;
 pub mod error;
 pub mod events;
@@ -27,6 +28,7 @@ pub mod sanitize;
 pub mod sentinel;
 pub mod signing;
 pub mod spki;
+pub mod timestamp;
 pub mod verify;
 
 pub use archive::{
@@ -79,6 +81,10 @@ pub use signing::{
     verify_operator_attestations, verify_statement,
 };
 pub use spki::{ED25519_SPKI_DER_LEN, ed25519_spki_der, ed25519_spki_pem};
+pub use timestamp::{
+    MAX_TIMESTAMPS, MAX_TOKEN_BYTES, ManifestTimestamp, TimestampOutcome, TimestampReport,
+    TimestampRequest, TimestampTarget, TokenError, TsaTrust, check_new_token, token_from_response,
+};
 pub use verify::{
     BundleVerificationReport, BundleViolation, MAX_STORED_VIOLATIONS, verify_bundle,
     verify_bundle_strict,
