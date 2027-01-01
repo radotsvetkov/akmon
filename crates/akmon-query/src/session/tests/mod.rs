@@ -12,7 +12,7 @@ use super::*;
 
 use akmon_core::{
     FilesystemPolicyConfig, PatternRuleSet, PolicyConfig, PolicyEngine, PolicyEngineMode,
-    ToolPolicyConfig,
+    PolicyVerdict, ToolPolicyConfig,
 };
 use akmon_journal::{
     AttemptStatus, EventKind, Hash, HashAlgorithm, JournalError, MemoryObjectStore,

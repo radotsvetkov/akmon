@@ -65,14 +65,6 @@ pub async fn execute_single_tool_call(
     }
 }
 
-pub(super) fn tool_output_is_timeout(output: &ToolOutput) -> bool {
-    if let ToolOutput::Error { message, .. } = output {
-        let lower = message.to_ascii_lowercase();
-        return lower.contains("timed out") || lower.contains("timeout");
-    }
-    false
-}
-
 pub(super) fn summarize_tool_output(output: &ToolOutput) -> (bool, String) {
     match output {
         ToolOutput::Success { content } => (true, content.clone()),
@@ -381,48 +373,5 @@ where
         {
             self.modified_paths.push(pb);
         }
-    }
-
-    pub(super) fn record_tool_completion_metrics(&mut self, result: &ToolCallResult) {
-        self.reliability_metrics.tool_calls_total =
-            self.reliability_metrics.tool_calls_total.saturating_add(1);
-        if result.success {
-            self.reliability_metrics.tool_calls_success = self
-                .reliability_metrics
-                .tool_calls_success
-                .saturating_add(1);
-        } else {
-            self.reliability_metrics.tool_calls_failure = self
-                .reliability_metrics
-                .tool_calls_failure
-                .saturating_add(1);
-        }
-        self.reliability_metrics.tool_latency_ms_total = self
-            .reliability_metrics
-            .tool_latency_ms_total
-            .saturating_add(result.latency_ms);
-        self.tool_latency_samples_ms.push(result.latency_ms);
-
-        let total = self.reliability_metrics.tool_calls_total;
-        self.reliability_metrics.tool_latency_ms_avg = if total == 0 {
-            0
-        } else {
-            self.reliability_metrics.tool_latency_ms_total / total
-        };
-        self.reliability_metrics.tool_latency_ms_p95 = None;
-
-        if matches!(&result.output, ToolOutput::Error { .. })
-            && tool_output_is_timeout(&result.output)
-        {
-            self.reliability_metrics.timeouts_total =
-                self.reliability_metrics.timeouts_total.saturating_add(1);
-        }
-    }
-
-    pub(super) fn record_policy_denial(&mut self) {
-        self.reliability_metrics.policy_denials_total = self
-            .reliability_metrics
-            .policy_denials_total
-            .saturating_add(1);
     }
 }
