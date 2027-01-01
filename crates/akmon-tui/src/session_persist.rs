@@ -477,7 +477,13 @@ mod tests {
             )
             .expect("write");
             let loaded = load_session_file(&path).expect("load");
-            assert_eq!(loaded.started_at.to_rfc3339(), started_at);
+            let config = crate::app::tests::sample_config();
+            let app = TuiApp::new(config.clone());
+            let saved = save_session_snapshot(&app, &config, loaded.started_at, Some(dir.path()))
+                .expect("save");
+            let raw: serde_json::Value =
+                serde_json::from_slice(&fs::read(saved).expect("read")).expect("json");
+            assert_eq!(raw["started_at"], started_at);
         }
     }
 }
