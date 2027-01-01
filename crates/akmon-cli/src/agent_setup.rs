@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use akmon_config::AkmonGlobalConfig;
-use akmon_core::{McpServerConfig, Sandbox};
+use akmon_core::{McpServerConfig, Sandbox, redact_url};
 use akmon_models::{LlmConnectConfig, LlmProvider, ProviderError, ProviderResolutionTrace};
 use akmon_tools::{
     ApplyPatchTool, AskFollowupTool, EditTool, GitTool, ListDirectoryTool, MemoryWriteTool,
@@ -146,7 +146,7 @@ pub(crate) fn merged_mcp_server_configs(
     for url in &cli.mcp_server {
         if !servers.iter().any(|s| s.url == *url) {
             servers.push(McpServerConfig {
-                name: url.clone(),
+                name: redact_url(url),
                 url: url.clone(),
                 description: String::new(),
             });
@@ -164,7 +164,7 @@ pub(crate) async fn register_mcp_tools(
             Ok(mcp_tools) => {
                 eprintln!(
                     "akmon: MCP server {} — {} tools registered",
-                    server.url,
+                    redact_url(&server.url),
                     mcp_tools.len()
                 );
                 for t in mcp_tools {
@@ -172,7 +172,10 @@ pub(crate) async fn register_mcp_tools(
                 }
             }
             Err(e) => {
-                eprintln!("akmon: MCP server {} unavailable: {e}", server.url);
+                eprintln!(
+                    "akmon: MCP server {} unavailable: {e}",
+                    redact_url(&server.url)
+                );
             }
         }
     }

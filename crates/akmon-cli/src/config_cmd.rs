@@ -8,7 +8,7 @@ use akmon_config::{
     AkmonGlobalConfig, McpScope, McpServerEntry, append_akmon_gitignore_line, load_user_config,
     save_config_to, save_user_config,
 };
-use akmon_core::McpServerConfig;
+use akmon_core::{McpServerConfig, redact_url};
 use akmon_tools::discover_mcp_tools;
 use clap::Subcommand;
 use serde_json::json;
@@ -284,7 +284,7 @@ async fn run_config_inner(args: ConfigArgs, cli: &crate::Cli) -> Result<(), Stri
                     "openai_compatible_api_key": cfg.openai_compatible_api_key.as_ref().map(|k| mask_key(k)),
                     "architect": cfg.architect,
                     "policy": cfg.policy,
-                    "mcp": cfg.mcp,
+                    "mcp": redacted_mcp(&cfg),
                 });
                 let pretty = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
                 println!("{pretty}");
@@ -823,12 +823,17 @@ async fn model_test(args: &ConfigArgs, model_override: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// The configured MCP servers as they may be printed.
+fn redacted_mcp(cfg: &AkmonGlobalConfig) -> Vec<McpServerEntry> {
+    cfg.mcp.iter().map(McpServerEntry::redacted).collect()
+}
+
 async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
     let (_, mut cfg) = load_user_config().map_err(|e| e.to_string())?;
     match m {
         McpCmd::List => {
             if args.json {
-                let pretty = serde_json::to_string_pretty(&json!({ "mcp": cfg.mcp }))
+                let pretty = serde_json::to_string_pretty(&json!({ "mcp": redacted_mcp(&cfg) }))
                     .map_err(|e| e.to_string())?;
                 println!("{pretty}");
             } else {
@@ -836,14 +841,14 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                 for e in cfg.mcp.iter().filter(|e| e.scope == McpScope::User) {
                     let on = if e.enabled { "[on]" } else { "[off]" };
                     let n = &e.name;
-                    let u = &e.url;
+                    let u = redact_url(&e.url);
                     println!("  {n}  {u}  {on}");
                 }
                 println!("project scope:");
                 for e in cfg.mcp.iter().filter(|e| e.scope == McpScope::Project) {
                     let on = if e.enabled { "[on]" } else { "[off]" };
                     let n = &e.name;
-                    let u = &e.url;
+                    let u = redact_url(&e.url);
                     println!("  {n}  {u}  {on}");
                 }
             }
@@ -952,7 +957,7 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                             println!("{j}");
                         } else {
                             let n = &e.name;
-                            let u = &e.url;
+                            let u = redact_url(&e.url);
                             println!("{n}  {u}  ✓");
                         }
                     }
@@ -962,7 +967,7 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                             println!("{j}");
                         } else {
                             let n = &e.name;
-                            let u = &e.url;
+                            let u = redact_url(&e.url);
                             let st = r.status();
                             println!("{n}  {u}  ✗ status {st}");
                         }
@@ -973,7 +978,7 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                             println!("{j}");
                         } else {
                             let n = &e.name;
-                            let u = &e.url;
+                            let u = redact_url(&e.url);
                             println!("{n}  {u}  ✗ timeout");
                         }
                     }
@@ -986,11 +991,12 @@ async fn run_mcp(args: &ConfigArgs, m: &McpCmd) -> Result<(), String> {
                 return Err(format!("unknown server: {name}"));
             };
             if args.json {
-                let pretty = serde_json::to_string_pretty(e).map_err(|err| err.to_string())?;
+                let pretty =
+                    serde_json::to_string_pretty(&e.redacted()).map_err(|err| err.to_string())?;
                 println!("{pretty}");
             } else {
                 let n = &e.name;
-                let u = &e.url;
+                let u = redact_url(&e.url);
                 let en = e.enabled;
                 println!("name: {n}");
                 println!("url: {u}");

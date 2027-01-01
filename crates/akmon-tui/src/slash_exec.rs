@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use akmon_config::{AkmonGlobalConfig, McpScope};
-use akmon_core::match_model_cost_row;
+use akmon_core::{match_model_cost_row, redact_url};
 use akmon_models::{OllamaProbe, probe_ollama};
 use chrono::{DateTime, Utc};
 use tokio::sync::{Notify, mpsc};
@@ -736,7 +736,12 @@ fn build_mcp_overlay_lines(cfg: &AkmonGlobalConfig) -> Vec<String> {
                 McpScope::User => "user",
                 McpScope::Project => "project",
             };
-            lines.push(format!("  • {}  [{}]  {state}  {}", e.name, sc, e.url));
+            lines.push(format!(
+                "  • {}  [{}]  {state}  {}",
+                e.name,
+                sc,
+                redact_url(&e.url)
+            ));
         }
     }
     lines
@@ -1099,4 +1104,25 @@ pub fn format_session_list_row(s: &SessionSummary) -> String {
         .unwrap_or_else(|_| s.started_at.chars().take(16).collect());
     let id8: String = s.session_id.chars().take(8).collect();
     format!("{} {} {}", date, id8, s.first_message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_overlay_hides_url_credentials() {
+        let cfg = AkmonGlobalConfig {
+            mcp: vec![akmon_config::McpServerEntry {
+                name: "remote".into(),
+                url: "https://h.example/mcp?api_key=SECRET".into(),
+                enabled: true,
+                scope: McpScope::User,
+            }],
+            ..Default::default()
+        };
+        let text = build_mcp_overlay_lines(&cfg).join("\n");
+        assert!(text.contains("https://h.example/mcp"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+    }
 }

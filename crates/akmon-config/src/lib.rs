@@ -34,6 +34,17 @@ pub struct McpServerEntry {
     pub scope: McpScope,
 }
 
+impl McpServerEntry {
+    /// Copy for display: credentials in the URL (userinfo, query, fragment) are removed.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            url: akmon_core::redact_url(&self.url),
+            ..self.clone()
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -139,7 +150,7 @@ pub struct AkmonGlobalConfig {
 }
 
 impl AkmonGlobalConfig {
-    /// Masks secret values for display (`sk-ant-…` → `sk-ant-****`).
+    /// Masks secret values for display (`sk-ant-…` → `sk-ant-****`) and credentials in MCP URLs.
     pub fn display_masked_toml(&self) -> String {
         let mut c = self.clone();
         if let Some(ref k) = c.anthropic_api_key {
@@ -160,6 +171,7 @@ impl AkmonGlobalConfig {
         if let Some(ref k) = c.openai_compatible_api_key {
             c.openai_compatible_api_key = Some(mask_api_key(k));
         }
+        c.mcp = c.mcp.iter().map(McpServerEntry::redacted).collect();
         toml::to_string_pretty(&c).unwrap_or_else(|_| "# (invalid config)\n".into())
     }
 
@@ -459,6 +471,24 @@ mod tests {
         let s = c.display_masked_toml();
         assert!(!s.contains("abcdef123456"));
         assert!(s.contains("sk-ant-a"));
+    }
+
+    #[test]
+    fn show_redacts_mcp_url_credentials_without_changing_the_config() {
+        let url = "https://user:PASSWORD@h.example/mcp?api_key=SECRET";
+        let c = AkmonGlobalConfig {
+            mcp: vec![McpServerEntry {
+                name: "remote".into(),
+                url: url.into(),
+                enabled: true,
+                scope: McpScope::User,
+            }],
+            ..Default::default()
+        };
+        let s = c.display_masked_toml();
+        assert!(!s.contains("PASSWORD") && !s.contains("SECRET"), "{s}");
+        assert!(s.contains("h.example/mcp"), "{s}");
+        assert_eq!(c.mcp[0].url, url);
     }
 
     #[test]
