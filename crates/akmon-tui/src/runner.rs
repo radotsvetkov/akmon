@@ -807,7 +807,13 @@ fn handle_key(
                 });
             }
         };
+        let is_hidden = layout::terminal_too_small(Rect::new(0, 0, term_width, term_height));
         if let Some(ref mut dlg) = app.overlays.confirmation_dialog {
+            // The screen shows only a resize notice: nothing can be approved unseen.
+            let denies = matches!(key.code, KeyCode::Char('n' | 'N') | KeyCode::Esc);
+            if is_hidden && !denies {
+                return Ok(true);
+            }
             let (max_scroll, page) = crate::render::confirmation_scroll_limits(viewport, dlg);
             let scroll = dlg.scroll_offset.min(max_scroll);
             match key.code {
@@ -1420,7 +1426,7 @@ fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
     app.layout_rects = layout::compute_layout(area, show_ctx, input_inner, ac_h);
 
     if layout::terminal_too_small(area) {
-        paint_terminal_too_small(f, area);
+        paint_terminal_too_small(f, area, app.overlays.awaiting_confirmation);
         return;
     }
 
@@ -1989,6 +1995,50 @@ mod input_mouse_tests {
             Ok(UiCommand::DenyUnattended { .. })
         ));
         assert!(!app.overlays.awaiting_confirmation);
+    }
+
+    #[test]
+    fn nothing_can_be_approved_while_the_request_is_not_on_screen() {
+        use ratatui::backend::TestBackend;
+        for (width, height) in [(59, 30), (100, 15), (20, 5)] {
+            let mut app = TuiApp::new(cfg());
+            app.apply_agent_event(akmon_core::AgentEvent::ConfirmationRequired {
+                request: akmon_core::ConfirmationRequest::Shell {
+                    command: "rm -rf src".into(),
+                    cwd: "/work".into(),
+                },
+                diff_preview: None,
+            });
+            let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+            app.set_ui_command_tx(ui_tx);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let area = Rect::new(0, 0, width, height);
+            terminal.draw(|f| draw_frame(f, &mut app, area)).unwrap();
+            let cells = &terminal.backend().buffer().content;
+            let screen: String = cells.iter().map(|c| c.symbol()).collect();
+            assert!(screen.contains("Approval waiting"), "{screen}");
+
+            let config = Arc::new(Mutex::new(cfg()));
+            let interrupt = Arc::new(AtomicBool::new(false));
+            let (task_tx, _task_rx) = mpsc::unbounded_channel();
+            let (project_tx, _project_rx) = mpsc::unbounded_channel();
+            let press = |app: &mut TuiApp, code| {
+                let key = KeyEvent::new(code, KeyModifiers::NONE);
+                let jobs = project_tx.clone();
+                handle_key(app, key, width, height, &task_tx, &interrupt, &config, jobs).unwrap();
+            };
+            let allowing = "y1sS2YpPrR".chars().map(KeyCode::Char);
+            for code in allowing.chain([KeyCode::Tab, KeyCode::Enter]) {
+                press(&mut app, code);
+                assert!(ui_rx.try_recv().is_err(), "{code:?} at {width}x{height}");
+                assert!(app.overlays.awaiting_confirmation);
+            }
+            press(&mut app, KeyCode::Char('n'));
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(UiCommand::Confirm { allow: false, .. })
+            ));
+        }
     }
 
     #[test]

@@ -522,6 +522,7 @@ fn confirmation_short(
 ) -> Vec<Line<'static>> {
     let (label, subject) = match request {
         ConfirmationRequest::Shell { command, .. } => ("Shell command: ", command),
+        ConfirmationRequest::Git { command, .. } => ("Git command: ", command),
         ConfirmationRequest::NetworkFetch { url } => ("Network fetch: ", url),
         ConfirmationRequest::FileChange { path } => ("File change: ", path),
         ConfirmationRequest::Other { description } => ("", description),

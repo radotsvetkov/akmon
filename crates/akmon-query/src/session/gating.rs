@@ -31,13 +31,32 @@ pub(super) struct ApprovedSlot {
     pub(super) mcp_context: Option<McpAuditContext>,
 }
 
-/// Diff shown with a file-change prompt. Only for display: the path is escaped in the headers, so
-/// that it cannot add lines to the diff.
-async fn file_change_diff_preview(
-    sandbox: &Sandbox,
-    tool_name: &str,
-    args: &Value,
-) -> Option<String> {
+/// What a prompt shows besides the permission subject, so that nothing is approved unseen: a diff
+/// for file changes, the text of a memory, and the arguments of any tool whose permission does not
+/// already say all of it. Only for display.
+async fn call_preview(sandbox: &Sandbox, tool_name: &str, args: &Value) -> Option<String> {
+    let arguments = || {
+        let json = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+        format!("Tool: {}\nArguments: {json}", escape_inline(tool_name))
+    };
+    match tool_name {
+        // The request itself holds the whole command, path or URL.
+        "shell" | "git" | "read_file" | "list_directory" | "search" | "web_fetch" => None,
+        "memory_write" => match (args["title"].as_str(), args["content"].as_str()) {
+            (Some(title), Some(content)) => {
+                Some(format!("Title: {}\n\n{content}", escape_inline(title)))
+            }
+            _ => Some(arguments()),
+        },
+        // Without a diff the call would most likely fail, but the file may change before it runs.
+        _ => file_change_diff(sandbox, tool_name, args)
+            .await
+            .or_else(|| Some(arguments())),
+    }
+}
+
+/// Diff of a file-changing call. The path is escaped in the headers, so that it cannot add lines.
+async fn file_change_diff(sandbox: &Sandbox, tool_name: &str, args: &Value) -> Option<String> {
     match tool_name {
         "write_file" => {
             let path = args.get("path").and_then(|v| v.as_str())?;
@@ -375,8 +394,6 @@ Complete and verify the current file(s), then continue in the next turn.";
             );
             let session_id = self.config.session_id.to_string();
             let mut policy_denial_message: Option<String> = None;
-            let diff_preview =
-                file_change_diff_preview(self.sandbox.as_ref(), name.as_str(), &args).await;
             let mcp_policy_context =
                 self.tools[tool_idx]
                     .mcp_policy_context()
@@ -384,6 +401,9 @@ Complete and verify the current file(s), then continue in the next turn.";
                         server: ctx.server,
                         tool: ctx.tool,
                     });
+            let preview = call_preview(self.sandbox.as_ref(), &name, &args).await;
+            // Every git call has the same permission subject, `.`: the command tells them apart.
+            let git_command = (name == "git").then(|| akmon_tools::git_command_line(&args));
             if let Some(ctx) = &mcp_policy_context {
                 let configured = self.tools[tool_idx].mcp_configured_server();
                 let decision = self.policy.evaluate_mcp_automatic_recorded_as(
@@ -491,7 +511,10 @@ Complete and verify the current file(s), then continue in the next turn.";
             };
 
             for perm in perms {
-                if self.permission_allow_all_writes && matches!(perm, Permission::WriteFile { .. })
+                // Approval of all file writes does not cover git, which can discard or commit work.
+                if self.permission_allow_all_writes
+                    && git_command.is_none()
+                    && matches!(perm, Permission::WriteFile { .. })
                 {
                     let decision = self.policy.resolve_interactive(
                         session_id.as_str(),
@@ -557,7 +580,8 @@ Complete and verify the current file(s), then continue in the next turn.";
                     }
                     continue;
                 }
-                if self.permission_session_allowlist.contains(&perm) {
+                let remembered = (perm.clone(), git_command.clone());
+                if self.permission_session_allowlist.contains(&remembered) {
                     let decision = self.policy.resolve_interactive(
                         session_id.as_str(),
                         perm.clone(),
@@ -612,8 +636,18 @@ Complete and verify the current file(s), then continue in the next turn.";
                                 self.apply_event(
                                     event_tx,
                                     AgentEvent::ConfirmationRequired {
-                                        request: ConfirmationRequest::for_permission(&perm),
-                                        diff_preview: diff_preview.clone(),
+                                        request: match &git_command {
+                                            Some(command) => ConfirmationRequest::Git {
+                                                command: command.clone(),
+                                                cwd: self
+                                                    .sandbox
+                                                    .primary_root()
+                                                    .display()
+                                                    .to_string(),
+                                            },
+                                            None => ConfirmationRequest::for_permission(&perm),
+                                        },
+                                        diff_preview: preview.clone(),
                                     },
                                     task,
                                 )
@@ -683,9 +717,9 @@ Complete and verify the current file(s), then continue in the next turn.";
                                 );
                                 if reply.remember_for_session
                                     && decision.allowed
-                                    && !self.permission_session_allowlist.contains(&perm)
+                                    && !self.permission_session_allowlist.contains(&remembered)
                                 {
-                                    self.permission_session_allowlist.push(perm.clone());
+                                    self.permission_session_allowlist.push(remembered);
                                 }
                                 if reply.allow_all_writes_session && decision.allowed {
                                     self.permission_allow_all_writes = true;

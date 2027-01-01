@@ -1,5 +1,10 @@
 //! Word-wrapping using display width (CJK-aware via `unicode-width`).
 
+use std::borrow::Cow;
+use std::fmt::Write;
+
+use ratatui::style::Style;
+use ratatui::text::{Span, StyledGrapheme};
 use unicode_width::UnicodeWidthChar;
 
 /// Wraps `text` into lines that fit `width` display columns.
@@ -59,22 +64,79 @@ pub fn wrap_text(text: &str, width: u16) -> Vec<String> {
 /// Splits one line into rows of at most `width` columns without leaving anything out.
 ///
 /// Spaces are kept and words may be split: this is for text that must be shown exactly.
+///
+/// `ratatui` lays out whole grapheme clusters and cuts a row that is too wide, so clusters are
+/// what is measured here. Each counts for at least the sum of its characters, because a terminal
+/// that does not join an emoji sequence draws them one by one.
 #[must_use]
 pub(crate) fn hard_wrap(line: &str, width: usize) -> Vec<String> {
     let mut rows = vec![String::new()];
     let mut row_width = 0usize;
-    for ch in line.chars() {
-        let ch_width = ch.width().unwrap_or(0);
-        if row_width > 0 && row_width + ch_width > width {
+    let mut push = |piece: &str, piece_width: usize| {
+        if row_width > 0 && row_width + piece_width > width {
             rows.push(String::new());
             row_width = 0;
         }
         if let Some(row) = rows.last_mut() {
-            row.push(ch);
+            row.push_str(piece);
         }
-        row_width += ch_width;
+        row_width += piece_width;
+    };
+    for cluster in clusters(&Span::raw(line)) {
+        let sum: usize = cluster.chars().map(char_columns).sum();
+        let cluster_width = sum.max(columns(cluster));
+        if cluster_width <= width {
+            push(cluster, cluster_width);
+        } else {
+            // Some scripts join any number of characters. `ratatui` leaves such a cluster out.
+            for ch in cluster.chars() {
+                push(ch.encode_utf8(&mut [0; 4]), char_columns(ch));
+            }
+        }
     }
     rows
+}
+
+/// Escapes the clusters that take no column, which `ratatui` would leave out.
+#[must_use]
+pub(crate) fn show_zero_width(text: &str) -> Cow<'_, str> {
+    let span = Span::raw(text);
+    if clusters(&span).all(|cluster| columns(cluster) > 0) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for cluster in clusters(&span) {
+        if columns(cluster) > 0 {
+            out.push_str(cluster);
+            continue;
+        }
+        for ch in cluster.chars() {
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "\\u{{{:04x}}}", u32::from(ch));
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The grapheme clusters of `span`, as `ratatui` puts them into cells.
+fn clusters<'a>(span: &'a Span<'a>) -> impl Iterator<Item = &'a str> {
+    span.styled_graphemes(Style::default())
+        .map(|StyledGrapheme { symbol, .. }| symbol)
+}
+
+/// Columns that `ratatui` gives to `text`. It uses another version of `unicode-width` than this
+/// crate, with other results for some sequences.
+#[must_use]
+pub(crate) fn columns(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// Most columns that `ch` adds to a row: a variation selector can widen the character before it.
+fn char_columns(ch: char) -> usize {
+    match ch {
+        '\u{fe0f}' => 1,
+        _ => columns(ch.encode_utf8(&mut [0; 4])),
+    }
 }
 
 /// Replaces tabs, which a terminal cell cannot hold.
@@ -127,6 +189,42 @@ mod tests {
         assert_eq!(rows.concat(), line);
         assert!(rows.iter().all(|r| display_width_str(r) <= 7), "{rows:?}");
         assert_eq!(hard_wrap("", 7), [""]);
+    }
+
+    /// Sequences whose width differs from the sum of their characters, or that form one cluster of
+    /// any length.
+    #[test]
+    fn no_row_is_wider_than_ratatui_allows() {
+        for unit in [
+            "\u{2764}\u{fe0f}",
+            "#\u{fe0f}\u{20e3}",
+            "\u{1f1e9}\u{1f1ea}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{2764}\u{fe0f}\u{200d}",
+            "\u{1100}",
+            "\u{0915}\u{094d}",
+            "e\u{301}",
+            "\u{6f22}",
+        ] {
+            for prefix in ["", "x"] {
+                let line = format!("{prefix}{}END", unit.repeat(60));
+                for width in [7, 20, 54] {
+                    let rows = hard_wrap(&line, width);
+                    assert_eq!(rows.concat(), line);
+                    for row in &rows {
+                        let drawn: usize = clusters(&Span::raw(row.as_str())).map(columns).sum();
+                        assert!(drawn <= width, "{unit:?} at {width}: {row:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clusters_without_a_column_are_escaped() {
+        assert!(matches!(show_zero_width("e\u{301} x"), Cow::Borrowed(_)));
+        assert_eq!(show_zero_width("a\u{1161}b"), "a\\u{1161}b");
     }
 
     #[test]

@@ -24,6 +24,13 @@ pub enum ConfirmationRequest {
         /// Working directory.
         cwd: String,
     },
+    /// Run the `git` tool.
+    Git {
+        /// Full git command line, quoted like a shell command.
+        command: String,
+        /// Repository directory.
+        cwd: String,
+    },
     /// Fetch a URL.
     NetworkFetch {
         /// Requested URL.
@@ -64,7 +71,8 @@ impl ConfirmationRequest {
     #[must_use]
     pub fn description(&self) -> String {
         match self {
-            Self::Shell { command, cwd } => shell_text(command, cwd),
+            Self::Shell { command, cwd } => command_text("Shell", command, cwd),
+            Self::Git { command, cwd } => command_text("Git", command, cwd),
             Self::NetworkFetch { url } => fetch_text(url),
             Self::FileChange { path } => file_text(path),
             Self::Other { description } => description.clone(),
@@ -77,7 +85,11 @@ impl ConfirmationRequest {
     pub fn terminal_text(&self) -> String {
         let (mut text, subject) = match self {
             Self::Shell { command, cwd } => (
-                shell_text(&escape_inline(command), &escape_inline(cwd)),
+                command_text("Shell", &escape_inline(command), &escape_inline(cwd)),
+                command.as_str(),
+            ),
+            Self::Git { command, cwd } => (
+                command_text("Git", &escape_inline(command), &escape_inline(cwd)),
                 command.as_str(),
             ),
             Self::NetworkFetch { url } => (fetch_text(&escape_inline(url)), url.as_str()),
@@ -111,7 +123,9 @@ impl ConfirmationRequest {
     pub fn has_hidden_characters(&self) -> bool {
         let is_escaped = |s: &str| matches!(escape_inline(s), std::borrow::Cow::Owned(_));
         match self {
-            Self::Shell { command, cwd } => is_escaped(command) || is_escaped(cwd),
+            Self::Shell { command, cwd } | Self::Git { command, cwd } => {
+                is_escaped(command) || is_escaped(cwd)
+            }
             Self::NetworkFetch { url } => is_escaped(url),
             Self::FileChange { path } => is_escaped(path),
             Self::Other { description } => {
@@ -121,9 +135,9 @@ impl ConfirmationRequest {
     }
 }
 
-fn shell_text(command: &str, cwd: &str) -> String {
+fn command_text(kind: &str, command: &str, cwd: &str) -> String {
     format!(
-        "Shell command requires confirmation.\n  Proposed command:\n    {command}\n  Working directory: {cwd}"
+        "{kind} command requires confirmation.\n  Proposed command:\n    {command}\n  Working directory: {cwd}"
     )
 }
 
@@ -179,7 +193,8 @@ pub enum AgentEvent {
         /// What is to be approved. Its text comes from the model: show it only through
         /// [`ConfirmationRequest::terminal_text`] or after escaping each field.
         request: ConfirmationRequest,
-        /// Plain unified diff for file-changing tools. Escape it before display.
+        /// What the tool would write or send: a unified diff, or its other arguments. Escape it
+        /// before display.
         diff_preview: Option<String>,
     },
     /// Context summarization has started (history compaction before the summary model call).

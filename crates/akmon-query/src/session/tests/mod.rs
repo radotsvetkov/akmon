@@ -1,5 +1,6 @@
 //! Session tests: shared mock providers, tools and journals. The tests are in the submodules.
 
+mod approvals;
 mod gating;
 mod journal_gates;
 mod journal_lifecycle;

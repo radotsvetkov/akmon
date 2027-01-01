@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use akmon_core::{ConfirmationRequest, escape_inline, escape_text};
 
-use super::wrap::{expand_tabs, hard_wrap};
+use super::wrap::{columns, expand_tabs, hard_wrap, show_zero_width};
 use crate::layout::centered_rect;
 use crate::state::{ConfirmChoice, ConfirmationDialog, OperationType};
 
@@ -16,8 +16,8 @@ const RED: ratatui::style::Color = ratatui::style::Color::Rgb(244, 71, 71);
 const GREY: ratatui::style::Color = ratatui::style::Color::Rgb(204, 204, 204);
 const AMBER: ratatui::style::Color = ratatui::style::Color::Rgb(245, 158, 11);
 
-/// Longest prefix that the prefix choice can show in full.
-const MAX_PREFIX_CHARS: usize = 30;
+/// Widest prefix that the prefix choice can show in full.
+const MAX_PREFIX_COLUMNS: usize = 30;
 
 /// First word of `command`, for the choice to allow every command that starts with it
 /// (`npm run dev` → `npm`).
@@ -29,8 +29,13 @@ pub fn shell_prefix_hint(command: &str) -> Option<String> {
     command
         .split_whitespace()
         .next()
-        .filter(|word| word.chars().count() <= MAX_PREFIX_CHARS && escape_inline(word) == *word)
+        .filter(|word| columns(word) <= MAX_PREFIX_COLUMNS && visible(word) == **word)
         .map(str::to_owned)
+}
+
+/// `value` on one line with every character visible, also those that the terminal UI would drop.
+fn visible(value: &str) -> String {
+    show_zero_width(&escape_inline(value)).into_owned()
 }
 
 /// Centered modal for `ask_followup`: question text + optional suggestions + live draft preview.
@@ -205,6 +210,10 @@ fn choice_lines(dlg: &ConfirmationDialog) -> Vec<Line<'static>> {
                 shell_prefix_hint(command).unwrap_or_default()
             ),
         ),
+        OperationType::RunGit { .. } => (
+            " [s] Remember for session (this exact git command only) ",
+            dlg.broad_choice_label.clone(),
+        ),
         _ => (
             " [s] Remember for session (same request shape as this) ",
             dlg.broad_choice_label.clone(),
@@ -275,14 +284,14 @@ fn body_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
     let red = Style::default().fg(RED).add_modifier(Modifier::BOLD);
     let mut lines = Vec::new();
     let mut push = |text: &str, style: Style| {
-        for row in hard_wrap(&expand_tabs(text), width) {
+        for row in hard_wrap(&show_zero_width(&expand_tabs(text)), width) {
             lines.push(Line::from(Span::styled(row, style)));
         }
     };
 
     // The label shares a row with the text, so that the first row already shows the request.
     let mut field = |label: &str, value: &str, style: Style| {
-        let shown = escape_inline(value);
+        let shown = visible(value);
         push(&format!("{label}: {shown}"), style);
         if shown != value {
             push(ConfirmationRequest::HIDDEN_CHARACTERS_WARNING, red);
@@ -304,8 +313,11 @@ fn body_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
             }
             field("Working directory", cwd, grey);
         }
+        OperationType::RunGit { command, cwd } => {
+            field("Git command", command, amber);
+            field("Working directory", cwd, grey);
+        }
         OperationType::WebFetch { url } => field("Network fetch", url, grey),
-        OperationType::GitCommit { message, .. } => field("Git commit", message, grey),
         OperationType::Generic { description } => {
             for line in escape_text(description).lines() {
                 push(line, grey);
@@ -352,6 +364,10 @@ pub fn dialog_from_confirmation(
     let diff_owned = diff.map(ToString::to_string);
     let op = match request {
         ConfirmationRequest::Shell { command, cwd } => OperationType::RunShell {
+            command: command.clone(),
+            cwd: cwd.clone(),
+        },
+        ConfirmationRequest::Git { command, cwd } => OperationType::RunGit {
             command: command.clone(),
             cwd: cwd.clone(),
         },
@@ -451,6 +467,59 @@ mod tests {
             assert!(seen.contains(word.as_str()), "{word}");
         }
         assert!(seen.contains("xEND"));
+    }
+
+    /// Characters that `ratatui` measures together, drops, or draws wider than their sum.
+    #[test]
+    fn no_sequence_hides_part_of_a_command() {
+        for unit in [
+            "\u{2764}\u{fe0f}",
+            "#\u{fe0f}\u{20e3}",
+            "\u{1f1e9}\u{1f1ea}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1100}",
+            "\u{0915}\u{094d}",
+            "a\u{1161}",
+            "\u{fff0}",
+            "\u{6f22}",
+        ] {
+            let command = format!("git add {} ../secret.pem end.txt", unit.repeat(50));
+            for (width, height) in [(60, 9), (80, 30), (100, 30), (120, 40)] {
+                let mut dlg = shell(&command);
+                let viewport = Rect::new(0, 0, width, height);
+                let (max, _) = confirmation_scroll_limits(viewport, &dlg);
+                let mut seen = String::new();
+                for offset in 0..=max {
+                    dlg.scroll_offset = offset;
+                    let rows = screen(&dlg, width, height);
+                    // Every window starts with a new row; the last one shows the rest.
+                    let inside = rows.iter().skip_while(|r| !r.contains("Approve")).skip(1);
+                    let take = if offset == max { rows.len() } else { 1 };
+                    seen.extend(inside.take(take).map(String::as_str));
+                }
+                let seen = seen.replace(' ', "");
+                let expected = visible(&command).replace(' ', "");
+                assert!(
+                    seen.contains(&expected),
+                    "{unit:?} at {width}x{height}\nexpected {expected}\nseen {seen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_git_command_is_shown_and_offers_no_broad_choice() {
+        let request = ConfirmationRequest::Git {
+            command: "git restore .".into(),
+            cwd: "/work".into(),
+        };
+        let dlg = dialog_from_confirmation(&request, None);
+        assert!(!dlg.broad_choice_enabled);
+        let rows = screen(&dlg, 100, 30).join("\n");
+        assert!(rows.contains("Git command: git restore ."), "{rows}");
+        assert!(rows.contains("this exact git command only"), "{rows}");
+        assert!(!rows.contains("file writes"), "{rows}");
     }
 
     #[test]

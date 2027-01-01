@@ -24,12 +24,12 @@ pub enum OperationType {
         /// Directory the command runs in.
         cwd: String,
     },
-    /// Git commit (future).
-    GitCommit {
-        /// Proposed message.
-        message: String,
-        /// Staged paths.
-        files: Vec<String>,
+    /// Call of the `git` tool.
+    RunGit {
+        /// Full git command line.
+        command: String,
+        /// Repository directory.
+        cwd: String,
     },
     /// HTTP fetch.
     WebFetch {

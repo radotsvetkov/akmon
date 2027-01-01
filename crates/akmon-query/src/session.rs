@@ -175,8 +175,9 @@ where
     /// When `true`, project system prompts are read-only (plan mode); tools should match.
     plan_mode: bool,
     /// Permissions the user allowed with “remember for session”; checked with equality against
-    /// each new request (same path, same shell command string, etc.) before prompting again.
-    permission_session_allowlist: Vec<Permission>,
+    /// each new request (same path, same shell command string, etc.) before prompting again. For the
+    /// `git` tool the second part is the command line, because its permission is always `.`.
+    permission_session_allowlist: Vec<(Permission, Option<String>)>,
     /// User chose “allow all writes” in the permission dialog for this session.
     permission_allow_all_writes: bool,
     /// Shell command prefixes approved for the whole session (from “allow prefix” in the dialog).

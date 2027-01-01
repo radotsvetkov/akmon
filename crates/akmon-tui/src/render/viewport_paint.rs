@@ -3,7 +3,7 @@
 use akmon_core::ContextScan;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::welcome::render_welcome;
 
@@ -44,12 +44,18 @@ pub fn paint_message_viewport(
     }
 }
 
-/// "Terminal too small" centered notice.
-pub fn paint_terminal_too_small(f: &mut ratatui::Frame<'_>, area: Rect) {
-    let msg = "Terminal too small — resize to at least 80×24";
+/// "Terminal too small" centered notice. It says so when an approval is waiting.
+pub fn paint_terminal_too_small(f: &mut ratatui::Frame<'_>, area: Rect, approval_waiting: bool) {
+    let msg = if approval_waiting {
+        "Approval waiting — enlarge the terminal to read it, or press n to deny"
+    } else {
+        "Terminal too small — resize to at least 80×24"
+    };
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(msg).alignment(ratatui::layout::Alignment::Center),
+        Paragraph::new(msg)
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: true }),
         area,
     );
 }

@@ -11,17 +11,21 @@ use std::fmt::Write;
 /// Escapes `value` so that it stays on one line and every character in it can be seen.
 ///
 /// C0 controls (line breaks and tabs included) and DEL become `\xNN`. C1 controls, bidirectional
-/// controls and other invisible characters become `\u{NNNN}`. Backslashes are kept as they are.
+/// controls, spaces other than U+0020 and other invisible characters become `\u{NNNN}`. So do
+/// variation selectors, which change how wide the character before them is drawn. Backslashes are
+/// kept as they are.
 #[must_use]
 pub fn escape_inline(value: &str) -> Cow<'_, str> {
-    escape(value, |ch| ch.is_control() || is_invisible(ch))
+    escape(value, |ch| {
+        ch.is_control() || is_invisible(ch) || (ch.is_whitespace() && ch != ' ')
+    })
 }
 
 /// Escapes prose and multi-line output, keeping line breaks and tabs.
 ///
 /// Like [`escape_inline`], but `\r\n` becomes a plain line break, and the invisible characters
-/// that ordinary text needs (joiners in emoji and in several scripts, soft hyphens, Arabic number
-/// signs) are kept. They cannot move or hide other text.
+/// that ordinary text needs (joiners and variation selectors in emoji and in several scripts, soft
+/// hyphens, Arabic number signs) are kept, as are all spaces. They cannot move or hide other text.
 #[must_use]
 pub fn escape_text(value: &str) -> Cow<'_, str> {
     let value = if value.contains("\r\n") {
@@ -65,11 +69,14 @@ fn escape(value: &str, needs_escape: impl Fn(char) -> bool) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Format (Cf), bidi and filler characters that draw nothing or reorder their surroundings.
+/// Characters that draw nothing, or that reorder or resize their surroundings: format (Cf) and bidi
+/// characters, all of Unicode's `Default_Ignorable_Code_Point`, glyphs that are blank by design, and
+/// the keycap mark U+20E3.
 fn is_invisible(ch: char) -> bool {
     matches!(
         u32::from(ch),
         0x00AD
+            | 0x034F
             | 0x0600..=0x0605
             | 0x061C
             | 0x06DD
@@ -77,21 +84,27 @@ fn is_invisible(ch: char) -> bool {
             | 0x0890..=0x0891
             | 0x08E2
             | 0x115F..=0x1160
-            | 0x180E
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
             | 0x200B..=0x200F
             | 0x2028..=0x202E
             | 0x2060..=0x206F
+            | 0x20E3
+            | 0x2800
             | 0x3164
+            | 0xFE00..=0xFE0F
             | 0xFEFF
             | 0xFFA0
-            | 0xFFF9..=0xFFFB
+            | 0xFFF0..=0xFFFB
             | 0x110BD
             | 0x110CD
             | 0x13430..=0x1343F
+            | 0x13441..=0x13442
+            | 0x16FE4
             | 0x1BCA0..=0x1BCA3
+            | 0x1D159
             | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
+            | 0xE0000..=0xE0FFF
     )
 }
 
@@ -99,15 +112,26 @@ fn is_needed_by_prose(ch: char) -> bool {
     matches!(
         u32::from(ch),
         0x00AD
+            | 0x034F
             | 0x0600..=0x0605
             | 0x06DD
             | 0x070F
             | 0x0890..=0x0891
             | 0x08E2
             | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180D
+            | 0x180F
             | 0x200C..=0x200D
+            | 0x20E3
+            | 0x2800
             | 0x3164
+            | 0xFE00..=0xFE0F
             | 0xFFA0
+            | 0x13441..=0x13442
+            | 0x16FE4
+            | 0x1D159
+            | 0xE0100..=0xE01EF
     )
 }
 
@@ -129,6 +153,52 @@ mod tests {
             escape_inline("rm\x1b[2K\r\n\tx\u{7f}\u{9b}\u{202e}\u{200d}\u{e0041}"),
             "rm\\x1b[2K\\x0d\\x0a\\x09x\\x7f\\u{009b}\\u{202e}\\u{200d}\\u{e0041}"
         );
+    }
+
+    /// Characters that are no control characters and still cannot be seen, or change the width of
+    /// their neighbours.
+    #[test]
+    fn inline_shows_ignorable_and_blank_characters() {
+        for ch in [
+            '\u{00a0}',
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{2003}',
+            '\u{200b}',
+            '\u{20e3}',
+            '\u{2800}',
+            '\u{3000}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{13441}',
+            '\u{16fe4}',
+            '\u{1d159}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e0101}',
+            '\u{e0fff}',
+        ] {
+            let code = u32::from(ch);
+            assert_eq!(
+                escape_inline(&format!("touch a{ch}b")),
+                format!("touch a\\u{{{code:04x}}}b")
+            );
+        }
+    }
+
+    #[test]
+    fn text_keeps_emoji_and_script_sequences() {
+        let prose = "\u{2764}\u{fe0f} 1\u{fe0f}\u{20e3} \u{845b}\u{e0101} \u{2800}\u{a0}x";
+        assert_eq!(escape_text(prose), prose);
+        assert!(!prose.chars().any(is_unsafe_in_terminal));
+        assert_eq!(escape_text("a\u{fff0}\u{e0002}"), "a\\u{fff0}\\u{e0002}");
     }
 
     #[test]
