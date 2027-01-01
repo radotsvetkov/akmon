@@ -10,7 +10,7 @@ use akmon_core::{
 };
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::{ModelToolCall, invalid_tool_arguments};
-use akmon_tools::{McpPolicyContext, ToolOutput, unified_diff_text};
+use akmon_tools::{McpPolicyContext, ToolOutput, memory_write_path, unified_diff_text};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -47,7 +47,9 @@ async fn call_preview(sandbox: &Sandbox, tool_name: &str, args: &Value) -> Optio
         "shell" | "git" | "read_file" | "list_directory" | "search" | "web_fetch" => None,
         "memory_write" => match (args["title"].as_str(), args["content"].as_str()) {
             (Some(title), Some(content)) => {
-                Some(format!("Title: {}\n\n{content}", escape_inline(title)))
+                let note = replaced_memory_note(sandbox, args).await;
+                let preview = format!("Title: {}\n\n{content}", escape_inline(title));
+                Some(with_note(note.as_deref(), &preview))
             }
             _ => Some(arguments()),
         },
@@ -68,13 +70,13 @@ async fn file_change_diff(sandbox: &Sandbox, tool_name: &str, args: &Value) -> O
                 Ok(full) => existing_text(&full).await,
                 // A new file: all of its content is shown as added.
                 Err(SandboxError::Canonicalize(e)) if e.kind() == ErrorKind::NotFound => {
-                    (String::new(), String::new())
+                    (None, String::new())
                 }
-                Err(SandboxError::Canonicalize(e)) => (unreadable_note(&e), String::new()),
+                Err(SandboxError::Canonicalize(e)) => (Some(unreadable_note(&e)), String::new()),
                 Err(SandboxError::PathEscape { .. }) => return None,
             };
             let diff = unified_diff_text(&old, new_c, &escape_inline(path));
-            Some(format!("{note}{diff}"))
+            Some(with_note(note.as_deref(), &diff))
         }
         "edit" => {
             let path = args.get("path").and_then(|v| v.as_str())?;
@@ -103,30 +105,51 @@ async fn file_change_diff(sandbox: &Sandbox, tool_name: &str, args: &Value) -> O
 
 /// Text that a write would replace. When it cannot be shown, a note says what is there instead, so
 /// that the diff does not look like the one of a new file.
-async fn existing_text(path: &Path) -> (String, String) {
+async fn existing_text(path: &Path) -> (Option<String>, String) {
     match tokio::fs::read(path).await {
         Ok(bytes) => {
             let size = bytes.len();
             match String::from_utf8(bytes) {
-                Ok(text) => (String::new(), text),
+                Ok(text) => (None, text),
                 Err(_) => {
                     let note = format!(
-                        "Replaces an existing file of {size} bytes that is not UTF-8 text. Its content is not shown.\n\n"
+                        "Replaces an existing file of {size} bytes that is not UTF-8 text. Its content is not shown."
                     );
-                    (note, String::new())
+                    (Some(note), String::new())
                 }
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => (String::new(), String::new()),
-        Err(e) => (unreadable_note(&e), String::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => (None, String::new()),
+        Err(e) => (Some(unreadable_note(&e)), String::new()),
     }
 }
 
 fn unreadable_note(error: &std::io::Error) -> String {
     format!(
-        "This path could not be read ({}), so it may hold a file that is replaced. Its content is not shown.\n\n",
+        "This path could not be read ({}), so it may hold a file that is replaced. Its content is not shown.",
         error.kind()
     )
+}
+
+/// `preview` with `note` before and after it: a terminal shows the last rows, a window the first.
+fn with_note(note: Option<&str>, preview: &str) -> String {
+    match note {
+        Some(note) => format!("{note}\n\n{}\n\n{note}", preview.trim_end_matches('\n')),
+        None => preview.to_owned(),
+    }
+}
+
+/// Says that `memory_write` with `args` replaces a memory. Similar titles share a file.
+async fn replaced_memory_note(sandbox: &Sandbox, args: &Value) -> Option<String> {
+    let path = memory_write_path(sandbox.primary_root(), args)?;
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(existing) => Some(format!(
+            "Replaces an existing memory of {} bytes. Its content is not shown.",
+            existing.len()
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => Some(unreadable_note(&e)),
+    }
 }
 
 /// `decision` value of a journaled permission gate.

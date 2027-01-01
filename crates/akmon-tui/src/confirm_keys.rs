@@ -2,7 +2,8 @@
 //!
 //! Keys typed before the user could read the prompt must not approve anything. So a prompt takes
 //! approving keys only after it was on screen for [`ANSWER_DELAY`] without typing, starts on Deny,
-//! and asks for Enter after any choice that lasts for the whole session.
+//! and asks for Enter after any choice that lasts for the whole session. Keys can wait in the
+//! terminal while a frame is drawn, so [`KeyTiming`] says when a key was pressed at the earliest.
 
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,58 @@ use crate::state::{ConfirmChoice, ConfirmationDialog, OperationType};
 
 /// How long a prompt must be on screen without typing before a key can approve it.
 pub(crate) const ANSWER_DELAY: Duration = Duration::from_millis(500);
+
+/// A key that repeats within this time after it approved a prompt is taken as still held down.
+const HELD_KEY_GAP: Duration = Duration::from_secs(1);
+
+/// What is known about the moment in which a key was pressed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeyTiming {
+    /// The key was pressed after this: no input was waiting then.
+    pub(crate) earliest: Instant,
+    /// When the key was read.
+    pub(crate) read: Instant,
+    /// More input came together with the key, as in pasted text.
+    pub(crate) is_part_of_burst: bool,
+}
+
+#[cfg(test)]
+impl KeyTiming {
+    /// A single key that was read as soon as it was pressed.
+    pub(crate) fn at(now: Instant) -> Self {
+        Self {
+            earliest: now,
+            read: now,
+            is_part_of_burst: false,
+        }
+    }
+}
+
+/// The key that approved the last prompt, until it is released.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeldKey {
+    code: KeyCode,
+    last_seen: Instant,
+}
+
+impl HeldKey {
+    pub(crate) fn new(code: KeyCode, now: Instant) -> Self {
+        Self {
+            code,
+            last_seen: now,
+        }
+    }
+
+    /// Whether `key` is a repetition of this key and not a new press.
+    pub(crate) fn repeats(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let is_repeat =
+            key.code == self.code && now.saturating_duration_since(self.last_seen) < HELD_KEY_GAP;
+        if is_repeat {
+            self.last_seen = now;
+        }
+        is_repeat
+    }
+}
 
 /// A final answer to a permission prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +91,7 @@ pub(crate) fn press(
     dlg: &mut ConfirmationDialog,
     key: KeyEvent,
     limits: ScrollLimits,
-    now: Instant,
+    timing: KeyTiming,
 ) -> Option<Answer> {
     let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
     let scroll = dlg.scroll_offset.min(limits.max);
@@ -52,7 +105,9 @@ pub(crate) fn press(
         }
         KeyCode::Up => dlg.scroll_offset = scroll.saturating_sub(1),
         KeyCode::Down => dlg.scroll_offset = scroll.saturating_add(1).min(limits.max),
-        _ if !dlg.takes_answers(now) => dlg.restart_answer_delay(now),
+        _ if timing.is_part_of_burst || !dlg.takes_answers(timing.earliest) => {
+            dlg.restart_answer_delay(timing.read);
+        }
         KeyCode::Char('k') if plain => dlg.scroll_offset = scroll.saturating_sub(1),
         KeyCode::Char('j') if plain => {
             dlg.scroll_offset = scroll.saturating_add(1).min(limits.max);
@@ -74,7 +129,7 @@ pub(crate) fn press(
             dlg.selected_option = ConfirmChoice::AllowBroad;
         }
         // Not an answer: the user is typing something else.
-        _ => dlg.restart_answer_delay(now),
+        _ => dlg.restart_answer_delay(timing.read),
     }
     None
 }
@@ -138,7 +193,7 @@ mod tests {
         dlg.quiet_since = Some(now);
         keys.into_iter().find_map(|key| {
             now += gap;
-            press(dlg, key, LIMITS, now)
+            press(dlg, key, LIMITS, KeyTiming::at(now))
         })
     }
 
@@ -158,11 +213,60 @@ mod tests {
     fn a_prompt_that_was_never_drawn_can_only_be_denied() {
         let later = Instant::now() + ANSWER_DELAY * 10;
         let mut dlg = write();
-        assert_eq!(press(&mut dlg, char_key('y'), LIMITS, later), None);
         assert_eq!(
-            press(&mut dlg, char_key('n'), LIMITS, later),
+            press(&mut dlg, char_key('y'), LIMITS, KeyTiming::at(later)),
+            None
+        );
+        assert_eq!(
+            press(&mut dlg, char_key('n'), LIMITS, KeyTiming::at(later)),
             Some(Answer::Deny)
         );
+    }
+
+    /// A slow frame or a stopped process: the keys are read late, but were typed early.
+    #[test]
+    fn keys_that_may_have_waited_in_the_terminal_do_not_approve() {
+        let shown = Instant::now();
+        for key in ['y', 'p', 's', '1'] {
+            let mut dlg = write();
+            dlg.mark_shown(shown);
+            let timing = KeyTiming {
+                earliest: shown + ANSWER_DELAY / 2,
+                read: shown + ANSWER_DELAY * 4,
+                is_part_of_burst: false,
+            };
+            assert_eq!(press(&mut dlg, char_key(key), LIMITS, timing), None);
+            assert_eq!(dlg.selected_option, ConfirmChoice::Deny);
+            // The delay starts again from when the key was read.
+            assert!(!dlg.takes_answers(shown + ANSWER_DELAY * 4));
+        }
+    }
+
+    #[test]
+    fn a_key_that_arrives_together_with_other_input_is_no_answer() {
+        let shown = Instant::now();
+        let mut dlg = write();
+        dlg.mark_shown(shown);
+        let timing = KeyTiming {
+            is_part_of_burst: true,
+            ..KeyTiming::at(shown + ANSWER_DELAY * 2)
+        };
+        assert_eq!(press(&mut dlg, char_key('y'), LIMITS, timing), None);
+        assert_eq!(press(&mut dlg, char_key('s'), LIMITS, timing), None);
+        assert_eq!(dlg.selected_option, ConfirmChoice::Deny);
+    }
+
+    #[test]
+    fn a_held_key_repeats_until_it_is_released() {
+        let start = Instant::now();
+        let mut held = HeldKey::new(KeyCode::Char('y'), start);
+        let mut now = start + Duration::from_millis(900);
+        for _ in 0..50 {
+            assert!(held.repeats(char_key('y'), now));
+            now += Duration::from_millis(40);
+        }
+        assert!(!held.repeats(char_key('s'), now));
+        assert!(!held.repeats(char_key('y'), now + HELD_KEY_GAP));
     }
 
     #[test]
@@ -235,7 +339,8 @@ mod tests {
         let start = Instant::now();
         dlg.mark_shown(start);
         let down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
-        press(&mut dlg, down, LIMITS, start + ANSWER_DELAY / 2);
+        let timing = KeyTiming::at(start + ANSWER_DELAY / 2);
+        press(&mut dlg, down, LIMITS, timing);
         assert_eq!(dlg.scroll_offset, 3);
         assert!(dlg.takes_answers(start + ANSWER_DELAY));
     }

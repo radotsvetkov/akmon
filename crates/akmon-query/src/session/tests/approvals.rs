@@ -212,6 +212,7 @@ async fn replacing_a_file_that_cannot_be_shown_does_not_look_like_a_new_file() {
         "{}",
         previews[0]
     );
+    assert!(previews[0].ends_with("Its content is not shown."));
     assert!(previews[1].starts_with("This path could not be read"));
     assert!(previews[2].starts_with("---") && previews[2].contains("-old"));
     assert!(previews[3].starts_with("---") && previews[3].contains("+new"));

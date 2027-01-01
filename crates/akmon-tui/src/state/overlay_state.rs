@@ -1,5 +1,6 @@
 //! Overlay/modal and slash-autocomplete state.
 
+use crate::confirm_keys::HeldKey;
 use crate::slash::SlashCommand;
 use crate::state::ConfirmationDialog;
 
@@ -92,6 +93,8 @@ pub struct OverlayState {
     pub awaiting_confirmation: bool,
     /// Optional confirmation dialog details.
     pub confirmation_dialog: Option<ConfirmationDialog>,
+    /// Key that approved the last prompt, as long as it may still be held down.
+    pub(crate) held_key: Option<HeldKey>,
     /// Ask-followup answer mode active.
     pub awaiting_question: bool,
     /// Pending question payload.
@@ -110,6 +113,7 @@ impl Default for OverlayState {
             overlay: Overlay::None,
             awaiting_confirmation: false,
             confirmation_dialog: None,
+            held_key: None,
             awaiting_question: false,
             question_prompt: None,
             slash_ac_selected: 0,

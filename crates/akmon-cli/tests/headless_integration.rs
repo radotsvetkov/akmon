@@ -713,3 +713,50 @@ fn terminal_output_is_escaped_and_the_record_is_not() {
     let recorded = String::from_utf8_lossy(&recorded).into_owned();
     assert!(recorded.contains(ANSWER), "{recorded:?}");
 }
+
+/// Memories with similar titles share a file, so a new one can replace another.
+#[test]
+fn a_request_says_when_a_memory_would_be_replaced() {
+    for existing in [false, true] {
+        let env = Env::new();
+        let args = json!({ "type": "project", "title": "Deploy key!", "content": "new" });
+        if existing {
+            let root = env.project.path().canonicalize().expect("project");
+            let earlier = json!({ "type": "project", "title": "Deploy key", "content": "old" });
+            let path = akmon_tools::memory_write_path(&root, &earlier).expect("memory path");
+            let home = std::env::home_dir().expect("home");
+            let path = env
+                .home
+                .path()
+                .join(path.strip_prefix(home).expect("below home"));
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("memory dir");
+            std::fs::write(path, "old important note").expect("memory");
+        }
+        let call = Reply::Tool("memory_write", args, 10, 2);
+        let url = mock_provider(vec![call, Reply::Text("done", 20, 3)]);
+        let out = env.run(&url, &["--task", "remember"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("  | Title: Deploy key!"), "{stderr}");
+        assert_eq!(
+            stderr.contains("Replaces an existing memory of 18 bytes"),
+            existing,
+            "{stderr}"
+        );
+    }
+}
+
+/// Logs must stay searchable: no row breaks, and no question that nobody can answer.
+#[test]
+fn a_request_without_a_terminal_is_logged_once_in_whole_lines() {
+    let env = Env::new();
+    let path = format!("{}/out.txt", "long-directory-name".repeat(10));
+    let args = json!({ "path": path, "content": "hi\n" });
+    let call = Reply::Tool("write_file", args, 10, 2);
+    let url = mock_provider(vec![call, Reply::Text("done", 20, 3)]);
+    let out = env.run(&url, &["--task", "write"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let request = "File change requires confirmation.";
+    assert_eq!(stderr.matches(request).count(), 1, "{stderr}");
+    assert!(stderr.contains(&format!("  Path: {path}\n")), "{stderr}");
+    assert!(stderr.contains("  | +hi"), "{stderr}");
+}

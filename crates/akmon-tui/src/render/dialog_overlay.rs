@@ -1,5 +1,8 @@
 //! Centered permission dialog (Tab / Enter / Esc).
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -100,7 +103,7 @@ pub fn render_question_overlay(
 
 /// Rows of a permission window: what is to be approved scrolls, the choices stay in place.
 struct DialogRows {
-    body: Vec<Line<'static>>,
+    body: Arc<Vec<Line<'static>>>,
     footer: Vec<Line<'static>>,
     /// Body rows that fit at once.
     body_height: usize,
@@ -111,16 +114,17 @@ impl DialogRows {
     const MIN_BODY: usize = 2;
 
     fn new(inner: Rect, dlg: &ConfirmationDialog) -> Self {
-        let body = body_lines(dlg, usize::from(inner.width.max(1)));
+        let width = usize::from(inner.width.max(1));
+        let body = cached_body(dlg, width);
         // One row between body and footer tells how much of the body is out of view.
         let free = usize::from(inner.height).saturating_sub(1);
         let room = free.saturating_sub(Self::MIN_BODY.min(body.len()));
-        let mut footer = choice_lines(dlg, usize::from(inner.width.max(1)));
+        let mut footer = choice_lines(dlg, width);
         if footer.len() <= room {
-            footer.extend(hint_lines());
+            footer.extend(hint_lines(dlg));
             footer.truncate(room);
         } else {
-            footer = vec![compact_choices(dlg)];
+            footer = vec![compact_choices(dlg, width)];
         }
         let body_height = free.saturating_sub(footer.len());
         Self {
@@ -234,8 +238,56 @@ fn choice_lines(dlg: &ConfirmationDialog, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The choices on one row, for windows too small to list them.
-fn compact_choices(dlg: &ConfirmationDialog) -> Line<'static> {
+/// [`body_lines`] of `dlg`, laid out once per width.
+fn cached_body(dlg: &ConfirmationDialog, width: usize) -> Arc<Vec<Line<'static>>> {
+    let mut cache = dlg.body_rows.borrow_mut();
+    if let Some((cached_width, rows)) = &*cache
+        && *cached_width == width
+    {
+        return Arc::clone(rows);
+    }
+    let rows = Arc::new(body_lines(dlg, width));
+    *cache = Some((width, Arc::clone(&rows)));
+    rows
+}
+
+/// The keys that answer `dlg`, for the lines outside the window.
+#[must_use]
+pub fn answer_keys_hint(dlg: &ConfirmationDialog) -> String {
+    format!("y once · {}, then Enter · n/Esc deny", selecting_keys(dlg))
+}
+
+/// The keys that select a choice for the session and do not answer yet.
+fn selecting_keys(dlg: &ConfirmationDialog) -> &'static str {
+    match &dlg.operation {
+        _ if !dlg.broad_choice_enabled => "s",
+        OperationType::RunShell { .. } => "s or r",
+        _ => "s or p",
+    }
+}
+
+/// The choices on one row, for windows too small to list them. A choice for the session is not
+/// final, so once it is selected the row says what Enter will do.
+fn compact_choices(dlg: &ConfirmationDialog, width: usize) -> Line<'static> {
+    let pending = match (dlg.selected_option, &dlg.operation) {
+        (ConfirmChoice::AllowAlways, _) => Some("Enter allows this all session".to_owned()),
+        (ConfirmChoice::AllowBroad, OperationType::RunShell { command, .. }) => Some(format!(
+            "Enter allows all `{}`",
+            shell_prefix_hint(command).unwrap_or_default()
+        )),
+        (ConfirmChoice::AllowBroad, _) => Some("Enter allows all file writes".to_owned()),
+        _ => None,
+    };
+    if let Some(mut text) = pending {
+        for extra in [" · Esc denies", " · Esc"] {
+            if columns(&text) + columns(extra) <= width {
+                text.push_str(extra);
+                break;
+            }
+        }
+        let style = Style::default().fg(AMBER).add_modifier(Modifier::BOLD);
+        return Line::from(Span::styled(text, style));
+    }
     let broad = match &dlg.operation {
         OperationType::RunShell { .. } => "[r] Prefix",
         _ => "[p] All writes",
@@ -262,11 +314,12 @@ fn compact_choices(dlg: &ConfirmationDialog) -> Line<'static> {
     Line::from(spans)
 }
 
-fn hint_lines() -> Vec<Line<'static>> {
+/// Each row fits the narrowest window.
+fn hint_lines(dlg: &ConfirmationDialog) -> Vec<Line<'static>> {
     [
-        "  Tab / Shift+Tab · ← / → — move focus    PgUp / PgDn / ↑ / ↓ — scroll",
-        "  y allows once · Esc or n denies · s, p and r select, then Enter confirms",
-        "  A prompt ignores typing until it was on screen for half a second.",
+        format!("  Keys: {}", answer_keys_hint(dlg)),
+        "  Tab ← → select · PgUp PgDn ↑ ↓ scroll".to_owned(),
+        "  Typing is ignored until the keyboard rests briefly.".to_owned(),
     ]
     .into_iter()
     .map(|hint| {
@@ -417,6 +470,7 @@ pub fn dialog_from_confirmation(
         broad_choice_enabled,
         broad_choice_label,
         quiet_since: None,
+        body_rows: RefCell::new(None),
     }
 }
 
@@ -619,5 +673,34 @@ mod tests {
         let rows = screen(&dlg, 100, 30).join("\n");
         assert!(rows.contains("+d(\"x\\u{e0101}\\u{e0102}\")"), "{rows}");
         assert!(rows.contains("contains 2 control or invisible"), "{rows}");
+    }
+
+    #[test]
+    fn hints_are_complete_and_true_at_the_smallest_width() {
+        let request = ConfirmationRequest::FileChange { path: "x1".into() };
+        let write = dialog_from_confirmation(&request, Some("+a"));
+        for (dlg, keys) in [(write, "s or p"), (shell("touch one"), "s or r")] {
+            for row in hint_lines(&dlg) {
+                assert!(row.width() <= 54, "{row:?}");
+            }
+            let rows = screen(&dlg, 60, 30).join("\n");
+            let hint = format!("y once · {keys}, then Enter · n/Esc deny");
+            assert!(rows.contains(&hint), "{rows}");
+        }
+    }
+
+    #[test]
+    fn a_small_window_says_what_enter_will_allow() {
+        let word = "./scripts/build-ok/evil-really";
+        let mut dlg = shell(&format!("{word} hi"));
+        dlg.selected_option = ConfirmChoice::AllowBroad;
+        let rows = screen(&dlg, 60, 5).join("\n");
+        assert!(
+            rows.contains(&format!("Enter allows all `{word}`")),
+            "{rows}"
+        );
+        dlg.selected_option = ConfirmChoice::AllowAlways;
+        let rows = screen(&dlg, 60, 5).join("\n");
+        assert!(rows.contains("Enter allows this all session"), "{rows}");
     }
 }

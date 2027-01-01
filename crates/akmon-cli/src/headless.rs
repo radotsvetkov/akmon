@@ -561,8 +561,8 @@ async fn run_event_printer(
                 request,
                 diff_preview,
             } => {
-                approval_prompt::show(&request, diff_preview.as_deref());
                 if let Some(reason) = no_approver {
+                    approval_prompt::show_denied(&request, diff_preview.as_deref());
                     eprintln!(
                         "akmon: denied: {reason}; allow it with a policy (--policy-profile, --policy-pack)"
                     );
@@ -575,6 +575,7 @@ async fn run_event_printer(
                         .await;
                     continue;
                 }
+                approval_prompt::show(&request, diff_preview.as_deref());
                 let reply = tokio::task::spawn_blocking(approval_prompt::ask)
                     .await
                     .unwrap_or_else(|_| InteractivePolicyReply::deny());

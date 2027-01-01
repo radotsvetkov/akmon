@@ -28,7 +28,7 @@ use crate::agent::{AgentTurn, BridgeMsg, run_agent_loop};
 use crate::app::{ExternalEditTarget, Overlay};
 use crate::command::{SessionSideEffect, UiCommand};
 use crate::config::TuiLaunchConfig;
-use crate::confirm_keys::{self, Answer};
+use crate::confirm_keys::{self, Answer, HeldKey, KeyTiming};
 use crate::cost_estimate::estimate_cost_usd_with_rows;
 use crate::layout::{self, rect_contains};
 use crate::message::TuiMessage;
@@ -37,9 +37,9 @@ use crate::overlay::{
     slash_autocomplete_row_count,
 };
 use crate::render::{
-    CostFrag, StatusParts, context_usage_percent, flatten_transcript, paint_message_viewport,
-    paint_terminal_too_small, render_confirmation_overlay, render_context_bar, render_header_bar,
-    render_question_overlay, render_status_bar,
+    CostFrag, StatusParts, answer_keys_hint, context_usage_percent, flatten_transcript,
+    paint_message_viewport, paint_terminal_too_small, render_confirmation_overlay,
+    render_context_bar, render_header_bar, render_question_overlay, render_status_bar,
 };
 use crate::session_persist::{
     save_finished_turn, save_session_snapshot, saved_sessions_directory_empty,
@@ -65,6 +65,9 @@ const WELCOME_SPARK_MS: u64 = 500;
 
 /// Poll interval when waiting for input or a blink tick.
 const POLL_TICK_MS: u64 = 50;
+
+/// Input that follows a key within this time was pasted or sent by a program, not typed.
+const BURST_GAP: Duration = Duration::from_millis(15);
 
 /// Content rows inside the compose border (3–8), from wrap-aware height so long lines do not spill.
 fn input_inner_rows_wrapped(buffer: &str, term_width: u16) -> u16 {
@@ -291,6 +294,8 @@ fn run_loop(
     let mut welcome_accum: u64 = 0;
     let mut spinner_accum: u64 = 0;
     let mut running = true;
+    // The last time at which no input was waiting to be read.
+    let mut no_input_at = Instant::now();
 
     let size = terminal.size().map_err(TuiRunError::Io)?;
     let msg_h = viewport_msg_h(size.width, size.height, app);
@@ -316,18 +321,17 @@ fn run_loop(
             app.recompute_scroll_after_append(msg_h2, size.width);
         }
         let area = Rect::new(0, 0, size.width, size.height);
-        terminal
-            .draw(|f| {
-                draw_frame(f, app, area);
-                replace_unsafe_cells(f.buffer_mut());
-            })
-            .map_err(TuiRunError::Io)?;
+        draw(terminal, app, area).map_err(TuiRunError::Io)?;
 
         let has_streaming = app
             .messages
             .iter()
             .any(|m| matches!(m, TuiMessage::Assistant { complete, .. } if !complete));
 
+        // Input that is waiting now was typed before this frame was on screen.
+        if !event::poll(Duration::ZERO).map_err(TuiRunError::Io)? {
+            no_input_at = Instant::now();
+        }
         let wait = Duration::from_millis(POLL_TICK_MS);
         if event::poll(wait).map_err(TuiRunError::Io)? {
             match event::read().map_err(TuiRunError::Io)? {
@@ -335,9 +339,17 @@ fn run_loop(
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
+                    let read = Instant::now();
+                    let timing = KeyTiming {
+                        earliest: no_input_at,
+                        read,
+                        is_part_of_burst: app.overlays.awaiting_confirmation
+                            && event::poll(BURST_GAP).map_err(TuiRunError::Io)?,
+                    };
                     running = handle_key(
                         app,
                         key,
+                        timing,
                         size.width,
                         size.height,
                         task_tx,
@@ -725,6 +737,7 @@ fn answer_confirmation(app: &mut TuiApp, answer: Answer) {
 fn handle_key(
     app: &mut TuiApp,
     key: KeyEvent,
+    timing: KeyTiming,
     term_width: u16,
     term_height: u16,
     task_tx: &mpsc::UnboundedSender<AgentTurn>,
@@ -821,7 +834,17 @@ fn handle_key(
             }
             let (max, page) = crate::render::confirmation_scroll_limits(viewport, dlg);
             let limits = confirm_keys::ScrollLimits { max, page };
-            if let Some(answer) = confirm_keys::press(dlg, key, limits, Instant::now()) {
+            if let Some(held) = &mut app.overlays.held_key
+                && held.repeats(key, timing.read)
+            {
+                dlg.restart_answer_delay(timing.read);
+                return Ok(true);
+            }
+            // Another key, or the same one after a pause: it was released.
+            app.overlays.held_key = None;
+            if let Some(answer) = confirm_keys::press(dlg, key, limits, timing) {
+                app.overlays.held_key =
+                    (answer != Answer::Deny).then(|| HeldKey::new(key.code, timing.read));
                 answer_confirmation(app, answer);
                 app.recompute_scroll_after_append(msg_h, term_width);
             }
@@ -1270,8 +1293,10 @@ fn status_bar_parts(app: &TuiApp) -> StatusParts {
     let mut hint = if let Some(ref s) = app.status_flash {
         s.clone()
     } else if app.overlays.awaiting_confirmation {
-        "Permission: Tab · Enter · y once · s session · p all writes · r shell prefix · n/Esc deny"
-            .into()
+        match &app.overlays.confirmation_dialog {
+            Some(dlg) => format!("Permission: {}", answer_keys_hint(dlg)),
+            None => String::new(),
+        }
     } else if app.runtime.agent_running {
         if let AgentDisplayState::Streaming { chars_received } = app.agent_display {
             format!("streaming {chars_received} chars")
@@ -1312,6 +1337,24 @@ fn replace_unsafe_cells(buffer: &mut ratatui::buffer::Buffer) {
             cell.set_symbol("\u{fffd}");
         }
     }
+}
+
+/// Draws a frame, and notes when a permission prompt has reached the screen.
+fn draw<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut TuiApp,
+    area: Rect,
+) -> std::io::Result<()> {
+    terminal.draw(|f| {
+        draw_frame(f, app, area);
+        replace_unsafe_cells(f.buffer_mut());
+    })?;
+    if !layout::terminal_too_small(area)
+        && let Some(dlg) = app.overlays.confirmation_dialog.as_mut()
+    {
+        dlg.mark_shown(Instant::now());
+    }
+    Ok(())
 }
 
 fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
@@ -1387,8 +1430,7 @@ fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     if app.overlays.awaiting_confirmation {
         draw_transcript_dim_layer(f, vp);
-        if let Some(dlg) = app.overlays.confirmation_dialog.as_mut() {
-            dlg.mark_shown(Instant::now());
+        if let Some(ref dlg) = app.overlays.confirmation_dialog {
             render_confirmation_overlay(f, vp, dlg);
         }
     } else if app.overlays.awaiting_question {
@@ -1419,8 +1461,12 @@ fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
     if app.overlays.awaiting_confirmation {
         app.input_body_inner = None;
         f.render_widget(Clear, inp);
+        let keys = app.overlays.confirmation_dialog.as_ref();
         let hint = Paragraph::new(Line::from(vec![Span::styled(
-            "  Compose locked — answer the permission prompt above (y allows once, Esc denies)",
+            format!(
+                "  Answer above: {}",
+                keys.map(answer_keys_hint).unwrap_or_default()
+            ),
             Style::default().fg(FG_MUTED),
         )]))
         .block(
@@ -1831,6 +1877,10 @@ mod input_mouse_tests {
     use crate::TuiApp;
     use crate::config::TuiLaunchConfig;
 
+    fn now() -> KeyTiming {
+        KeyTiming::at(Instant::now())
+    }
+
     fn cfg() -> TuiLaunchConfig {
         TuiLaunchConfig {
             version: "t".into(),
@@ -1882,6 +1932,7 @@ mod input_mouse_tests {
         let handled = handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            now(),
             80,
             24,
             &task_tx,
@@ -1913,7 +1964,7 @@ mod input_mouse_tests {
             app.set_ui_command_tx(ui_tx);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let area = Rect::new(0, 0, width, height);
-            terminal.draw(|f| draw_frame(f, &mut app, area)).unwrap();
+            draw(&mut terminal, &mut app, area).unwrap();
             let cells = &terminal.backend().buffer().content;
             let screen: String = cells.iter().map(|c| c.symbol()).collect();
             assert!(screen.contains("Approval waiting"), "{screen}");
@@ -1925,7 +1976,18 @@ mod input_mouse_tests {
             let press = |app: &mut TuiApp, code| {
                 let key = KeyEvent::new(code, KeyModifiers::NONE);
                 let jobs = project_tx.clone();
-                handle_key(app, key, width, height, &task_tx, &interrupt, &config, jobs).unwrap();
+                handle_key(
+                    app,
+                    key,
+                    now(),
+                    width,
+                    height,
+                    &task_tx,
+                    &interrupt,
+                    &config,
+                    jobs,
+                )
+                .unwrap();
             };
             let allowing = "y1sS2YpPrR".chars().map(KeyCode::Char);
             for code in allowing.chain([KeyCode::Tab, KeyCode::Enter]) {
@@ -1961,12 +2023,24 @@ mod input_mouse_tests {
                 diff_preview: Some("+a".into()),
             });
             let mut press = |app: &mut TuiApp, code| {
-                terminal.draw(|f| draw_frame(f, app, area)).unwrap();
+                draw(&mut terminal, app, area).unwrap();
                 let key = KeyEvent::new(code, KeyModifiers::NONE);
                 let jobs = project_tx.clone();
-                handle_key(app, key, width, height, &task_tx, &interrupt, &config, jobs).unwrap();
+                handle_key(
+                    app,
+                    key,
+                    now(),
+                    width,
+                    height,
+                    &task_tx,
+                    &interrupt,
+                    &config,
+                    jobs,
+                )
+                .unwrap();
             };
-            for code in "please y1".chars().map(KeyCode::Char) {
+            // A `y` that is still held down after the first prompt repeats here.
+            for code in "ypleasey1".chars().map(KeyCode::Char) {
                 press(&mut app, code);
             }
             press(&mut app, KeyCode::Enter);
@@ -2022,13 +2096,21 @@ mod input_mouse_tests {
         let mut screens = Vec::new();
         for _ in 0..20 {
             let area = Rect::new(0, 0, width, height);
-            terminal.draw(|f| draw_frame(f, &mut app, area)).unwrap();
+            draw(&mut terminal, &mut app, area).unwrap();
             let cells = &terminal.backend().buffer().content;
             screens.push(cells.iter().map(|c| c.symbol()).collect::<String>());
             let key = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
             let jobs = project_tx.clone();
             handle_key(
-                &mut app, key, width, height, &task_tx, &interrupt, &config, jobs,
+                &mut app,
+                key,
+                now(),
+                width,
+                height,
+                &task_tx,
+                &interrupt,
+                &config,
+                jobs,
             )
             .unwrap();
         }

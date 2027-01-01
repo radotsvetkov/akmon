@@ -46,7 +46,8 @@ pub fn escape_text(value: &str) -> Cow<'_, str> {
 /// Escapes what a user is asked to approve, and counts the characters that had to be escaped.
 ///
 /// Like [`escape_text`], but every invisible character is shown, because text can be hidden in
-/// them. Only a single variation selector or joiner inside an emoji stays as it is.
+/// them, and so are spaces other than U+0020. Two things stay as they are: a single variation
+/// selector or joiner inside an emoji, and a single ideographic or no-break space next to text.
 #[must_use]
 pub fn escape_preview(value: &str) -> (String, usize) {
     let value = value.replace("\r\n", "\n");
@@ -68,9 +69,17 @@ pub fn escape_preview(value: &str) -> (String, usize) {
             }
             _ => false,
         };
+        let is_text = |ch: char| !ch.is_whitespace() && !ch.is_control() && !is_invisible(ch);
+        let separates_text = matches!(ch, '\u{3000}' | '\u{00a0}' | '\u{202f}')
+            && last.is_some_and(is_text)
+            && chars.peek().copied().is_some_and(is_text);
         let is_hidden = match ch {
             '\n' | '\t' => false,
-            _ => ch.is_control() || (is_invisible(ch) && !in_emoji),
+            _ => {
+                ch.is_control()
+                    || (is_invisible(ch) && !in_emoji)
+                    || (ch.is_whitespace() && ch != ' ' && !separates_text)
+            }
         };
         if is_hidden {
             hidden += 1;
@@ -261,6 +270,8 @@ mod tests {
             "\u{1f469}\u{200d}\u{1f4bb}",
             "\u{1f469}\u{1f3fd}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}",
             "a\r\n\tb",
+            "+\u{3000}\u{6f22}\u{5b57}\u{3000}\u{6f22}",
+            "oui\u{a0}! non\u{202f}?",
         ] {
             assert_eq!(escape_preview(emoji), (emoji.replace("\r\n", "\n"), 0));
         }
@@ -277,6 +288,8 @@ mod tests {
                 "a\\u{3164}\\u{00ad}\\u{200b}\\x1b",
                 4,
             ),
+            ("x\u{2003}\u{2000}y", "x\\u{2003}\\u{2000}y", 2),
+            ("x\u{3000}\u{a0}y", "x\\u{3000}\\u{00a0}y", 2),
         ] {
             assert_eq!(escape_preview(text), (shown.to_owned(), count));
         }

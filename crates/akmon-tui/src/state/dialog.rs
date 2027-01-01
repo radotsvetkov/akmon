@@ -1,6 +1,10 @@
 //! Permission / confirmation overlay model.
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::Instant;
+
+use ratatui::text::Line;
 
 use crate::confirm_keys::ANSWER_DELAY;
 
@@ -82,6 +86,8 @@ pub struct ConfirmationDialog {
     pub broad_choice_label: String,
     /// Since when the prompt is on screen without typing. [`None`] while it is not on screen.
     pub quiet_since: Option<Instant>,
+    /// The request laid out for a width. A large diff takes too long to lay out for every frame.
+    pub(crate) body_rows: RefCell<Option<(usize, Arc<Vec<Line<'static>>>)>>,
 }
 
 impl ConfirmationDialog {

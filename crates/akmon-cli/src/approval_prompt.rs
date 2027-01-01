@@ -5,7 +5,7 @@
 //! question is discarded.
 
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use akmon_core::{ConfirmationRequest, InteractivePolicyReply, PolicyVerdict, escape_preview};
 use akmon_tools::diff_line_color;
@@ -15,18 +15,28 @@ use akmon_tui::{prompt_rows, terminal_columns};
 const PREVIEW_MARKER: &str = "  | ";
 /// Starts the second and later rows of a request line that is wider than the terminal.
 const CONTINUATION: &str = "    ";
-/// Time in which typing that ran into the prompt is still discarded.
-const SETTLE: Duration = Duration::from_millis(500);
+/// The question is asked once nothing was typed for this long.
+const QUIET: Duration = Duration::from_millis(500);
 
 /// Prints the request and its preview to stderr.
 pub(crate) fn show(request: &ConfirmationRequest, preview: Option<&str>) {
     eprint!("{}", render(request, preview, terminal_columns()));
 }
 
+/// Prints a request that nobody can answer: once, and in whole lines, for logs.
+pub(crate) fn show_denied(request: &ConfirmationRequest, preview: Option<&str>) {
+    let mut out = format!("{}\n", request.terminal_text());
+    if let Some(preview) = preview {
+        for line in escape_preview(preview).0.lines() {
+            out.push_str(&format!("{PREVIEW_MARKER}{line}\n"));
+        }
+    }
+    eprint!("{out}");
+}
+
 /// Asks for an answer on the terminal. Blocks until a line is entered.
 pub(crate) fn ask() -> InteractivePolicyReply {
-    std::thread::sleep(SETTLE);
-    discard_pending_input();
+    wait_for_quiet_keyboard();
     eprint!("Allow? [y=once / Y=remember session / n=N]: ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
@@ -48,20 +58,45 @@ fn parse_answer(line: &str) -> InteractivePolicyReply {
     }
 }
 
-/// Drops what was typed but not read yet, unfinished lines included.
-#[cfg(unix)]
-fn discard_pending_input() {
-    // Without a terminal there is no prompt, so there is nothing to do when this fails.
-    let _ = flush_input(std::io::stdin());
+/// Discards input until nothing was typed for [`QUIET`].
+///
+/// Discarding once is not enough: it could cut `easy` down to `y`.
+fn wait_for_quiet_keyboard() {
+    let mut quiet_since = Instant::now();
+    while quiet_since.elapsed() < QUIET {
+        std::thread::sleep(Duration::from_millis(20));
+        if discard_input(std::io::stdin()) {
+            quiet_since = Instant::now();
+        }
+    }
 }
 
+/// Drops what was typed but not read yet, unfinished lines included, and returns whether there was
+/// any. Without a terminal there is no question, so errors count as no input.
 #[cfg(unix)]
-fn flush_input(terminal: impl std::os::fd::AsFd) -> rustix::io::Result<()> {
-    rustix::termios::tcflush(terminal, rustix::termios::QueueSelector::IFlush)
+fn discard_input(terminal: impl std::os::fd::AsFd) -> bool {
+    use rustix::termios::{LocalModes, OptionalActions, QueueSelector};
+    use rustix::termios::{tcflush, tcgetattr, tcsetattr};
+
+    let Ok(modes) = tcgetattr(&terminal) else {
+        return false;
+    };
+    // The terminal counts an unfinished line only while line editing is off. Signals stay on.
+    let mut counting = modes.clone();
+    counting.local_modes.remove(LocalModes::ICANON);
+    let _ = tcsetattr(&terminal, OptionalActions::Now, &counting);
+    let waiting = rustix::io::ioctl_fionread(&terminal).unwrap_or(0);
+    let _ = tcsetattr(&terminal, OptionalActions::Now, &modes);
+    if waiting > 0 {
+        let _ = tcflush(&terminal, QueueSelector::IFlush);
+    }
+    waiting > 0
 }
 
 #[cfg(not(unix))]
-fn discard_pending_input() {}
+fn discard_input(_terminal: std::io::Stdin) -> bool {
+    false
+}
 
 /// The request and its preview in rows of at most `columns` columns.
 fn render(request: &ConfirmationRequest, preview: Option<&str>, columns: usize) -> String {
@@ -218,7 +253,13 @@ mod tests {
         // The echo shows that the terminal has taken the input.
         let mut echo = [0u8; 7];
         std::io::Read::read_exact(&mut keyboard, &mut echo).expect("echo");
-        flush_input(&terminal).expect("flush");
+        assert!(discard_input(&terminal));
+        assert!(!discard_input(&terminal));
+        // An unfinished line alone is noticed too.
+        keyboard.write_all(b"e").expect("type");
+        std::io::Read::read_exact(&mut keyboard, &mut [0u8; 1]).expect("echo");
+        assert!(discard_input(&terminal));
+        assert!(!discard_input(&terminal));
         keyboard.write_all(b"n\n").expect("answer");
         let mut line = String::new();
         BufReader::new(File::from(terminal))
