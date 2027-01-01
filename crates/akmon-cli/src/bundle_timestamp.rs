@@ -85,6 +85,10 @@ struct BundleTimestampReportV1 {
     gen_time: Option<String>,
     /// `true` when the token verified under a supplied `--tsa-ca`.
     tsa_verified: bool,
+    /// For target `signature`: always `false`, because this command has no public key to check the
+    /// stamped signature with. The timestamp counts only for a verifier who verifies that signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_checked: Option<bool>,
     /// Always `not_checked`.
     revocation: String,
     /// Timestamps in the bundle now.
@@ -291,6 +295,7 @@ fn timestamp(args: &BundleTimestampArgs) -> Result<BundleTimestampReportV1, Fail
         bundle_path: String::new(),
         session_id: contents.manifest.session.id.clone(),
         target: target_name.to_owned(),
+        signature_checked: key_id.is_some().then_some(false),
         key_id,
         query_path: None,
         gen_time: None,
@@ -375,6 +380,11 @@ fn print_human(args: &BundleTimestampArgs, report: &BundleTimestampReportV1) {
     );
     let time = report.gen_time.as_deref().unwrap_or_default();
     eprintln!("  {}", describe(time, report.tsa_verified));
+    if report.signature_checked == Some(false) {
+        eprintln!(
+            "  the signature itself was not checked here; the timestamp counts only if that signature verifies with --verify-key"
+        );
+    }
     eprintln!("  timestamps: {}", report.timestamp_count);
     eprintln!("  verifiers check it with their own copy of the TSA's CA certificate:");
     eprintln!(

@@ -602,6 +602,102 @@ fn t_prove_openssl_exports_timestamps_only_when_there_are_any() {
     assert!(!run(command).status.success());
 }
 
+/// A token need not carry its signer certificate. The printed command must then ask for it.
+#[test]
+fn t_prove_openssl_asks_for_a_certificate_that_the_token_lacks() {
+    let fixture = Fixture::sealed();
+    let statement = fixture.signature_statement();
+    let mut builder = fixture.signer.token(&statement);
+    builder.certificates.clear();
+    std::fs::write(fixture.path("t.der"), builder.build()).expect("write");
+    ok(&fixture.timestamp(&["--token", &fixture.arg("t.der")]));
+    let prove = |format: &str| {
+        let out = akmon(&[
+            "bundle",
+            "prove-openssl",
+            &fixture.arg("b.akmon"),
+            "--verify-key",
+            &fixture.arg("signer.pub"),
+            "--out-dir",
+            &fixture.arg("proof"),
+            "--format",
+            format,
+        ]);
+        ok(&out);
+        out
+    };
+    let report: Value = serde_json::from_slice(&prove("json").stdout).expect("json");
+    let exported = &report["timestamps"][0];
+    assert_eq!(exported["needs_tsa_certificate"], true);
+    let command = exported["openssl_command"].as_str().expect("command");
+    assert!(command.contains(" -untrusted tsa-cert.pem "), "{command}");
+    let text = stderr(&prove("human"));
+    assert!(
+        text.contains("the token does not carry it") && text.contains("--tsa-cert"),
+        "{text}"
+    );
+
+    let Some(bin) = openssl() else { return };
+    std::fs::copy(fixture.path("ca.pem"), fixture.path("tsa-ca.pem")).expect("copy");
+    std::fs::write(fixture.path("tsa-cert.pem"), fixture.signer.pem()).expect("write");
+    let out = Command::new("/bin/sh")
+        .args(["-c", &command.replacen("openssl", &format!("'{bin}'"), 1)])
+        .current_dir(fixture.dir.path())
+        .output()
+        .expect("run openssl");
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// Stamping has no public key, so it must not let a damaged signature look checked.
+#[test]
+fn t_stamping_a_signature_says_that_the_signature_was_not_checked() {
+    let fixture = Fixture::sealed();
+    let path = fixture.path("b.akmon");
+    let mut file = std::fs::File::open(&path).expect("open");
+    let mut contents = read_bundle(&mut file, &ReadBundleOptions::default()).expect("read");
+    let signatures = contents.manifest.signatures.as_mut().expect("signatures");
+    signatures[0].signature = "00".repeat(64);
+    write_bundle(
+        &mut std::fs::File::create(&path).expect("create"),
+        &contents.manifest,
+        &contents.events,
+        &contents.objects,
+        &WriteBundleOptions::default(),
+    )
+    .expect("write");
+    let stamp = |target: &str, statement: &[u8], format: &str| {
+        std::fs::write(
+            fixture.path("t.der"),
+            fixture.signer.token(statement).build(),
+        )
+        .expect("write");
+        let out = fixture.timestamp(&[
+            "--token",
+            &fixture.arg("t.der"),
+            "--tsa-ca",
+            &fixture.arg("ca.pem"),
+            "--target",
+            target,
+            "--format",
+            format,
+        ]);
+        ok(&out);
+        out
+    };
+    let statement = fixture.signature_statement();
+    let text = stderr(&stamp("signature", &statement, "human"));
+    assert!(
+        text.contains("the signature itself was not checked here"),
+        "{text}"
+    );
+    let json = |out: Output| serde_json::from_slice::<Value>(&out.stdout).expect("json");
+    let report = json(stamp("signature", &statement, "json"));
+    assert_eq!(report["signature_checked"], false);
+    let head = fixture.statement(&TimestampTarget::HeadStatement);
+    let report = json(stamp("head-statement", &head, "json"));
+    assert!(report.get("signature_checked").is_none(), "{report:#}");
+}
+
 /// End to end with tokens made by OpenSSL instead of the test TSA.
 #[test]
 fn t_tokens_from_a_local_openssl_tsa_verify() {
