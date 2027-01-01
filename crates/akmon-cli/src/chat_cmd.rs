@@ -11,11 +11,10 @@ use akmon_tui::TuiLaunchConfig;
 use crate::agent_setup::{
     coalesce_opt, effective_ollama_url, exit_resume_session_error, load_user_global_config,
     merged_cli_model, merged_mcp_server_configs, planner_model_for_tui, resolve_audit_log_path,
-    resolve_resume_session_id, seed_project_dot_akmon_if_applicable,
+    resolve_resumed_session, seed_project_dot_akmon_if_applicable,
 };
 use crate::cli_args::Cli;
 use crate::project_root::load_akmon_md;
-use crate::session_transcript;
 
 const NEEDS_TERMINAL: &str = "the interactive agent needs a terminal. Run one task without it: \
 akmon --task \"...\". Create signed evidence from a trace: akmon seal --help";
@@ -46,23 +45,15 @@ pub(crate) async fn run_chat(cli: &Cli, project_root: &Path, has_git_root: bool)
     let has_akmon_md = project_root.join("AKMON.md").is_file();
 
     let mode_label = if cli.yes { "AUTO" } else { "INTERACTIVE" };
-    let resolved_resume = match resolve_resume_session_id(cli, project_root) {
+    let resumed = match resolve_resumed_session(cli, project_root) {
         Ok(x) => x,
         Err(e) => {
             exit_resume_session_error(cli, e);
         }
     };
-    let session_id = resolved_resume.unwrap_or_else(uuid::Uuid::new_v4);
-    let resume_messages = if resolved_resume.is_some() {
-        match session_transcript::load_resume_messages(session_id, project_root) {
-            Ok(m) => Some(model_messages_to_tui(m)),
-            Err(e) => {
-                eprintln!("akmon: warning: could not load session transcript: {e}");
-                None
-            }
-        }
-    } else {
-        None
+    let (session_id, resume_messages) = match resumed {
+        Some((id, messages)) => (id, Some(model_messages_to_tui(messages))),
+        None => (uuid::Uuid::new_v4(), None),
     };
     let audit_log_path = resolve_audit_log_path(project_root, session_id, cli.audit_log.clone());
 
@@ -113,8 +104,8 @@ pub(crate) async fn run_chat(cli: &Cli, project_root: &Path, has_git_root: bool)
         planner_model: planner_model_for_tui(cli),
         display_theme: global.display.theme,
         session_display_name: cli.session_name.clone(),
+        journal_resume: resume_messages.is_some(),
         resume_messages,
-        journal_resume: resolved_resume.is_some(),
         model_estimates: global.model_estimates.clone(),
     };
     match akmon_tui::run_interactive(tui_config).await {

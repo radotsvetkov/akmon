@@ -373,6 +373,49 @@ fn architect_continue_keeps_the_resumed_conversation() {
     }
 }
 
+#[test]
+fn a_session_that_cannot_be_loaded_is_an_error_and_starts_nothing() {
+    let env = Env::new();
+    let (url, requests) = recording_provider(vec![Reply::Text("noted", 5, 1)]);
+    let recorded = stdout_report(&env.run(&url, &["--output", "json", "--task", "remember"]));
+    let recorded = recorded["session_id"].as_str().expect("id").to_owned();
+    let unknown = Uuid::new_v4().to_string();
+    let elsewhere = tempdir().expect("other project");
+
+    for (dir, id, reason) in [
+        (env.project.path(), &unknown, "no saved conversation at"),
+        (elsewhere.path(), &recorded, "belongs to another project"),
+    ] {
+        let run = |args: &[&str]| {
+            env.command(&url)
+                .current_dir(dir)
+                .args(["--session", id])
+                .args(args)
+                .output()
+                .expect("run akmon")
+        };
+        let out = run(&["--output", "json", "--task", "x"]);
+        assert_ne!(out.status.code(), Some(0), "{reason}");
+        let report = stdout_report(&out);
+        assert_eq!(report["status"], "error", "{report}");
+        assert!(report.get("resumed_session_id").is_none(), "{report}");
+        assert!(
+            report["error"].as_str().is_some_and(|e| e.contains(reason)),
+            "{report}"
+        );
+
+        let out = run(&["--task", "x"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!("cannot continue session {id}")) && stderr.contains(reason),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("as new session"), "{stderr}");
+    }
+    assert_eq!(requests.lock().expect("requests").len(), 1);
+}
+
 /// `[model_estimates]` pricing of 1 USD per million input tokens for the mock models.
 fn price_mock_models(env: &Env) {
     let dir = env.home.path().join(".akmon");

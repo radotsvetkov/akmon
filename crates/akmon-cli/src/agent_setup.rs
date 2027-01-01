@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use akmon_config::AkmonGlobalConfig;
 use akmon_core::{McpServerConfig, Sandbox, redact_url};
-use akmon_models::{LlmConnectConfig, LlmProvider, ProviderError, ProviderResolutionTrace};
+use akmon_models::{
+    LlmConnectConfig, LlmProvider, Message, ProviderError, ProviderResolutionTrace,
+};
 use akmon_tools::{
     ApplyPatchTool, AskFollowupTool, EditTool, GitTool, ListDirectoryTool, MemoryWriteTool,
     PatchTool, ReadFileTool, SearchTool, ShellTool, TodoWriteTool, WebFetchTool, WriteFileTool,
@@ -27,7 +29,7 @@ pub(crate) fn exit_early_config_error(cli: &Cli, error: String, text_exit_code: 
     std::process::exit(text_exit_code);
 }
 
-/// [`resolve_resume_session_id`] failure (text mode prints two lines).
+/// [`resolve_resumed_session`] failure (text mode prints two lines).
 pub(crate) fn exit_resume_session_error(cli: &Cli, e: String) -> ! {
     if cli.output == OutputFormat::Json {
         print_json_early_error_and_exit(format!("{e}\nStart a new session: akmon"));
@@ -278,10 +280,7 @@ pub(crate) fn resolve_audit_log_path(
     }
 }
 
-pub(crate) fn resolve_resume_session_id(
-    cli: &Cli,
-    project_root: &Path,
-) -> Result<Option<uuid::Uuid>, String> {
+fn resolve_resume_session_id(cli: &Cli, project_root: &Path) -> Result<Option<uuid::Uuid>, String> {
     if cli.continue_last {
         let index = akmon_tui::SessionIndex::load();
         let Some(entry) = index.get_for_project(project_root) else {
@@ -295,6 +294,23 @@ pub(crate) fn resolve_resume_session_id(
         return session_transcript::resolve_session_id_from_cli_arg(s).map(Some);
     }
     Ok(None)
+}
+
+/// The session named by `--continue` or `--session` with its saved conversation, or `None` when
+/// neither flag is given.
+///
+/// A named session whose conversation cannot be loaded is an error: starting without it would
+/// answer as if nothing had been said, and the report would claim a link that does not exist.
+pub(crate) fn resolve_resumed_session(
+    cli: &Cli,
+    project_root: &Path,
+) -> Result<Option<(uuid::Uuid, Vec<Message>)>, String> {
+    let Some(id) = resolve_resume_session_id(cli, project_root)? else {
+        return Ok(None);
+    };
+    session_transcript::load_resume_messages(id, project_root)
+        .map(|messages| Some((id, messages)))
+        .map_err(|e| format!("cannot continue session {id}: {e}"))
 }
 
 pub(crate) fn sandbox_for_cli(

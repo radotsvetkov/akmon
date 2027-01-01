@@ -89,13 +89,17 @@ pub fn load_resume_messages(session_id: Uuid, project_root: &Path) -> Result<Vec
         return Err("HOME not set".into());
     };
     let path = dir.join(format!("{session_id}.json"));
-    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let doc: SessionFile = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let raw = fs::read_to_string(&path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => format!("no saved conversation at {}", path.display()),
+        _ => format!("cannot read {}: {e}", path.display()),
+    })?;
+    let doc: SessionFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("{} is not a saved conversation: {e}", path.display()))?;
     let canon = akmon_tui::canonical_key(project_root);
     let file_root = akmon_tui::canonical_key(Path::new(&doc.project_root));
     if canon != file_root {
         return Err(format!(
-            "session file project_root mismatch (expected {canon}, file has {file_root})",
+            "it belongs to another project ({file_root}); run akmon there to continue it"
         ));
     }
     let mut out = Vec::new();

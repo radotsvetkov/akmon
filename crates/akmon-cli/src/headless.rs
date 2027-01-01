@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::agent_setup::{
     build_tool_registry, exit_early_config_error, exit_resume_session_error,
     load_user_global_config, merged_cli_model, merged_mcp_server_configs, planner_model_for_tui,
-    register_mcp_tools, resolve_audit_log_path, resolve_llm, resolve_resume_session_id,
+    register_mcp_tools, resolve_audit_log_path, resolve_llm, resolve_resumed_session,
     sandbox_for_cli, seed_project_dot_akmon_if_applicable,
 };
 use crate::cli_args::{Cli, OutputFormat};
@@ -373,7 +373,7 @@ pub(crate) async fn run_headless(
         }
     }
 
-    let resolved_resume = match resolve_resume_session_id(cli, project_root) {
+    let resumed = match resolve_resumed_session(cli, project_root) {
         Ok(x) => x,
         Err(e) => {
             exit_resume_session_error(cli, e);
@@ -383,15 +383,12 @@ pub(crate) async fn run_headless(
     // conversation is recorded as a session of its own.
     let session_id = uuid::Uuid::new_v4();
     let started_at = Utc::now();
-    let context: Vec<Message> = match resolved_resume {
-        Some(resumed) => {
+    let (resumed_session_id, context) = match resumed {
+        Some((resumed, messages)) => {
             eprintln!("akmon: continuing session {resumed} as new session {session_id}");
-            session_transcript::load_resume_messages(resumed, project_root).unwrap_or_else(|e| {
-                eprintln!("akmon: warning: could not load session transcript: {e}");
-                Vec::new()
-            })
+            (Some(resumed), messages)
         }
-        None => Vec::new(),
+        None => (None, Vec::new()),
     };
 
     let global = load_user_global_config();
@@ -423,7 +420,7 @@ pub(crate) async fn run_headless(
         audit_log_path: resolve_audit_log_path(project_root, session_id, cli.audit_log.clone()),
         evidence_path: resolve_evidence_path(project_root, session_id, cli.evidence_path.clone()),
         started_at,
-        resumed_session_id: resolved_resume,
+        resumed_session_id,
     };
 
     if cli.plan {
