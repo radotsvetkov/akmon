@@ -18,6 +18,7 @@ cargo run -p akmon-cli --no-default-features -- bundle keygen --help >/dev/null
 cargo run -p akmon-cli --no-default-features -- bundle export --help >/dev/null
 cargo run -p akmon-cli --no-default-features -- bundle sign --help >/dev/null
 cargo run -p akmon-cli --no-default-features -- bundle attest --help >/dev/null
+cargo run -p akmon-cli --no-default-features -- bundle timestamp --help >/dev/null
 cargo run -p akmon-cli --no-default-features -- bundle verify --help >/dev/null
 cargo run -p akmon-cli --no-default-features -- bundle prove-openssl --help >/dev/null
 cargo run -p agef-verify -- --help >/dev/null

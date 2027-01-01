@@ -20,6 +20,15 @@ def iter_files(paths: list[str], repo_root: Path) -> list[Path]:
             "docs/src/reference/cli.md",
             "docs/src/features/evidence.md",
             "docs/src/features/audit-log.md",
+            "docs/src/reference/agef-verify.md",
+            "docs/src/reference/bundle-timestamp.md",
+            "docs/src/reference/bundle-verify.md",
+            "docs/src/reference/diff.md",
+            "docs/src/reference/inspect.md",
+            "docs/src/reference/otel-import.md",
+            "docs/src/reference/redact.md",
+            "docs/src/reference/seal.md",
+            "docs/src/tutorials/otel-to-openssl-walkthrough.md",
         ]
     out: list[Path] = []
     for raw in paths:
