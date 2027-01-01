@@ -141,6 +141,7 @@ A reviewer can verify this offline with `akmon bundle verify`, the standalone `a
 
 - If policy file parsing fails, validate TOML syntax and paths.
 - If the effective view is empty, confirm the selected profile and packs are actually passed.
+- If the hash for `staging` or `prod` changed when you upgraded to 3.1.0, that is expected once. See [Policy hash](../features/policy-profiles.md#policy-hash).
 - If two runs you expected to share a policy show different `policy_hash` values, an override or project-local policy changed the effective merge; reconcile with the precedence order above.
 
 ## See also

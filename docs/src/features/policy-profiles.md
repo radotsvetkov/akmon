@@ -72,6 +72,8 @@ This prints the final merged policy and the exact source order used.
 
 The effective policy after the merge is hashed into the run report and the legacy evidence file as `replay_metadata.policy_hash`. The hash is not in the signed bundle. Any change to the selected profile or to pack contents changes the hash. A CI or PR system can therefore detect a policy-governance change between runs even when the behavioral effect is subtle. See [Evidence artifact](./evidence.md).
 
+**If you pin `policy_hash` in CI, the value for `staging` and `prod` changes once when you upgrade from 3.0.0 to 3.1.0.** The built-in deny lists no longer name `spawn_subagent`, a tool that 3.0.0 had already removed. What the profiles allow is not changed by this. Record the new value.
+
 ## Rollout guidance
 
 Typical enterprise rollout:

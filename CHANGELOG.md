@@ -17,8 +17,8 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 **Verifier and bundles** (`agef-verify`, `akmon bundle`, `akmon redact`)
 
 - **A report could name the wrong signer.** The `key_id` in a bundle is a label that no signature covers, and 3.0.0 printed it as the verified signer. Someone who edits the file could make a real signature appear under another name or key id. With several trusted operator keys, a relabelled attestation could also satisfy `--require-operator-key` for a person who never signed. The signature check itself was not broken. Now reports show, and requirements compare, only the key that verified. The label appears separately as `claimed_key_id`.
-- **A name could imitate a verified operator in the report.** Unsigned text from the bundle was printed with quotes inside it unescaped, so an operator name could end its own quotation and continue with words such as "key verified: YES". Text from a bundle is now quoted and escaped in one way in every format, and the result comes before the claim. Manifest fields that the verifier does not know now give a warning.
 - **Redacted bundles could be shown as full capture.** Reports did not mention redaction, and `--require-capture full` accepted bundles with content removed. Redacting the session's config object could even make a metadata-only import look like a full native recording. Now every report lists redacted objects and says so in the headline, `--require-capture full` rejects redacted content and unknown capture, and `akmon redact` refuses to remove the config object. The capture level still describes the original recording, so a redacted copy can still say `FULL`. Read the redaction line too, `redacted_objects` in JSON, or use `--require-capture full`.
+- **Unsigned text could forge a "key verified" line.** Anyone who can edit a bundle can add an operator statement with a crafted name. In text and Markdown reports, that name could look like a second operator whose key had been verified. JSON and exit codes were correct. Text from a bundle is now quoted, escaped and shortened in one way in every format, and the result comes before the claim. Manifest fields that the verifier does not know now give a warning.
 - **An archive could carry hidden data and still pass.** Strict mode ignored data after the end of the archive and in archive metadata, and accepted some malformed object names. The signed contents were not changed, but the file could hold something the report did not mention. Strict mode now refuses all of this.
 - **A small hostile bundle could use gigabytes of memory.** Event count, manifest size and the number of reported violations are now limited.
 - **A failed write could be reported as success.** With a full disk, `akmon bundle sign` could replace a bundle with an empty file and exit `0`. Commands that write bundles now check the final write, and `sign` and `attest` re-verify the new file before they replace the old one.
@@ -33,7 +33,7 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **`memory_write` skipped policy,** including profiles that deny it. It is now checked as a file write.
 - **`todo_write` could follow a symlink out of the sandbox.** It no longer does.
 - **MCP server URLs, including any key in them, could be written to the journal** and sent to the model provider when a request failed. They are now redacted, also in `akmon config` output.
-- **The terminal UI asked for approval of a shell command without showing it.** It now shows the whole command and its working directory, which you can scroll with PgUp and PgDn, and offers the "commands starting with" choice only when it can name the first word. When the window is too small to show a request, you can only deny it.
+- **The terminal UI asked for approval of a shell command without showing it (critical).** It now shows the whole command and its working directory, which you can scroll with PgUp and PgDn, and offers the "commands starting with" choice only when it can name the first word. When the window is too small to show a request, you can only deny it.
 - **Approval prompts for `git` and `memory_write` did not say what would happen.** They now show the full git command, or the text to be stored. "Allow all file writes" no longer covers git, and "remember for session" covers only the same git command.
 - **Model text could disguise itself on the terminal.** A command, path or answer with escape sequences could erase part of an approval prompt, and bidirectional characters could reorder it. Such characters, and invisible ones in commands, paths and URLs, are now shown as `\x1b` or `\u{202e}`, in text mode and in the terminal UI, and the prompt warns about them. The record keeps the original text. The `shell` tool refuses arguments with control characters.
 - **An API key that a provider repeated in an error message reached the journal,** and bundles made from it. Configured credentials, including a user name and password in a base URL, and bearer and basic authentication values are now removed from the errors of every provider.
@@ -46,7 +46,7 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 1. Verify again any bundle you accepted because of a signer name, `--require-operator-key` or `--require-capture full`.
 2. If the agent worked in a project with secrets that you had protected by read rules, treat those secrets as exposed and replace them. Do the same for keys in MCP server URLs.
 3. If a run failed with a provider error, check the journal and any bundle you shared for your API key, and replace the key if it is there.
-4. If the agent handled untrusted input, check for files you did not expect outside the project.
+4. If the agent handled untrusted input, or you approved shell commands in the terminal UI, check for files you did not expect outside the project.
 
 ### Added
 
@@ -97,6 +97,9 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 **Messages**
 
 - A failed check now says which requirement was not met and why.
+- The manifest of a bundle can hold fields that Akmon does not know and no signature covers. Verifiers now warn about them.
+- The text report for a session from the bundled agent now has a capture line, `FULL (native Akmon capture)`.
+- `akmon inspect --verbose` prints every hash in full. It used to shorten most of them to 8 characters.
 - `akmon redact` says that the copy has no signatures, operator statements or timestamps.
 - The Markdown report no longer contradicts itself when a signature matches but the contents do not.
 
@@ -123,17 +126,21 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **A run in which something was refused can still exit `0`.** Check `policy_denials_total` and `tool_calls_failure`. A command that `--shell-allow` refuses, or a missing `shell` tool, is in the second only. `unattended_denials` lists what nobody could approve.
 - `--architect` records two sessions. The report names the planning session in `planner_session_id`.
 - `--continue` and `--session` start a new session id. An unknown session is now an error and not an empty start.
+- **`policy_hash` of the `staging` and `prod` profiles changes once,** because a rule for a tool removed in 3.0.0 was dropped. What the profiles allow through that rule does not change. If you pin the hash, record the new value. `tool_registry_hash` changes too, because tool definitions changed.
 - `web_fetch` does not follow a redirect to another host unless a policy or `--yes-web` allows it.
 - URLs without a scheme, or with a user name in them, are denied. MCP server URLs with a user name or password no longer work.
 - The `git` tool refuses options that are not on its list, for example `log --follow`.
 - `memory_write` asks for approval, or needs a policy rule.
 - Policy rules for `todo_write` must match `.akmon/todos/current.json`.
+- A patch that fails and cannot be undone is recorded with status `partial_failure` and the list `files_left_changed`. Akmon 3.0.0 cannot replay a session that holds this status.
 - `akmon replay` reports a missing session or journal as `session_not_found`, `journal_not_found` or `journal_locked`.
 - Evidence commands no longer list agent options in their help. The options still parse.
 
 ### Known limits
 
 - No tool can prove that everything was recorded. Akmon lists only the gaps that the trace or the importer shows. Truncated plain text in a tool value cannot be detected.
+- A session imported from a bundle cannot be replayed, because bundles do not carry the raw model stream. Keep the original journal if you may want to replay it.
+- `akmon diff` lists different model requests as informational. They do not change `matches` or the exit code. Check `informational_divergence_count` too.
 - Timestamps: revocation is not checked, and Akmon does not say whether a timestamp is qualified. Some valid certificate chains are reported as `unsupported`. Check those with OpenSSL.
 - A redacted copy loses its signatures and timestamps. Sign and timestamp it again.
 - The config object of an imported session can hold message text and stack traces, and it cannot be redacted. Remove sensitive data before you import.
