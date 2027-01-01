@@ -363,14 +363,15 @@ where
         guard.history()
     }
 
-    /// Clears chat context and per-turn counters; optionally moves `.akmon/specs/*.md` to a
-    /// new directory under `.akmon/specs-backup/`. No file is deleted.
+    /// Clears chat context and per-turn counters. Touches no file, does not reload `AKMON.md` and
+    /// does not change the tool registry.
     ///
-    /// Does not reload `AKMON.md` or change the tool registry.
+    /// Both parameters are unused: nothing ever asked for the specs directory to be cleared. They
+    /// stay until the callers stop passing them.
     pub fn clear_transcript_soft(
         &mut self,
-        project_root: &Path,
-        delete_specs: bool,
+        _project_root: &Path,
+        _delete_specs: bool,
     ) -> std::io::Result<()> {
         self.context.clear();
         self.result_text.clear();
@@ -380,9 +381,6 @@ where
         self.modified_paths.clear();
         self.last_assistant_snippet = None;
         self.user_turns_finished = 0;
-        if delete_specs {
-            specs_and_handoff::clear_specs_dir(project_root)?;
-        }
         Ok(())
     }
 

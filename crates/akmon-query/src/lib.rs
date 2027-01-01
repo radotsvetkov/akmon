@@ -35,7 +35,7 @@ pub use session::{
     SessionRunExit, ToolCallResult, ToolCallSummary, execute_single_tool_call,
 };
 pub use specs_and_handoff::{
-    MIN_USER_TURNS_FOR_HANDOFF, clear_specs_dir, handoff_path, load_handoff_block_for_prompt,
+    MIN_USER_TURNS_FOR_HANDOFF, handoff_path, load_handoff_block_for_prompt,
     load_specs_block_for_prompt, should_write_handoff, write_handoff_file,
 };
 
