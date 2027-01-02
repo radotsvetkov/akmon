@@ -6,6 +6,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Policy files in a project could approve actions in `akmon --task`.** A project that you cloned could bring `.akmon/policy.toml` or a pack in `.akmon/policy-packs/` and allow writes, shell commands, web access or MCP tools without a question. Shell, web access and MCP servers still had to be switched on by you. It could also allow more than the profile you chose, except for what the profile denies. Such files can now only take permissions away, as in the terminal UI since 3.1.2. This affects every version up to 3.1.2.
+
+### Changed
+
+- **If your own project relies on a policy file in `.akmon`, name it** with `--policy-pack` or `--policy-override`, for example in CI. Otherwise an unattended run denies what only that file allows. It can still exit `0`, so check `policy_denials_total` and `tool_calls_failure` in the run report. The run also says on stderr that it found such files.
+- `akmon policy show-effective` shows the rules in force under this rule, and says what unnamed project files do. Its JSON has two new fields, `project_files_not_chosen` and `allowed_actions_need_approval`.
+- `policy_hash` changes for runs in a project that has unnamed policy files.
+
 ## [3.1.2] - 2027-01-02
 
 Fixes three security problems that were still open in 3.1.1. We found them in our own review. The bundle format does not change.

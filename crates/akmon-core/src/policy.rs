@@ -685,6 +685,11 @@ impl PolicyEngine {
         })
     }
 
+    /// For rules that can only restrict, what runs without a question. See [`Self::asking`].
+    pub fn asks(&self) -> Option<AutoApproval> {
+        self.asks
+    }
+
     /// Returns the active mode.
     pub fn mode(&self) -> &PolicyEngineMode {
         &self.mode

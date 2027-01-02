@@ -121,7 +121,7 @@ Precedence is explicit and deterministic:
 
 `profile < packs < project-local < CLI override`
 
-This enables staged hardening from development to production without changing the underlying permission classes. See [Policy profiles and packs](./policy-profiles.md) for the full rollout model, and for [where policies apply](./policy-profiles.md#where-policies-apply). Rules that come with a project can allow actions in `akmon --task`, so read the `.akmon` folder of a project that you did not write.
+This enables staged hardening from development to production without changing the underlying permission classes. See [Policy profiles and packs](./policy-profiles.md) for the full rollout model, and for [where policies apply](./policy-profiles.md#where-policies-apply). Rules that come with a project can take permissions away, but not grant any. In 3.1.2 and earlier they could allow actions in `akmon --task`.
 
 Recommended posture:
 

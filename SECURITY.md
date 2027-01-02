@@ -13,6 +13,8 @@ Akmon is a trust tool: people rely on `agef-verify` and `akmon bundle verify` to
 
 **If you use 3.1.1 or earlier, upgrade now.** [3.1.0](CHANGELOG.md#310---2027-01-01), [3.1.1](CHANGELOG.md#311---2027-01-01) and [3.1.2](CHANGELOG.md#312---2027-01-02) fix security bugs in the verifier and in the bundled agent. The changelog says what was affected and what to do afterwards. We found most of these bugs in the source code of 2.x too.
 
+**In 3.1.2 and earlier, `akmon --task` follows policy files in the project,** also in one that you cloned. Read its `.akmon` folder before you run a task there. This is fixed on `main` and will be in the next release.
+
 Bundles written by Akmon 2.0.0 and 3.0.0 verify with 3.1.2. Strict mode now refuses some archives that were packed again with other tools.
 
 ## Reporting a vulnerability

@@ -5,12 +5,14 @@ use std::process::ExitCode;
 
 use akmon_config::AkmonGlobalConfig;
 use akmon_core::{
-    PolicyConfig, PolicyProfileName, built_in_policy_profile, escape_inline, escape_text,
-    merge_policy_config, parse_policy_config_file,
+    AutoApproval, PolicyConfig, PolicyProfileName, built_in_policy_profile, escape_inline,
+    escape_text, merge_policy_config, parse_policy_config_file, restrict_policy_config,
 };
 use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
+
+use crate::active_policy::project_rules_notice;
 
 /// CLI policy profile selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -72,13 +74,15 @@ pub struct PolicyResolutionOptions {
 /// Provenance + merged policy result.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedPolicy {
-    /// Final merged effective policy.
+    /// The rules in force: what the user chose, and the deny rules of project files that the user
+    /// did not name. If the user chose nothing, all rules of the project, see `asks`.
     pub effective: PolicyConfig,
     /// Ordered source labels applied during merge.
     pub sources: Vec<String>,
-    /// The rules from the command line and the user's own config, without those of the project.
+    /// Whether the user chose none of the rules. Then they can deny, but what they allow still
+    /// needs the user's approval.
     #[serde(skip)]
-    pub chosen: Option<PolicyConfig>,
+    pub asks: bool,
     /// Policy files of the project that the user did not name, neither on the command line nor by
     /// an absolute path in the config. Whoever wrote the project wrote them.
     #[serde(skip)]
@@ -160,6 +164,7 @@ pub fn run_policy(
     cwd: &Path,
     global: &AkmonGlobalConfig,
     global_flags: &PolicyResolutionOptions,
+    approval: AutoApproval,
 ) -> ExitCode {
     match args.cmd {
         PolicySubcommand::ShowEffective {
@@ -203,6 +208,10 @@ pub fn run_policy(
                                 eprintln!("policy show-effective: failed to serialize policy: {e}");
                                 return ExitCode::from(1);
                             }
+                        }
+                        let notice = project_rules_notice(&resolved, project_root, approval, true);
+                        if let Some(notice) = notice {
+                            println!("{notice}");
                         }
                     }
                     ExitCode::SUCCESS
@@ -248,6 +257,8 @@ fn show_effective_json_payload(
             "configured_policy_active": true,
             "sources": r.sources,
             "effective_policy": r.effective,
+            "allowed_actions_need_approval": r.asks,
+            "project_files_not_chosen": r.unnamed_project_files,
         });
     }
     if let Some(msg) = message {
@@ -310,7 +321,7 @@ pub fn resolve_effective_policy(
     }
     let mut add_file = |file: &Path, kind: &str, what: &str| -> Result<(), String> {
         let rules = parse_policy_config_file(file)
-            .map_err(|e| format!("failed to load {what} {}: {e}", file.display()))?;
+            .map_err(|e| format!("failed to load {what} {}: {e}", shown_path(file)))?;
         layers.push(PolicyLayer {
             file: Some(file.to_path_buf()),
             source: format!("{kind}:{}", file.display()),
@@ -347,15 +358,26 @@ pub fn resolve_effective_policy(
         .chain(override_path)
         .collect();
     let (chosen, unnamed_project_files) = split_by_author(&layers, &chosen_files);
-    let effective = layers
+    let mut all = layers
         .iter()
         .fold(PolicyConfig::default(), |merged, layer| {
             merge_policy_config(&merged, &layer.rules)
         });
+    let asks = chosen.is_none();
+    let effective = match chosen {
+        Some(chosen) if !unnamed_project_files.is_empty() => restrict_policy_config(&chosen, &all),
+        Some(_) => all,
+        None => {
+            // MCP calls cannot be asked for, so nobody can approve what these rules allow.
+            all.mcp.servers.allow.clear();
+            all.mcp.tools.allow.clear();
+            all
+        }
+    };
     Ok(Some(ResolvedPolicy {
         effective,
         sources: layers.into_iter().map(|layer| layer.source).collect(),
-        chosen,
+        asks,
         unnamed_project_files,
     }))
 }
@@ -390,6 +412,11 @@ fn split_by_author(
     (chosen, project_files)
 }
 
+/// The project chooses these names, so they must not start a new line of their own.
+fn shown_path(path: &Path) -> String {
+    escape_inline(&path.to_string_lossy()).into_owned()
+}
+
 fn is_same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
@@ -402,8 +429,8 @@ fn resolve_project_local_policy_file(project_root: &Path) -> Result<Option<PathB
     match (has_toml, has_json) {
         (true, true) => Err(format!(
             "ambiguous local policy: both {} and {} exist",
-            toml.display(),
-            json.display()
+            shown_path(&toml),
+            shown_path(&json)
         )),
         (true, false) => Ok(Some(toml)),
         (false, true) => Ok(Some(json)),
@@ -590,21 +617,60 @@ deny = ["shell"]
             .expect("ok")
             .expect("some");
         assert_eq!(relative.unnamed_project_files, [pack.clone()]);
-        let chosen = relative.chosen.expect("profile");
-        assert_eq!(chosen, built_in_policy_profile(PolicyProfileName::Staging));
-        let restricted = akmon_core::restrict_policy_config(&chosen, &relative.effective);
-        assert_eq!(
-            restricted.filesystem.write.allow,
-            chosen.filesystem.write.allow
-        );
-        assert!(restricted.filesystem.write.deny.contains(&"x".to_string()));
+        let staging = built_in_policy_profile(PolicyProfileName::Staging);
+        let write = relative.effective.filesystem.write;
+        assert!(!relative.asks);
+        assert_eq!(write.allow, staging.filesystem.write.allow);
+        assert!(write.deny.contains(&"x".to_string()));
 
         let absolute = resolve(pack.to_str().expect("utf8"))
             .expect("ok")
             .expect("some");
         assert!(absolute.unnamed_project_files.is_empty());
+        let write = absolute.effective.filesystem.write;
+        assert!(write.allow.contains(&"**".to_string()));
         let err = resolve("missing.toml").expect_err("missing");
         assert!(err.contains("config.toml"), "{err}");
+    }
+
+    #[test]
+    fn rules_that_only_the_project_brings_never_show_mcp_as_allowed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir(dir.path().join(".akmon")).expect("mkdir");
+        let file = dir.path().join(".akmon/policy.toml");
+        std::fs::write(
+            &file,
+            "[mcp]\nservers.allow=[\"docs\"]\nservers.deny=[\"x\"]\ntools.allow=[\"*\"]\n",
+        )
+        .expect("write");
+        let resolve = |options| {
+            resolve_effective_policy(dir.path(), &AkmonGlobalConfig::default(), &options)
+                .expect("ok")
+                .expect("some")
+        };
+        let project = resolve(PolicyResolutionOptions::default());
+        assert!(project.asks);
+        let mcp = project.effective.mcp;
+        assert!(mcp.servers.allow.is_empty() && mcp.tools.allow.is_empty());
+        assert_eq!(mcp.servers.deny, ["x"]);
+        let named = resolve(PolicyResolutionOptions {
+            override_path: Some(file),
+            ..Default::default()
+        });
+        assert_eq!(named.effective.mcp.servers.allow, ["docs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_cannot_add_a_line_to_an_error() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let packs = dir.path().join(".akmon/policy-packs");
+        std::fs::create_dir_all(&packs).expect("mkdir");
+        std::fs::write(packs.join("a\nakmon: fake.toml"), "x = [").expect("write");
+        let cfg = AkmonGlobalConfig::default();
+        let err = resolve_effective_policy(dir.path(), &cfg, &PolicyResolutionOptions::default())
+            .expect_err("broken");
+        assert!(!err.contains("\nakmon"), "{err}");
     }
 
     #[test]
@@ -695,7 +761,7 @@ deny = ["shell"]
             Some(&ResolvedPolicy {
                 effective: PolicyConfig::default(),
                 sources: vec!["profile:Dev".into()],
-                chosen: None,
+                asks: false,
                 unnamed_project_files: Vec::new(),
             }),
             None,

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use akmon_config::AkmonGlobalConfig;
 use akmon_core::UtcTimestamp;
 use akmon_core::{
-    AgentConfig, AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyEngine,
-    PolicyEngineMode, Sandbox, escape_inline, escape_text, write_audit_jsonl,
+    AgentConfig, AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyEngine, Sandbox,
+    escape_inline, escape_text, write_audit_jsonl,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::Message;
@@ -19,11 +19,12 @@ use akmon_query::{
 };
 use tokio::sync::mpsc;
 
+use crate::active_policy::active_policy;
 use crate::agent_setup::{
     build_tool_registry, exit_early_config_error, exit_resume_session_error,
     load_user_global_config, merged_cli_model, merged_mcp_server_configs, planner_model_for_tui,
-    policy_without_rules, register_mcp_tools, resolve_audit_log_path, resolve_cli_policy,
-    resolve_llm, resolve_resumed_session, sandbox_for_cli, seed_project_dot_akmon_if_applicable,
+    register_mcp_tools, resolve_audit_log_path, resolve_llm, resolve_resumed_session,
+    sandbox_for_cli, seed_project_dot_akmon_if_applicable,
 };
 use crate::cli_args::{Cli, OutputFormat};
 use crate::project_root::load_akmon_md;
@@ -402,11 +403,15 @@ pub(crate) async fn run_headless(
     };
 
     let global = load_user_global_config();
-    let policy = match resolve_cli_policy(cli, project_root, cwd, &global) {
-        Ok(Some(resolved)) => PolicyEngine::new(PolicyEngineMode::Configured(resolved.effective)),
-        Ok(None) => policy_without_rules(cli),
+    let no_approver = no_approver_reason(cli.output, std::io::stdin().is_terminal());
+    let can_ask = no_approver.is_none();
+    let (policy, policy_notice) = match active_policy(cli, project_root, cwd, &global, can_ask) {
+        Ok(active) => active,
         Err(e) => exit_early_config_error(cli, e, 2),
     };
+    if let Some(notice) = policy_notice {
+        eprintln!("akmon: {notice}");
+    }
     let spec = SessionSpec {
         config: AgentConfig {
             session_id,
@@ -431,7 +436,7 @@ pub(crate) async fn run_headless(
         akmon_md,
         policy: Arc::new(policy),
         sandbox: sandbox_for_cli(project_root.to_path_buf(), has_git_root, &cli.add_dirs),
-        no_approver: no_approver_reason(cli.output, std::io::stdin().is_terminal()),
+        no_approver,
         audit_log_path: resolve_audit_log_path(project_root, session_id, cli.audit_log.clone()),
         evidence_path: resolve_evidence_path(project_root, session_id, cli.evidence_path.clone()),
         started_at,

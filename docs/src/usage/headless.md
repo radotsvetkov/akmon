@@ -45,6 +45,7 @@ akmon --policy-profile dev --shell-allow "cargo *" \
 
 - `--policy-profile dev` allows writes to `src/`, `tests/`, `docs/` and a few project files, and shell commands such as `cargo`. See [Policy profiles](../features/policy-profiles.md).
 - `--shell-allow <PATTERN>` switches the `shell` tool on. Without it the model has no shell, whatever the policy says.
+- **Name the policy files of your project** with `--policy-pack` or `--policy-override`. Files in `.akmon` that you do not name can only take permissions away. See [Where policies apply](../features/policy-profiles.md#where-policies-apply).
 
 **A refused request does not fail the run.** The model is told about it and may finish without doing the work. The exit code is then `0` and `status` is `success`. Check the report:
 

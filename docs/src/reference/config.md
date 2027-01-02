@@ -91,7 +91,7 @@ profile = "dev" # dev | staging | prod
 packs = ["/path/to/org.toml", "/path/to/team.toml"]
 ```
 
-`profile` selects built-in defaults. `packs` adds extra policy layers. Use absolute paths; `~` is not expanded. A relative path is looked up in the current project: Akmon refuses to run where the file is missing, and the terminal UI does not treat its rules as [your choice](../features/policy-profiles.md#where-policies-apply).
+`profile` selects built-in defaults. `packs` adds extra policy layers. Use absolute paths; `~` is not expanded. A relative path is looked up in the current project: Akmon refuses to run where the file is missing, and it does not treat the rules of that file as [your choice](../features/policy-profiles.md#where-policies-apply).
 
 Effective precedence:
 

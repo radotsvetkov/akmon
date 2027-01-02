@@ -70,7 +70,7 @@ Shown under "Agent options" in `akmon --help`. They only affect the bundled agen
 - `--model <MODEL>`: model id (Ollama tag, or a Claude id when an Anthropic key is set).
 - `--yes`: auto-approve read-only tools. Writes and `shell` still ask on a terminal. With `--output json`, or when stdin is not a terminal, nobody can answer, so they are denied. Allow them with a policy. See [Headless mode](../usage/headless.md).
 - `--audit-log <PATH>`, `--evidence-path <PATH>`: override the agent's audit and evidence output paths. In the terminal UI, `--audit-log` receives the first session that records something; later sessions use `.akmon/audit/<session-id>.jsonl`.
-- `--policy-profile <dev|staging|prod>`, `--policy-pack <PATH>` (repeatable), `--policy-override <PATH>`.
+- `--policy-profile <dev|staging|prod>`, `--policy-pack <PATH>` (repeatable), `--policy-override <PATH>`. Policy files in the project's `.akmon` folder can only take permissions away unless you name them here. See [Where policies apply](../features/policy-profiles.md#where-policies-apply).
 - `--shell-allow <PATTERN>` (repeatable), `--web-fetch`, `--yes-web`, `--mcp-server <URL>` (repeatable).
 - `--auto-commit`, `--plan`, `--architect`, `--planner-model <MODEL>`.
 - `--continue`, `--session <ID_OR_PREFIX>`, `--name <TEXT>`. Continuing records a **new** session with its own id; the earlier one stays closed and verifiable. If the conversation cannot be loaded or belongs to another project, the run stops (exit `1`, or `2` with `--output json`).
@@ -109,7 +109,7 @@ Exit `0` when the active provider checks pass, `1` on a critical misconfiguratio
 
 ### `akmon policy show-effective`
 
-Print the effective merged policy and its source layers. It honours the global `--policy-profile`, `--policy-pack`, and `--policy-override`; a conflicting profile or override between global and subcommand flags exits `2`.
+Print the policy rules in force and their source layers. It honours the global `--policy-profile`, `--policy-pack`, and `--policy-override`; a conflicting profile or override between global and subcommand flags exits `2`.
 
 ```bash
 akmon policy show-effective --profile staging

@@ -44,6 +44,8 @@ deny = ["shell"]
 deny_domains = ["*"]
 ```
 
+Name the pack in every run, as below. A pack that you do not name can only deny. See [Where policies apply](../features/policy-profiles.md#where-policies-apply).
+
 Inspect the effective result:
 
 ```bash

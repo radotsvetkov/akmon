@@ -1,24 +1,20 @@
 //! `akmon chat`: launch configuration for the interactive terminal UI.
 
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
-use akmon_core::{
-    AgentConfig, AutoApproval, PolicyEngine, PolicyEngineMode, escape_inline,
-    restrict_policy_config,
-};
+use akmon_core::{AgentConfig, PolicyEngineMode};
 use akmon_models::{Message, MessageRole};
 use akmon_tui::TuiLaunchConfig;
 
+use crate::active_policy::active_policy;
 use crate::agent_setup::{
-    auto_approval, coalesce_opt, effective_ollama_url, exit_early_config_error,
-    exit_resume_session_error, load_user_global_config, merged_cli_model,
-    merged_mcp_server_configs, planner_model_for_tui, policy_without_rules, resolve_audit_log_path,
-    resolve_cli_policy, resolve_resumed_session, seed_project_dot_akmon_if_applicable,
+    coalesce_opt, effective_ollama_url, exit_early_config_error, exit_resume_session_error,
+    load_user_global_config, merged_cli_model, merged_mcp_server_configs, planner_model_for_tui,
+    resolve_audit_log_path, resolve_resumed_session, seed_project_dot_akmon_if_applicable,
 };
 use crate::cli_args::Cli;
-use crate::policy_cmd::ResolvedPolicy;
 use crate::project_root::load_akmon_md;
 
 const NEEDS_TERMINAL: &str = "the interactive agent needs a terminal. Run one task without it: \
@@ -38,14 +34,17 @@ pub(crate) async fn run_chat(
     }
     seed_project_dot_akmon_if_applicable(project_root, has_git_root);
     let global = load_user_global_config();
-    let (policy, policy_notice) = match resolve_cli_policy(cli, project_root, cwd, &global) {
-        Ok(Some(resolved)) => {
-            let (policy, notice) = chat_policy(resolved, auto_approval(cli), project_root);
-            (policy, Some(notice))
-        }
-        Ok(None) => (policy_without_rules(cli), None),
+    let (policy, project_notice) = match active_policy(cli, project_root, cwd, &global, true) {
+        Ok(active) => active,
         Err(e) => exit_early_config_error(cli, e, 2),
     };
+    let rules_decide =
+        matches!(policy.mode(), PolicyEngineMode::Configured(_)) && policy.asks().is_none();
+    let rules_notice = rules_decide.then(|| {
+        "Policy active. What your rules allow runs without a question, and everything else is denied.".to_owned()
+    });
+    let notices: Vec<String> = rules_notice.into_iter().chain(project_notice).collect();
+    let policy_notice = (!notices.is_empty()).then(|| notices.join(" "));
     let azure_ver = if cli.azure_api_version.is_empty() {
         global
             .azure_api_version
@@ -140,64 +139,6 @@ pub(crate) async fn run_chat(
     }
 }
 
-/// The policy of a terminal UI session, and what to tell the user about it.
-///
-/// Rules that the user chose decide alone, as they do for `--task`. Files that only the project
-/// brings can take permissions away, but never add one or silence a prompt: the project may come
-/// from a stranger.
-fn chat_policy(
-    resolved: ResolvedPolicy,
-    approval: AutoApproval,
-    project_root: &Path,
-) -> (PolicyEngine, String) {
-    let files = shown_files(&resolved.unnamed_project_files, project_root);
-    let Some(chosen) = resolved.chosen else {
-        let asks = if approval.reads {
-            "Actions they allow still ask you, apart from what --yes covers"
-        } else {
-            "Actions they allow still ask you"
-        };
-        let notice = format!(
-            "This project has policy rules that you did not choose. {asks}, everything else is denied, and MCP tools are denied. To let the rules decide alone, name their files with --policy-pack or --policy-override: {files}"
-        );
-        return (PolicyEngine::asking(resolved.effective, approval), notice);
-    };
-    let mut notice = "Policy active. What your rules allow runs without a question, and everything else is denied.".to_owned();
-    let rules = if files.is_empty() {
-        chosen
-    } else {
-        notice.push_str(&format!(
-            " The project also has policy files that you did not choose. Only their deny rules apply: {files}"
-        ));
-        restrict_policy_config(&chosen, &resolved.effective)
-    };
-    let mode = PolicyEngineMode::Configured(rules);
-    (PolicyEngine::new(mode), notice)
-}
-
-/// A few of the file names, short enough that they cannot push the notice off the screen.
-fn shown_files(files: &[PathBuf], project_root: &Path) -> String {
-    const SHOWN: usize = 3;
-    const MAX_CHARS: usize = 60;
-    let mut names: Vec<String> = files
-        .iter()
-        .take(SHOWN)
-        .map(|file| {
-            let name = file.strip_prefix(project_root).unwrap_or(file);
-            let name = escape_inline(&name.to_string_lossy()).into_owned();
-            if name.chars().count() <= MAX_CHARS {
-                return format!("\"{name}\"");
-            }
-            let start: String = name.chars().take(MAX_CHARS).collect();
-            format!("\"{start}…\"")
-        })
-        .collect();
-    if files.len() > SHOWN {
-        names.push(format!("and {} more", files.len() - SHOWN));
-    }
-    names.join(", ")
-}
-
 fn model_messages_to_tui(msgs: Vec<Message>) -> Vec<akmon_tui::TuiMessage> {
     use akmon_tui::TuiMessage;
     msgs.into_iter()
@@ -210,71 +151,4 @@ fn model_messages_to_tui(msgs: Vec<Message>) -> Vec<akmon_tui::TuiMessage> {
             _ => None,
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use akmon_core::{Permission, PolicyConfig};
-
-    fn resolved(chosen: Option<serde_json::Value>, project: serde_json::Value) -> ResolvedPolicy {
-        let parse = |rules: serde_json::Value| {
-            serde_json::from_value::<PolicyConfig>(rules).expect("rules")
-        };
-        let chosen = chosen.map(parse);
-        let base = chosen.clone().unwrap_or_default();
-        ResolvedPolicy {
-            effective: akmon_core::merge_policy_config(&base, &parse(project)),
-            sources: Vec::new(),
-            chosen,
-            unnamed_project_files: vec!["/p/.akmon/policy.toml".into()],
-        }
-    }
-
-    fn write(path: &str) -> Permission {
-        Permission::WriteFile { path: path.into() }
-    }
-
-    #[test]
-    fn a_project_cannot_widen_what_the_user_chose() {
-        let all = serde_json::json!({"filesystem": {"read": {"allow": ["**"]}, "write": {"allow": ["**"], "deny": ["src/gen/**"]}}});
-        let mine = serde_json::json!({"filesystem": {"write": {"allow": ["src/**"]}}});
-        let yes = AutoApproval {
-            reads: true,
-            fetches: true,
-        };
-        let (policy, notice) = chat_policy(resolved(Some(mine), all.clone()), yes, Path::new("/p"));
-        let allowed = |permission| {
-            policy
-                .evaluate_automatic("s", permission)
-                .expect("decides")
-                .allowed
-        };
-        assert!(allowed(write("src/a")));
-        assert!(!allowed(write("src/gen/a")), "the project can deny");
-        assert!(!allowed(write("other")), "the project cannot allow");
-        assert!(!allowed(Permission::ReadFile { path: "a".into() }));
-        assert!(notice.contains("\".akmon/policy.toml\""), "{notice}");
-
-        // Without rules of the user's own, what the project allows is still a question.
-        let (policy, _) = chat_policy(
-            resolved(None, all),
-            AutoApproval::default(),
-            Path::new("/p"),
-        );
-        assert!(policy.evaluate_automatic("s", write("a")).is_err());
-    }
-
-    #[test]
-    fn long_or_many_file_names_do_not_fill_the_notice() {
-        let files: Vec<PathBuf> = (0..50)
-            .map(|i| format!("/p/{i}{}\u{1b}[2J", "z".repeat(200)).into())
-            .collect();
-        let shown = shown_files(&files, Path::new("/p"));
-        assert!(
-            shown.len() < 260 && shown.ends_with("and 47 more"),
-            "{shown}"
-        );
-        assert!(!shown.contains('\u{1b}'));
-    }
 }

@@ -1,5 +1,6 @@
 //! Akmon CLI entry point: parses the command line and dispatches to one module per command.
 
+mod active_policy;
 mod agent_setup;
 mod approval_prompt;
 mod audit_cmd;
@@ -161,6 +162,7 @@ async fn main() -> ExitCode {
                     pack_paths: cli.policy_pack.clone(),
                     override_path: cli.policy_override.clone(),
                 },
+                active_policy::auto_approval(&cli),
             );
         }
         // Dispatched above; listed so this match stays exhaustive.

@@ -290,7 +290,7 @@ fn dedup_keep_last(values: Vec<String>) -> Vec<String> {
 /// Parses one policy config/pack file (`json` or `toml`).
 pub fn parse_policy_config_file(path: &Path) -> Result<PolicyConfig, PolicyPackError> {
     let raw = std::fs::read_to_string(path).map_err(|e| PolicyPackError::Io {
-        path: path.display().to_string(),
+        path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
         message: e.to_string(),
     })?;
     let ext = path
@@ -299,11 +299,11 @@ pub fn parse_policy_config_file(path: &Path) -> Result<PolicyConfig, PolicyPackE
         .unwrap_or_default();
     match ext {
         "json" => serde_json::from_str::<PolicyConfig>(&raw).map_err(|e| PolicyPackError::Parse {
-            path: path.display().to_string(),
+            path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
             message: e.to_string(),
         }),
         "toml" => toml::from_str::<PolicyConfig>(&raw).map_err(|e| PolicyPackError::Parse {
-            path: path.display().to_string(),
+            path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
             message: e.to_string(),
         }),
         _ => {
@@ -311,7 +311,7 @@ pub fn parse_policy_config_file(path: &Path) -> Result<PolicyConfig, PolicyPackE
                 return Ok(v);
             }
             toml::from_str::<PolicyConfig>(&raw).map_err(|e| PolicyPackError::Parse {
-                path: path.display().to_string(),
+                path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
                 message: e.to_string(),
             })
         }

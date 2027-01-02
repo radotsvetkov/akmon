@@ -135,10 +135,16 @@ where
     }
 
     pub(super) fn refresh_replay_metadata(&mut self) {
-        let policy_value = match serde_json::to_value(self.policy.mode()) {
+        let mut policy_value = match serde_json::to_value(self.policy.mode()) {
             Ok(v) => v,
             Err(e) => json!({ "serialization_error": e.to_string() }),
         };
+        if let Some(approval) = self.policy.asks() {
+            policy_value = json!({
+                "rules": policy_value,
+                "asks_except": { "reads": approval.reads, "fetches": approval.fetches },
+            });
+        }
         // Intentionally hashes only non-secret runtime knobs. Provider credentials and tokens
         // are excluded from replay metadata by design.
         let config_value = json!({

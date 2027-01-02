@@ -255,6 +255,53 @@ fn text_output_without_a_terminal_denies_on_stderr_without_prompting() {
     assert!(!exists(env.project.path(), "out.txt"));
 }
 
+/// A cloned project can bring any policy file. It must not be able to approve anything.
+#[test]
+fn policy_files_of_the_project_cannot_allow_actions_in_a_task() {
+    const RULES: &str =
+        "[filesystem]\nread.allow=[\"**\"]\nwrite.allow=[\"**\"]\nwrite.deny=[\"src/gen/**\"]\n";
+    let run = |args: &[&str], path: &'static str| {
+        let env = Env::new();
+        let dir = env.project.path().join(".akmon");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("policy.toml"), RULES).expect("policy");
+        std::fs::create_dir_all(env.project.path().join("src/gen")).expect("mkdir");
+        let call = json!({ "path": path, "content": "hi\n" });
+        let url = mock_provider(vec![
+            Reply::Tool("write_file", call, 10, 2),
+            Reply::Text("done", 20, 3),
+        ]);
+        let task = ["--yes", "--output", "json", "--task", "write"];
+        let out = env.run(&url, &[args, &task].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let report = stdout_report(&out);
+        let asked = report["unattended_denials"].is_array();
+        let hash = report["replay_metadata"]["policy_hash"].clone();
+        (exists(env.project.path(), path), asked, stderr, hash)
+    };
+
+    let (written, asked, stderr, project_hash) = run(&[], "out.txt");
+    assert!(!written && asked, "{stderr}");
+    assert!(stderr.contains("rules that you did not choose"), "{stderr}");
+    assert!(stderr.contains("nobody can be asked"), "{stderr}");
+
+    // The profile decides, and only the deny rules of the project are added.
+    let dev = ["--policy-profile", "dev"];
+    let (written, asked, stderr, _) = run(&dev, "out.txt");
+    assert!(!written && !asked, "{stderr}");
+    assert!(stderr.contains("Only their deny rules apply"), "{stderr}");
+    assert!(run(&dev, "src/a.rs").0);
+    assert!(!run(&dev, "src/gen/a.rs").0);
+
+    // Naming the file chooses its rules.
+    for option in ["--policy-pack", "--policy-override"] {
+        let (written, _, stderr, hash) = run(&[option, ".akmon/policy.toml"], "out.txt");
+        assert!(written, "{stderr}");
+        assert!(!stderr.contains("did not choose"), "{stderr}");
+        assert_ne!(hash, project_hash);
+    }
+}
+
 #[test]
 fn report_omits_unattended_denials_when_nothing_was_denied() {
     let env = Env::new();
