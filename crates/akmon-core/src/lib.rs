@@ -35,6 +35,7 @@ pub mod permission;
 pub mod policy;
 pub mod policy_profiles;
 pub mod project;
+pub mod project_files;
 pub mod reliability;
 pub mod replay;
 pub mod sandbox;
@@ -94,6 +95,10 @@ pub use text::{truncate_at_char_boundary, truncate_string_at_char_boundary};
 pub use timestamp::{TimestampError, UtcTimestamp};
 
 pub use project::{ensure_dot_akmon_layout, save_plan_markdown, task_slug_for_plan_filename};
+pub use project_files::{
+    list_project_dir, prepare_project_output, project_dir, read_project_bytes, read_project_file,
+    write_project_file,
+};
 pub use reliability::RunReliabilityMetrics;
 pub use replay::{
     REPLAY_HASH_ALGORITHM, ReplayHashInputs, ReplayMetadata, ReplayMetadataError,

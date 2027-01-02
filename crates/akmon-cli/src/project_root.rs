@@ -89,7 +89,7 @@ const AKMON_MD_MAX_CHARS: usize = 2000;
 pub(crate) fn load_akmon_md(project_root: &Path) -> std::io::Result<Option<String>> {
     let path = project_root.join("AKMON.md");
     if path.is_file() {
-        let content = std::fs::read_to_string(path)?;
+        let content = akmon_core::read_project_file(project_root, "AKMON.md")?;
         if content.len() > AKMON_MD_MAX_CHARS {
             tracing::warn!(
                 akmon_md_chars = content.len(),

@@ -287,6 +287,19 @@ fn dedup_keep_last(values: Vec<String>) -> Vec<String> {
     out_rev.into_iter().rev().collect()
 }
 
+/// Parses TOML. The error names the line but does not quote it: the file can be a link of a
+/// cloned project to any file, and the message can end up in a public log.
+fn parse_toml(path: &Path, raw: &str) -> Result<PolicyConfig, PolicyPackError> {
+    toml::from_str::<PolicyConfig>(raw).map_err(|e| {
+        let before = e.span().and_then(|span| raw.get(..span.start));
+        let line = before.map_or(0, |text| text.matches('\n').count()) + 1;
+        PolicyPackError::Parse {
+            path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
+            message: format!("line {line}: {}", e.message()),
+        }
+    })
+}
+
 /// Parses one policy config/pack file (`json` or `toml`).
 pub fn parse_policy_config_file(path: &Path) -> Result<PolicyConfig, PolicyPackError> {
     let raw = std::fs::read_to_string(path).map_err(|e| PolicyPackError::Io {
@@ -302,18 +315,12 @@ pub fn parse_policy_config_file(path: &Path) -> Result<PolicyConfig, PolicyPackE
             path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
             message: e.to_string(),
         }),
-        "toml" => toml::from_str::<PolicyConfig>(&raw).map_err(|e| PolicyPackError::Parse {
-            path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
-            message: e.to_string(),
-        }),
+        "toml" => parse_toml(path, &raw),
         _ => {
             if let Ok(v) = serde_json::from_str::<PolicyConfig>(&raw) {
                 return Ok(v);
             }
-            toml::from_str::<PolicyConfig>(&raw).map_err(|e| PolicyPackError::Parse {
-                path: crate::escape_inline(&path.to_string_lossy()).into_owned(),
-                message: e.to_string(),
-            })
+            parse_toml(path, &raw)
         }
     }
 }

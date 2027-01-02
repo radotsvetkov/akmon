@@ -519,6 +519,10 @@ fn write_planned_proofs(
         )
     })?;
     for file in planned.files() {
+        // Replace a link instead of writing to the file it leads to.
+        if file.path.is_symlink() {
+            let _ = std::fs::remove_file(&file.path);
+        }
         std::fs::write(&file.path, &file.bytes).map_err(|err| {
             refusal(
                 "io_error",

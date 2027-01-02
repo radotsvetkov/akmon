@@ -1,6 +1,6 @@
 # Compliance crosswalk
 
-Documented for Akmon `3.1.2`. Regulatory status as of 1 January 2027.
+Documented for Akmon `3.1.3`. Regulatory status as of 1 January 2027.
 
 **This page is not legal advice.** Akmon helps you produce tamper-evident, signed, offline-verifiable evidence about AI agent sessions. It is not a certification, it does not decide whether your system is in scope of any law, and using it does not make anything compliant. Validate every use below with your own legal and compliance teams.
 

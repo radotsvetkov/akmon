@@ -175,8 +175,7 @@ impl Tool for TodoWriteTool {
 /// Loads project-level todos from `current.json` if it exists.
 #[must_use]
 pub fn load_current_todos(project_root: &Path) -> Option<Vec<TodoItem>> {
-    let path = project_root.join(TODOS_FILE);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let raw = akmon_core::read_project_file(project_root, TODOS_FILE).ok()?;
     serde_json::from_str(&raw).ok()
 }
 

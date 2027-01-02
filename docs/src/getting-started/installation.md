@@ -1,6 +1,6 @@
 # Installation
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 ## Who this is for
 
@@ -39,7 +39,7 @@ Verify:
 
 ```bash
 akmon --version
-# e.g. akmon 3.1.2
+# e.g. akmon 3.1.3
 agef-verify --version
 ```
 
@@ -119,7 +119,7 @@ Use the correct asset name for your platform, and verify the checksum before fir
 
 ```bash
 akmon --version
-# e.g. akmon 3.1.2
+# e.g. akmon 3.1.3
 ```
 
 ## Option 3: From source

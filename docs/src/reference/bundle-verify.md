@@ -1,6 +1,6 @@
 # akmon bundle verify
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 Verify a `.akmon` bundle without touching the local journal. It runs the same checks as the standalone [`agef-verify`](./agef-verify.md) and takes the same flags.
 

@@ -85,12 +85,8 @@ const SPECS_DIR: &str = ".akmon/specs";
 
 /// Sorted names of the top-level `*.md` files in `.akmon/specs`, the ones every prompt includes.
 pub(crate) fn spec_note_names(project_root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(project_root.join(SPECS_DIR)) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|e| e.path())
+    let mut names: Vec<String> = akmon_core::list_project_dir(project_root, SPECS_DIR)
+        .into_iter()
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "md"))
         .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
         .collect();
@@ -100,15 +96,10 @@ pub(crate) fn spec_note_names(project_root: &Path) -> Vec<String> {
 
 /// Human-readable cost hint for `AKMON.md` size (`/doctor`).
 fn akmon_md_efficiency_line(project_root: &Path) -> String {
-    let path = project_root.join("AKMON.md");
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return "AKMON.md: not found".into();
-    };
-    if !meta.is_file() {
-        return "AKMON.md: not found".into();
-    }
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return "AKMON.md: unreadable".into();
+    let content = match akmon_core::read_project_file(project_root, "AKMON.md") {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "AKMON.md: not found".into(),
+        Err(e) => return format!("✗  AKMON.md: not in use: {e}"),
     };
     let est = content.len() / 4;
     if est <= 500 {
@@ -529,12 +520,17 @@ Tune in the TUI: /config (Estimates tab) or edit [[model_estimates]] in ~/.akmon
                     if copy_to_clipboard(&content) {
                         app.push_system_info("✓ Copied to clipboard".into());
                     } else {
-                        let path = app.project_root.join(".akmon/last_response.txt");
-                        let _ = std::fs::create_dir_all(app.project_root.join(".akmon"));
-                        let _ = std::fs::write(&path, &content);
-                        app.push_system_info(
-                            "Clipboard unavailable. Saved to .akmon/last_response.txt".into(),
+                        let saved = akmon_core::write_project_file(
+                            &app.project_root,
+                            ".akmon/last_response.txt",
+                            &content,
                         );
+                        app.push_system_info(match saved {
+                            Ok(_) => {
+                                "Clipboard unavailable. Saved to .akmon/last_response.txt".into()
+                            }
+                            Err(e) => format!("Clipboard unavailable, and not saved: {e}"),
+                        });
                     }
                 }
             }
@@ -783,9 +779,6 @@ fn tui_message_export_md(m: &crate::message::TuiMessage) -> Option<String> {
 }
 
 fn export_transcript_to_file(app: &TuiApp) -> std::io::Result<PathBuf> {
-    let dir = app.project_root.join(".akmon");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("transcript_export.md");
     let mut w = String::new();
     w.push_str("# Akmon transcript export\n\n");
     w.push_str(&format!("Session: `{}`\n", app.session_id));
@@ -799,8 +792,7 @@ fn export_transcript_to_file(app: &TuiApp) -> std::io::Result<PathBuf> {
             w.push('\n');
         }
     }
-    std::fs::write(&path, w)?;
-    Ok(path)
+    akmon_core::write_project_file(&app.project_root, ".akmon/transcript_export.md", w)
 }
 
 fn open_sessions_overlay(app: &mut TuiApp) {
@@ -831,8 +823,7 @@ fn apply_loaded_session(
         total_output_tokens,
     } = loaded;
     let audit = default_audit_log_path(&project_root, session_id);
-    let ak_path = project_root.join("AKMON.md");
-    let (has_akmon_md, akmon_md) = match std::fs::read_to_string(&ak_path) {
+    let (has_akmon_md, akmon_md) = match akmon_core::read_project_file(&project_root, "AKMON.md") {
         Ok(s) => (true, Some(s)),
         Err(_) => (false, None),
     };

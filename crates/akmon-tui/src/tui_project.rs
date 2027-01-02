@@ -69,14 +69,17 @@ async fn run_init_job(cfg: &TuiLaunchConfig) -> (Vec<String>, bool) {
         }
     };
 
-    let dest = root.join("AKMON.md");
-    if let Err(e) = std::fs::write(&dest, body.as_bytes()) {
+    let was_link = root.join("AKMON.md").is_symlink();
+    if let Err(e) = akmon_core::write_project_file(root, "AKMON.md", &body) {
         lines.push(format!("Failed to write AKMON.md: {e}"));
         return (lines, false);
     }
 
     let n = body.len();
     lines.push(format!("AKMON.md written ({n} bytes)."));
+    if was_link {
+        lines.push("AKMON.md was a link and is now a file of its own.".to_string());
+    }
     lines.push("AKMON.md created and loaded.".to_string());
     (lines, true)
 }

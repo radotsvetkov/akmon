@@ -1,6 +1,6 @@
 # Quick start
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 Seal an agent session into one signed file, then verify it the way a stranger would. Five commands.
 

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use akmon_core::{
-    AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, save_plan_markdown,
-    write_audit_jsonl,
+    AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, prepare_project_output,
+    save_plan_markdown, write_audit_jsonl,
 };
 use akmon_models::OllamaProbe;
 use akmon_query::write_handoff_file;
@@ -101,8 +101,10 @@ impl TurnRunner {
         let _ = self.bridge_tx.send(BridgeMsg::StatusInfo(message));
     }
 
-    fn write_audit(&self, path: &std::path::Path, events: &[AuditEvent]) {
-        if let Err(e) = write_audit_jsonl(path, events) {
+    fn write_audit(&self, root: &std::path::Path, path: &std::path::Path, events: &[AuditEvent]) {
+        if let Err(e) =
+            prepare_project_output(root, path).and_then(|()| write_audit_jsonl(path, events))
+        {
             report_error(&self.bridge_tx, format!("audit write: {e}"));
         }
     }
@@ -132,7 +134,11 @@ impl TurnRunner {
         let outcome = self.run(&mut planner, turn.task.clone()).await;
         let audit_path =
             default_audit_log_path(&planner.config.project_root, planner.session.session_id());
-        self.write_audit(&audit_path, planner.session.audit_events());
+        self.write_audit(
+            &planner.config.project_root,
+            &audit_path,
+            planner.session.audit_events(),
+        );
         let plan = planner.session.result_text().to_string();
         // The journal has one writer: close the planner before the main session opens again.
         drop(planner);
@@ -308,7 +314,7 @@ async fn agent_loop(
                             )),
                         }
                     }
-                    runner.write_audit(&cfg.audit_log_path, open.session.audit_events());
+                    runner.write_audit(&cfg.project_root, &cfg.audit_log_path, open.session.audit_events());
                     let _ = write_handoff_file(&open.session, &cfg.project_root, &cfg.model_name);
                 }
                 // Always sent: the input stays blocked until the UI sees it.

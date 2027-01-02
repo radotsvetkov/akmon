@@ -1,6 +1,6 @@
 # agef-verify
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 `agef-verify` is a small, standalone verifier for `.akmon` bundles. It is what you give an auditor. It does not include the agent or any network code, and it runs offline.
 
@@ -63,7 +63,7 @@ Errors use the shared error object:
 ```json
 {
   "tool": "agef-verify",
-  "akmon_version": "3.1.2",
+  "akmon_version": "3.1.3",
   "passed": false,
   "error": "<message>",
   "category": "io_error"

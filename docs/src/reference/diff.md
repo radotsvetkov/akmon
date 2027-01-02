@@ -1,6 +1,6 @@
 # akmon diff
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 ## Synopsis
 
@@ -69,7 +69,7 @@ When diff cannot run, `--format json` prints a `DiffErrorV1` object on stdout an
 
 ```json
 {
-  "akmon_version": "3.1.2",
+  "akmon_version": "3.1.3",
   "category": "session_not_found",
   "error": "source session not found: 550e8400-e29b-41d4-a716-446655440000"
 }

@@ -9,7 +9,7 @@ use akmon_config::AkmonGlobalConfig;
 use akmon_core::UtcTimestamp;
 use akmon_core::{
     AgentConfig, AgentError, AgentEvent, AuditEvent, InteractivePolicyReply, PolicyEngine, Sandbox,
-    escape_inline, escape_text, write_audit_jsonl,
+    escape_inline, escape_text, prepare_project_output, write_audit_jsonl,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::Message;
@@ -23,8 +23,8 @@ use crate::active_policy::active_policy;
 use crate::agent_setup::{
     build_tool_registry, exit_early_config_error, exit_resume_session_error,
     load_user_global_config, merged_cli_model, merged_mcp_server_configs, planner_model_for_tui,
-    register_mcp_tools, resolve_audit_log_path, resolve_llm, resolve_resumed_session,
-    sandbox_for_cli, seed_project_dot_akmon_if_applicable,
+    refused_output, register_mcp_tools, resolve_audit_log_path, resolve_llm,
+    resolve_resumed_session, sandbox_for_cli, seed_project_dot_akmon_if_applicable,
 };
 use crate::cli_args::{Cli, OutputFormat};
 use crate::project_root::load_akmon_md;
@@ -154,7 +154,9 @@ impl HeadlessContext<'_> {
     }
 
     fn write_audit(&self, events: &[AuditEvent]) {
-        if let Err(e) = write_audit_jsonl(&self.audit_log_path, events) {
+        if let Err(e) = prepare_project_output(self.project_root, &self.audit_log_path)
+            .and_then(|()| write_audit_jsonl(&self.audit_log_path, events))
+        {
             eprintln!(
                 "akmon: failed to write audit log {}: {e}",
                 self.audit_log_path.display()
@@ -191,7 +193,9 @@ impl HeadlessContext<'_> {
         self.write_audit(&audit);
         if outcome.is_ok()
             && let Err(e) =
-                write_evidence_artifact(&session, &self.audit_log_path, &self.evidence_path)
+                prepare_project_output(self.project_root, &self.evidence_path).and_then(|()| {
+                    write_evidence_artifact(&session, &self.audit_log_path, &self.evidence_path)
+                })
         {
             eprintln!(
                 "akmon: warning: failed to write evidence artifact {}: {e}",
@@ -442,6 +446,14 @@ pub(crate) async fn run_headless(
         started_at,
         resumed_session_id,
     };
+
+    let outputs = [
+        (ctx.audit_log_path.as_path(), "--audit-log"),
+        (ctx.evidence_path.as_path(), "--evidence-path"),
+    ];
+    if let Some(reason) = refused_output(project_root, &outputs, cli.plan || cli.architect) {
+        exit_early_config_error(cli, reason, 2);
+    }
 
     if cli.plan {
         return ctx.run_plan(spec).await;

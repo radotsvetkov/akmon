@@ -1,6 +1,6 @@
 # Trusted timestamps
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 A signature shows **which key** signed a session. It does not show **when**. A trusted timestamp adds the missing part: an independent time-stamping authority (TSA) confirms that the signature existed no later than a given time.
 

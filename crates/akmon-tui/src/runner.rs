@@ -486,8 +486,7 @@ pub(crate) fn drain_bridge_messages(
                 }
                 if reload_akmon_md {
                     let root = lock_config_clone(shared_config).project_root;
-                    let path = root.join("AKMON.md");
-                    if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Ok(text) = akmon_core::read_project_file(&root, "AKMON.md") {
                         if let Ok(mut g) = shared_config.lock() {
                             g.akmon_md = Some(text);
                             g.has_akmon_md = true;
@@ -1786,8 +1785,7 @@ fn process_pending_external_editor(
             Err(e) => app.push_system_info(format!("Could not reload plan: {e}")),
         },
         ExternalEditTarget::AkmonMd(_) => {
-            let p = app.project_root.join("AKMON.md");
-            match std::fs::read_to_string(&p) {
+            match akmon_core::read_project_file(&app.project_root, "AKMON.md") {
                 Ok(text) => {
                     if let Ok(mut g) = shared_config.lock() {
                         g.akmon_md = Some(text);

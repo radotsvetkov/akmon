@@ -13,6 +13,7 @@ mod file_change_set;
 mod git;
 mod git_args;
 mod git_filter;
+mod git_guard;
 pub mod journaling;
 mod list_directory;
 

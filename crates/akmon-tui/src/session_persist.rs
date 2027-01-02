@@ -290,7 +290,9 @@ pub fn saved_sessions_directory_empty() -> bool {
 
 /// Newest `*.md` under `project_root/.akmon/plans` by filesystem modified time.
 pub fn latest_dot_akmon_plan(project_root: &Path) -> Option<PathBuf> {
-    let dir = project_root.join(".akmon").join("plans");
+    // The newest plan becomes part of a prompt, so neither the directory nor the plan may be a link
+    // that leads out of the project.
+    let dir = akmon_core::project_dir(project_root, ".akmon/plans").ok()?;
     let rd = std::fs::read_dir(&dir).ok()?;
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
     for ent in rd.flatten() {
@@ -301,6 +303,9 @@ pub fn latest_dot_akmon_plan(project_root: &Path) -> Option<PathBuf> {
         let Ok(meta) = ent.metadata() else {
             continue;
         };
+        if !meta.is_file() {
+            continue;
+        }
         let Ok(modified) = meta.modified() else {
             continue;
         };

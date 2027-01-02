@@ -1,6 +1,6 @@
 # Tutorial: Enterprise policy profile rollout
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 Time estimate: 30-45 minutes  
 Complexity: Advanced

@@ -1,6 +1,6 @@
 # Security model
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 Akmon is an evidence and verification layer for AI agents. Its security model has two halves, and they are deliberately separate.
 
@@ -139,7 +139,15 @@ Redirects are followed one at a time, at most five, and each hop is checked agai
 
 ## Files and git
 
-`search` skips `.git` and environment files such as `.env`, `.envrc` and `.env.local` unless you name them or a policy decides. The `git` tool keeps files that policy denies reading out of its output.
+**Akmon's own files stay in the project.** Some files are read and written without a question: `AKMON.md`, the files in `.akmon`, and instruction files of other tools that `akmon init` can use. A project from someone else can contain symbolic links at these names, so since 3.1.3:
+
+- Akmon reads through a link only if it leads to another instruction file in the same project, such as `AKMON.md → AGENTS.md`. A manifest such as `package.json` may lead to another file of the same name in the project. `akmon --task` stops with exit code `2` if `AKMON.md` leads elsewhere. The terminal UI says so and starts without it.
+- Akmon never writes through a link at the file name. It replaces the link.
+- `.akmon` and its `audit`, `evidence`, `plans` and `specs` folders may be links only if they stay inside the project and out of `.git`. Otherwise Akmon does not start, and says which path is the problem. This also applies to `--audit-log` and `--evidence-path` inside the project. Paths outside the project are your choice.
+
+These links are followed whatever your read rules say about the target. Your rules decide what the model can reach with its tools.
+
+`search` skips `.git` and environment files such as `.env`, `.envrc` and `.env.local` unless you name them or a policy decides. The `git` tool keeps files that policy denies reading out of its output, and [runs no programs of the repository](./git.md#programs-in-the-git-configuration) while it only reads.
 
 Shell rules are weaker than they look. They compare text. A policy that allows `git log` can still print a committed file that is denied by name, for example through a whole-tree diff. Use the `git` tool where read rules matter, and keep shell allow rules narrow. See [Git integration](./git.md) and [Policy profiles](./policy-profiles.md).
 

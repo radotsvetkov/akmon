@@ -6,15 +6,29 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.3] - 2027-01-02
+
+Fixes security problems of the bundled agent in projects that come from someone else. We found them in our own review. The verifier and the bundle format do not change. We reproduced the problems on 3.1.2. The same code is in 2.0.0, 2.2.1 and 3.0.0, so assume that every earlier version is affected.
+
 ### Security
 
 - **Policy files in a project could approve actions in `akmon --task`.** A project that you cloned could bring `.akmon/policy.toml` or a pack in `.akmon/policy-packs/` and allow writes, shell commands, web access or MCP tools without a question. Shell, web access and MCP servers still had to be switched on by you. It could also allow more than the profile you chose, except for what the profile denies. Such files can now only take permissions away, as in the terminal UI since 3.1.2. This affects every version up to 3.1.2.
+
+- **A project could make Akmon overwrite a file outside it.** Akmon followed a symbolic link at `.akmon/HANDOFF.md`, which the terminal UI writes after the second message without a question, whatever your policy says. A cloned project could point it at a file such as `~/.bashrc`, and text from the model replaced the content. `/init`, the transcript export and the `.akmon` folder itself had the same problem.
+- **A project could send files outside it to the model provider.** `AKMON.md`, the specs and the handoff note in `.akmon`, and files that `akmon init` reads were read through symbolic links. A cloned project could point them at a file such as `~/.aws/credentials`. The content also went into the journal.
+- **`git status` could run a program that the project names** in its own git configuration, although Akmon treats it as a read that `--yes` approves. This needs a project that arrives as an archive or a copied folder, because `git clone` does not copy that configuration. Calls of the `git` tool that only read no longer run such programs. See [Git integration](docs/src/features/git.md#programs-in-the-git-configuration).
+- A cloned project could make Akmon hang at the start, with a link to a terminal at a name such as `package.json`.
+- Error messages about broken policy files no longer quote a line of the file, and names in them cannot start a new line.
 
 ### Changed
 
 - **If your own project relies on a policy file in `.akmon`, name it** with `--policy-pack` or `--policy-override`, for example in CI. Otherwise an unattended run denies what only that file allows. It can still exit `0`, so check `policy_denials_total` and `tool_calls_failure` in the run report. The run also says on stderr that it found such files.
 - `akmon policy show-effective` shows the rules in force under this rule, and says what unnamed project files do. Its JSON has two new fields, `project_files_not_chosen` and `allowed_actions_need_approval`.
 - `policy_hash` changes for runs in a project that has unnamed policy files.
+- **Links in a project have limits now.** `AKMON.md` and similar files may link only to an instruction file inside the project, and `.akmon` only to a folder inside it. Otherwise `akmon --task` stops with exit code `2` before it calls the model. See [Files and git](docs/src/features/security.md#files-and-git).
+- `/init` and `akmon init` replace a linked `AKMON.md` with a file. They used to overwrite the file behind the link. Rewriting `AKMON.md` now needs write permission for the project folder.
+- The `git` tool adds `notes` to a result when it skipped content filters, submodules or missing objects. It needs Git 2.26 or later.
+- `AKMON.md` and similar files larger than 4 MiB are not loaded.
 
 ## [3.1.2] - 2027-01-02
 

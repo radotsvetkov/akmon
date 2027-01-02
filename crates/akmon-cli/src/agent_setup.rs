@@ -280,6 +280,36 @@ pub(crate) fn resolve_audit_log_path(
     }
 }
 
+/// Says why Akmon will not write one of its own files, so that a run stops before it starts
+/// instead of losing its audit log. Other failures show up when the file is written.
+///
+/// `outputs` holds each path with the option that can name another one.
+pub(crate) fn refused_output(
+    project_root: &Path,
+    outputs: &[(&Path, &str)],
+    saves_plan: bool,
+) -> Option<String> {
+    let refusal = |result: std::io::Result<()>| {
+        result
+            .err()
+            .filter(|e| e.kind() == akmon_core::project_files::REFUSED)
+            .map(|e| e.to_string())
+    };
+    let folder = |rel: &str| refusal(akmon_core::project_dir(project_root, rel).map(drop));
+    outputs
+        .iter()
+        .find_map(|(path, option)| {
+            refusal(akmon_core::prepare_project_output(project_root, path))
+                .map(|e| format!("{e}. {option} can name another place"))
+        })
+        .or_else(|| saves_plan.then(|| folder(".akmon/plans")).flatten())
+        // Specs are only read, but a run without them would not be what the user expects.
+        .or_else(|| {
+            let specs = project_root.join(".akmon/specs");
+            specs.is_symlink().then(|| folder(".akmon/specs")).flatten()
+        })
+}
+
 fn resolve_resume_session_id(cli: &Cli, project_root: &Path) -> Result<Option<uuid::Uuid>, String> {
     if cli.continue_last {
         let index = akmon_tui::SessionIndex::load();
@@ -337,7 +367,10 @@ pub(crate) fn seed_project_dot_akmon_if_applicable(project_root: &Path, has_git_
     if !cli_project::should_ensure_project_dot_akmon(project_root, has_git_root) {
         return;
     }
-    if let Err(e) = akmon_core::ensure_dot_akmon_layout(project_root) {
+    // Folders that Akmon refuses are reported when something needs them.
+    if let Err(e) = akmon_core::ensure_dot_akmon_layout(project_root)
+        && e.kind() != akmon_core::project_files::REFUSED
+    {
         eprintln!("akmon: warning: could not create .akmon directories: {e}");
     }
 }

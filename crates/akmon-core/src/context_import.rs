@@ -91,6 +91,8 @@ pub struct ContextFile {
 pub struct ContextScan {
     /// Readable context files at or under `root` (never includes `AKMON.md`).
     pub files: Vec<ContextFile>,
+    /// Why files were left out, such as links that lead out of the project.
+    pub refused: Vec<String>,
     /// `true` when `AKMON.md` exists at the root.
     pub has_akmon_md: bool,
     /// Tool with the largest combined [`ContextFile::size_bytes`] for that tool, if any.
@@ -104,7 +106,7 @@ fn rel_path_str(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn read_limited(path: &Path) -> Option<(String, usize)> {
+fn read_limited(root: &Path, path: &Path, refused: &mut Vec<String>) -> Option<(String, usize)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -113,7 +115,15 @@ fn read_limited(path: &Path) -> Option<(String, usize)> {
     if len > CONTEXT_FILE_MAX_BYTES {
         return None;
     }
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = match crate::read_project_file(root, path.strip_prefix(root).ok()?) {
+        Ok(content) => content,
+        Err(e) => {
+            if e.kind() == crate::project_files::REFUSED {
+                refused.push(e.to_string());
+            }
+            return None;
+        }
+    };
     Some((content, len))
 }
 
@@ -132,9 +142,15 @@ pub fn strip_mdc_style_frontmatter(content: &str) -> String {
     content.to_string()
 }
 
-fn push_single(root: &Path, files: &mut Vec<ContextFile>, rel: &str, tool: ToolOrigin) {
+fn push_single(
+    root: &Path,
+    files: &mut Vec<ContextFile>,
+    refused: &mut Vec<String>,
+    rel: &str,
+    tool: ToolOrigin,
+) {
     let path = root.join(rel);
-    let Some((content, len)) = read_limited(&path) else {
+    let Some((content, len)) = read_limited(root, &path, refused) else {
         return;
     };
     files.push(ContextFile {
@@ -156,12 +172,13 @@ fn glob_collect(root: &Path, pattern: &str) -> Vec<PathBuf> {
 fn push_glob_files(
     root: &Path,
     files: &mut Vec<ContextFile>,
+    refused: &mut Vec<String>,
     pattern: &str,
     tool: ToolOrigin,
     strip_frontmatter: bool,
 ) {
     for path in glob_collect(root, pattern) {
-        let Some((mut content, len)) = read_limited(&path) else {
+        let Some((mut content, len)) = read_limited(root, &path, refused) else {
             continue;
         };
         if strip_frontmatter {
@@ -197,28 +214,62 @@ fn dedup_paths(mut files: Vec<ContextFile>) -> Vec<ContextFile> {
 pub fn scan_context_files(root: &Path) -> ContextScan {
     let has_akmon_md = root.join("AKMON.md").is_file();
     let mut files: Vec<ContextFile> = Vec::new();
+    let mut refused = Vec::new();
 
-    push_single(root, &mut files, "AGENTS.md", ToolOrigin::Generic);
-    push_single(root, &mut files, "llms.txt", ToolOrigin::Generic);
-    push_single(root, &mut files, "CLAUDE.md", ToolOrigin::ClaudeCode);
     push_single(
         root,
         &mut files,
+        &mut refused,
+        "AGENTS.md",
+        ToolOrigin::Generic,
+    );
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
+        "llms.txt",
+        ToolOrigin::Generic,
+    );
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
+        "CLAUDE.md",
+        ToolOrigin::ClaudeCode,
+    );
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
         ".claude/CLAUDE.md",
         ToolOrigin::ClaudeCode,
     );
-    push_single(root, &mut files, ".cursorrules", ToolOrigin::CursorLegacy);
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
+        ".cursorrules",
+        ToolOrigin::CursorLegacy,
+    );
     push_glob_files(
         root,
         &mut files,
+        &mut refused,
         ".cursor/rules/*.mdc",
         ToolOrigin::Cursor,
         true,
     );
-    push_single(root, &mut files, "GEMINI.md", ToolOrigin::GeminiCli);
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
+        "GEMINI.md",
+        ToolOrigin::GeminiCli,
+    );
     push_glob_files(
         root,
         &mut files,
+        &mut refused,
         ".kiro/steering/*.md",
         ToolOrigin::Kiro,
         false,
@@ -226,6 +277,7 @@ pub fn scan_context_files(root: &Path) -> ContextScan {
     push_glob_files(
         root,
         &mut files,
+        &mut refused,
         ".kiro/specs/**/requirements.md",
         ToolOrigin::Kiro,
         false,
@@ -233,36 +285,59 @@ pub fn scan_context_files(root: &Path) -> ContextScan {
     push_glob_files(
         root,
         &mut files,
+        &mut refused,
         ".kiro/specs/**/design.md",
         ToolOrigin::Kiro,
         false,
     );
-    push_single(root, &mut files, ".windsurfrules", ToolOrigin::Windsurf);
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
+        ".windsurfrules",
+        ToolOrigin::Windsurf,
+    );
     push_glob_files(
         root,
         &mut files,
+        &mut refused,
         ".windsurf/rules/*",
         ToolOrigin::Windsurf,
         false,
     );
-    push_single(root, &mut files, ".aider.conf.yml", ToolOrigin::Aider);
     push_single(
         root,
         &mut files,
+        &mut refused,
+        ".aider.conf.yml",
+        ToolOrigin::Aider,
+    );
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
         ".github/copilot-instructions.md",
         ToolOrigin::GitHubCopilot,
     );
     push_glob_files(
         root,
         &mut files,
+        &mut refused,
         ".github/instructions/*.instructions.md",
         ToolOrigin::GitHubCopilot,
         false,
     );
-    push_single(root, &mut files, ".clinerules", ToolOrigin::Cline);
+    push_single(
+        root,
+        &mut files,
+        &mut refused,
+        ".clinerules",
+        ToolOrigin::Cline,
+    );
     push_glob_files(
         root,
         &mut files,
+        &mut refused,
         ".roo/rules/*.md",
         ToolOrigin::RooCode,
         false,
@@ -273,6 +348,7 @@ pub fn scan_context_files(root: &Path) -> ContextScan {
 
     ContextScan {
         files,
+        refused,
         has_akmon_md,
         primary_tool,
     }

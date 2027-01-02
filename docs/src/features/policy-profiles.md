@@ -1,6 +1,6 @@
 # Policy profiles and packs
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 Policy profiles and packs govern Akmon's own reference agent. They decide what side effects the bundled agent may take and how strictly each environment is locked down. This is a producer-side control. Each decision is recorded in the session. It does not apply to imported third-party OpenTelemetry traces, which carry only what the producing agent emitted.
 

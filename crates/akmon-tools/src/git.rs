@@ -18,6 +18,7 @@ use crate::git_filter::{
     Overwrite, SAFE_DIFF, argv, commit_excludes, diff_excludes, filtered_log, pathspecs,
     refuse_denied_writes,
 };
+use crate::git_guard::{guard, hint, notes, without_submodules};
 use crate::output::{ToolErrorCode, ToolOutput};
 
 /// Wall-clock limit for each git subprocess.
@@ -40,8 +41,15 @@ const DISALLOWED: &[&str] = &[
 ];
 
 /// Runs git in `root` with non-interactive env and a wall-clock timeout.
+///
+/// Calls that only read start no program that the repository's own configuration names.
 async fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    run_command_with_timeout("git", root, args, Duration::from_secs(GIT_TIMEOUT_SECS)).await
+    let timeout = Duration::from_secs(GIT_TIMEOUT_SECS);
+    let guard = guard(root, args, timeout).await?;
+    let mut all: Vec<&str> = guard.config.iter().map(String::as_str).collect();
+    all.extend(FORCED_CONFIG);
+    all.extend(without_submodules(args));
+    run_command_with_timeout("git", root, &all, &guard.env, timeout).await
 }
 
 /// Configuration forced for every command built from tool arguments: file names relative to the
@@ -55,15 +63,12 @@ const FORCED_CONFIG: [&str; 6] = [
     "log.showSignature=false",
 ];
 
-/// [`run_git`] for owned arguments, with [`FORCED_CONFIG`] applied.
+/// [`run_git`] for owned arguments.
 pub(crate) async fn run_git_args(
     root: &Path,
     args: &[String],
 ) -> Result<std::process::Output, String> {
-    let all: Vec<&str> = FORCED_CONFIG
-        .into_iter()
-        .chain(args.iter().map(String::as_str))
-        .collect();
+    let all: Vec<&str> = args.iter().map(String::as_str).collect();
     run_git(root, &all).await
 }
 
@@ -94,10 +99,11 @@ pub(crate) fn git_error(code: ToolErrorCode, message: String) -> ToolOutput {
 /// Takes `program` and `timeout` as parameters (rather than hardcoding `"git"` and
 /// [`GIT_TIMEOUT_SECS`]) so the timeout/kill behavior itself can be exercised deterministically
 /// in tests without waiting out a real multi-second hang.
-async fn run_command_with_timeout(
+pub(crate) async fn run_command_with_timeout(
     program: &str,
     root: &Path,
     args: &[&str],
+    env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
     let output = TokioCommand::new(program)
@@ -105,6 +111,7 @@ async fn run_command_with_timeout(
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "echo")
+        .envs(env.iter().copied())
         // These change how the pathspecs built by this crate are interpreted.
         .env_remove("GIT_LITERAL_PATHSPECS")
         .env_remove("GIT_GLOB_PATHSPECS")
@@ -744,6 +751,58 @@ impl Tool for GitTool {
     }
 
     async fn execute(&self, args: JsonValue, ctx: &ToolContext) -> ToolOutput {
+        let output = execute_git(&args, ctx).await;
+        if !git_call_is_read_only(&args) {
+            return output;
+        }
+        match output {
+            ToolOutput::Success { content } if compares_working_tree(&args) => {
+                let timeout = Duration::from_secs(GIT_TIMEOUT_SECS);
+                let notes = notes(&ctx.primary_root(), timeout).await;
+                ToolOutput::Success {
+                    content: with_notes(content, &notes),
+                }
+            }
+            ToolOutput::Error { code, message } => git_error(
+                code,
+                match hint(&message) {
+                    Some(hint) => format!("{message}\n{hint}"),
+                    None => message,
+                },
+            ),
+            other => other,
+        }
+    }
+}
+
+fn compares_working_tree(args: &JsonValue) -> bool {
+    let of_index = |v: &JsonValue| v == "--cached" || v == "--staged";
+    match args.get("subcommand").and_then(JsonValue::as_str) {
+        Some("status") => true,
+        Some("diff") => !args
+            .get("args")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|args| args.iter().any(of_index)),
+        _ => false,
+    }
+}
+
+/// Adds `notes` to the JSON object `content`.
+fn with_notes(content: String, notes: &[&str]) -> String {
+    if notes.is_empty() {
+        return content;
+    }
+    match serde_json::from_str::<JsonValue>(&content) {
+        Ok(JsonValue::Object(mut map)) => {
+            map.insert("notes".into(), json!(notes));
+            serde_json::to_string_pretty(&map).unwrap_or(content)
+        }
+        _ => content,
+    }
+}
+
+async fn execute_git(args: &JsonValue, ctx: &ToolContext) -> ToolOutput {
+    {
         let root = ctx.primary_root();
         let sub = match args.get("subcommand").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => s,
@@ -1457,6 +1516,7 @@ now'",
             "/bin/sh",
             dir.path(),
             &[script_path.as_str()],
+            &[],
             Duration::from_secs(2),
         )
         .await;

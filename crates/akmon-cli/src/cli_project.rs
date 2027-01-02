@@ -178,6 +178,9 @@ pub async fn run_init(cli: &Cli, project_root: &Path) -> ExitCode {
 
     let dest = project_root.join("AKMON.md");
     let scan = scan_context_files(project_root);
+    for reason in &scan.refused {
+        eprintln!("akmon: not used: {reason}");
+    }
     let mut existing_context: Option<String> = None;
     if !scan.files.is_empty() {
         let mut labels: Vec<String> = scan
@@ -229,12 +232,16 @@ pub async fn run_init(cli: &Cli, project_root: &Path) -> ExitCode {
         }
     };
 
-    if let Err(e) = std::fs::write(&dest, body.as_bytes()) {
+    let was_link = project_root.join("AKMON.md").is_symlink();
+    if let Err(e) = akmon_core::write_project_file(project_root, "AKMON.md", &body) {
         eprintln!("akmon: failed to write {}: {e}", dest.display());
         return ExitCode::from(2);
     }
 
     println!("✓ AKMON.md created ({} bytes)", body.len());
+    if was_link {
+        println!("AKMON.md was a link and is now a file of its own.");
+    }
     println!("\nRun akmon chat to start coding.");
     ExitCode::SUCCESS
 }

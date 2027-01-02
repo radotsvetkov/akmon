@@ -2,6 +2,8 @@
 
 `AKMON.md` is the highest-leverage file in an Akmon project. It is loaded at session start and continuously influences planning, tool selection, and verification behavior.
 
+If another tool already has such a file, you can link to it, for example `ln -s AGENTS.md AKMON.md`. The link must lead to a Markdown file inside the project.
+
 ## Why `AKMON.md` matters more than a one-off prompt
 
 Prompts are ephemeral. `AKMON.md` is persistent and reused every run. If you encode architecture boundaries and verification commands in this file, the agent can follow them automatically across turns and sessions.

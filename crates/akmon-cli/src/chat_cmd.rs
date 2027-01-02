@@ -12,7 +12,8 @@ use crate::active_policy::active_policy;
 use crate::agent_setup::{
     coalesce_opt, effective_ollama_url, exit_early_config_error, exit_resume_session_error,
     load_user_global_config, merged_cli_model, merged_mcp_server_configs, planner_model_for_tui,
-    resolve_audit_log_path, resolve_resumed_session, seed_project_dot_akmon_if_applicable,
+    refused_output, resolve_audit_log_path, resolve_resumed_session,
+    seed_project_dot_akmon_if_applicable,
 };
 use crate::cli_args::Cli;
 use crate::project_root::load_akmon_md;
@@ -43,8 +44,7 @@ pub(crate) async fn run_chat(
     let rules_notice = rules_decide.then(|| {
         "Policy active. What your rules allow runs without a question, and everything else is denied.".to_owned()
     });
-    let notices: Vec<String> = rules_notice.into_iter().chain(project_notice).collect();
-    let policy_notice = (!notices.is_empty()).then(|| notices.join(" "));
+    let mut notices: Vec<String> = rules_notice.into_iter().chain(project_notice).collect();
     let azure_ver = if cli.azure_api_version.is_empty() {
         global
             .azure_api_version
@@ -56,11 +56,12 @@ pub(crate) async fn run_chat(
     let akmon_content = match load_akmon_md(project_root) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("akmon: warning: failed to read AKMON.md: {e}");
+            notices.push(format!("AKMON.md is not in use: {e}."));
             None
         }
     };
-    let has_akmon_md = project_root.join("AKMON.md").is_file();
+    let has_akmon_md = akmon_content.is_some();
+    let policy_notice = (!notices.is_empty()).then(|| notices.join(" "));
 
     let mode_label = match policy.mode() {
         PolicyEngineMode::Configured(_) => "POLICY",
@@ -78,6 +79,9 @@ pub(crate) async fn run_chat(
         None => (uuid::Uuid::new_v4(), None),
     };
     let audit_log_path = resolve_audit_log_path(project_root, session_id, cli.audit_log.clone());
+    if let Some(reason) = refused_output(project_root, &[(&audit_log_path, "--audit-log")], false) {
+        exit_early_config_error(cli, reason, 2);
+    }
 
     let tui_config = TuiLaunchConfig {
         version: env!("CARGO_PKG_VERSION").to_string(),

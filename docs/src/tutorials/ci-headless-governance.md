@@ -1,6 +1,6 @@
 # Tutorial: CI headless governance flow
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 Time estimate: 20-30 minutes  
 Complexity: Intermediate

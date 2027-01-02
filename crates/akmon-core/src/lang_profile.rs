@@ -451,6 +451,17 @@ fn has_glob_csproj_or_sln(root: &Path) -> bool {
 }
 
 fn read_file_cap(path: &Path, max: usize) -> Option<String> {
+    // Opening a pipe or a terminal would wait for input. A link may lead only to a file of the
+    // same name below the same folder.
+    let real = fs::canonicalize(path).ok()?;
+    let folder = fs::canonicalize(path.parent()?).ok()?;
+    let is_link = fs::symlink_metadata(path).ok()?.is_symlink();
+    if is_link && !(real.starts_with(folder) && real.file_name() == path.file_name()) {
+        return None;
+    }
+    if !fs::metadata(&real).ok()?.is_file() {
+        return None;
+    }
     let mut f = fs::File::open(path).ok()?;
     let mut buf = vec![0u8; max];
     let n = f.read(&mut buf).ok()?;

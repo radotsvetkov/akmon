@@ -99,8 +99,7 @@ pub struct ScaffoldReport {
 }
 
 fn read_readme_excerpt(root: &Path) -> Option<String> {
-    let p = root.join("README.md");
-    let mut buf = fs::read(&p).ok()?;
+    let mut buf = crate::read_project_bytes(root, "README.md").ok()?;
     buf.truncate(buf.len().min(200));
     Some(String::from_utf8_lossy(&buf).trim().to_string())
 }
@@ -131,7 +130,7 @@ fn parse_cargo(root: &Path) -> io::Result<Option<ProjectType>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path)?;
+    let raw = crate::read_project_file(root, "Cargo.toml")?;
     let value: toml::Value = raw.parse().map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -179,7 +178,7 @@ fn parse_package_json(root: &Path) -> io::Result<Option<ProjectType>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path)?;
+    let raw = crate::read_project_file(root, "package.json")?;
     let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -209,7 +208,7 @@ fn parse_pyproject_name_and_framework(root: &Path) -> io::Result<Option<(String,
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path)?;
+    let raw = crate::read_project_file(root, "pyproject.toml")?;
     let value: toml::Value = raw.parse().map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -253,8 +252,8 @@ fn parse_pyproject_name_and_framework(root: &Path) -> io::Result<Option<(String,
     Ok(Some((name, fw)))
 }
 
-fn scan_requirements_for_framework(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+fn scan_requirements_for_framework(root: &Path) -> Option<String> {
+    let raw = crate::read_project_file(root, "requirements.txt").ok()?;
     for line in raw.lines() {
         let lower = line.to_lowercase();
         if lower.contains("fastapi") {
@@ -275,7 +274,7 @@ fn parse_python_project(root: &Path) -> io::Result<Option<ProjectType>> {
         && let Some((name, mut fw)) = parse_pyproject_name_and_framework(root)?
     {
         if fw.is_none() {
-            fw = scan_requirements_for_framework(&root.join("requirements.txt"));
+            fw = scan_requirements_for_framework(root);
         }
         return Ok(Some(ProjectType::Python {
             name,
@@ -288,7 +287,7 @@ fn parse_python_project(root: &Path) -> io::Result<Option<ProjectType>> {
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
-        let framework = scan_requirements_for_framework(&root.join("requirements.txt"));
+        let framework = scan_requirements_for_framework(root);
         return Ok(Some(ProjectType::Python { name, framework }));
     }
     Ok(None)
@@ -299,7 +298,7 @@ fn parse_go_mod(root: &Path) -> io::Result<Option<ProjectType>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path)?;
+    let raw = crate::read_project_file(root, "go.mod")?;
     let name = raw
         .lines()
         .find_map(|line| {
@@ -434,7 +433,7 @@ pub fn project_type_label(summary: &ProjectSummary) -> String {
 pub fn count_source_files_for_summary(summary: &ProjectSummary) -> usize {
     let root = &summary.root;
     match &summary.project_type {
-        ProjectType::Rust { .. } => count_by_ext(root.join("src"), "rs", 10_000),
+        ProjectType::Rust { .. } => count_exts_under_dir(&root.join("src"), &["rs"], 10_000),
         ProjectType::Node { .. } => {
             let n = count_exts_under_dir(&root.join("src"), &["js", "ts", "mjs", "cjs"], 10_000);
             if n > 0 {
@@ -443,8 +442,8 @@ pub fn count_source_files_for_summary(summary: &ProjectSummary) -> usize {
                 count_exts_under_dir(root, &["js", "ts", "mjs", "cjs"], 500)
             }
         }
-        ProjectType::Python { .. } => count_by_ext(root.join("src"), "py", 10_000),
-        ProjectType::Go { .. } => count_by_ext(root.to_path_buf(), "go", 10_000),
+        ProjectType::Python { .. } => count_exts_under_dir(&root.join("src"), &["py"], 10_000),
+        ProjectType::Go { .. } => count_exts_under_dir(root, &["go"], 10_000),
         ProjectType::Generic { .. } => 0,
     }
 }
@@ -468,7 +467,8 @@ fn count_exts_under_dir(dir: &Path, exts: &[&str], cap: usize) -> usize {
             if name.starts_with('.') {
                 continue;
             }
-            if path.is_dir() {
+            // Not through a link: two links to `.` would already make the walk endless.
+            if ent.file_type().is_ok_and(|t| t.is_dir()) {
                 if name == "target" || name == "node_modules" || name == "vendor" {
                     continue;
                 }
@@ -478,38 +478,6 @@ fn count_exts_under_dir(dir: &Path, exts: &[&str], cap: usize) -> usize {
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| exts.iter().any(|x| x == &e))
             {
-                n += 1;
-            }
-        }
-    }
-    n
-}
-
-fn count_by_ext(dir: PathBuf, ext: &str, cap: usize) -> usize {
-    if !dir.is_dir() {
-        return 0;
-    }
-    let mut n = 0usize;
-    let mut stack = vec![dir];
-    while let Some(d) = stack.pop() {
-        let Ok(read) = fs::read_dir(&d) else {
-            continue;
-        };
-        for ent in read.flatten() {
-            if n >= cap {
-                return n;
-            }
-            let path = ent.path();
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            if path.is_dir() {
-                if name == "target" || name == "node_modules" || name == "vendor" {
-                    continue;
-                }
-                stack.push(path);
-            } else if path.extension().and_then(|s| s.to_str()) == Some(ext) {
                 n += 1;
             }
         }
@@ -654,25 +622,20 @@ pub fn task_slug_for_plan_filename(task: &str) -> String {
 /// Creates `<project_root>/.akmon/{plans,audit,specs}/` so local state has a stable layout
 /// before the first plan, audit, or spec run (visible in the file browser).
 pub fn ensure_dot_akmon_layout(project_root: &Path) -> io::Result<()> {
-    let base = project_root.join(".akmon");
-    fs::create_dir_all(base.join("plans"))?;
-    fs::create_dir_all(base.join("audit"))?;
-    fs::create_dir_all(base.join("specs"))?;
+    for dir in [".akmon/plans", ".akmon/audit", ".akmon/specs"] {
+        crate::project_dir(project_root, dir)?;
+    }
     Ok(())
 }
 
 /// Writes markdown `body` to `<project_root>/.akmon/plans/{unix_timestamp}-{slug}.md`.
 pub fn save_plan_markdown(project_root: &Path, task: &str, body: &str) -> io::Result<PathBuf> {
-    let plans_dir = project_root.join(".akmon").join("plans");
-    fs::create_dir_all(&plans_dir)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let slug = task_slug_for_plan_filename(task);
-    let path = plans_dir.join(format!("{ts}-{slug}.md"));
-    fs::write(&path, body)?;
-    Ok(path)
+    crate::write_project_file(project_root, format!(".akmon/plans/{ts}-{slug}.md"), body)
 }
 
 fn write_file(root: &Path, rel: &str, body: &str, created: &mut Vec<String>) -> io::Result<()> {

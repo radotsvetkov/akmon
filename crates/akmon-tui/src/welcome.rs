@@ -314,6 +314,7 @@ mod tests {
     fn render_welcome_tiny_area_no_panic() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 10, 5));
         let scan = ContextScan {
+            refused: Vec::new(),
             files: vec![],
             has_akmon_md: false,
             primary_tool: None,
@@ -335,6 +336,7 @@ mod tests {
     fn render_welcome_narrow_area_no_panic() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 8, 40));
         let scan = ContextScan {
+            refused: Vec::new(),
             files: vec![],
             has_akmon_md: false,
             primary_tool: None,
@@ -357,6 +359,7 @@ mod tests {
         let backend = TestBackend::new(80, 40);
         let mut term = Terminal::new(backend).expect("terminal");
         let scan = ContextScan {
+            refused: Vec::new(),
             files: vec![],
             has_akmon_md: false,
             primary_tool: None,

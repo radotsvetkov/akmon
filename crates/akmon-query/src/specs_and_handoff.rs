@@ -1,6 +1,5 @@
 //! Load `.akmon/specs` and `HANDOFF.md` into prompts; write handoff on session end.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use akmon_journal::{ObjectStore, SessionGraph};
@@ -9,12 +8,6 @@ use crate::session::AgentSession;
 
 const SPECS_DIR: &str = ".akmon/specs";
 const HANDOFF_FILE: &str = ".akmon/HANDOFF.md";
-
-/// Project-relative specs directory.
-#[must_use]
-pub fn specs_dir(project_root: &Path) -> PathBuf {
-    project_root.join(SPECS_DIR)
-}
 
 /// Path to `.akmon/HANDOFF.md`.
 #[must_use]
@@ -25,13 +18,8 @@ pub fn handoff_path(project_root: &Path) -> PathBuf {
 /// Markdown block listing every `*.md` in `.akmon/specs/` for system injection.
 #[must_use]
 pub fn load_specs_block_for_prompt(project_root: &Path) -> Option<String> {
-    let dir = specs_dir(project_root);
-    if !dir.is_dir() {
-        return None;
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
+    let mut entries: Vec<PathBuf> = akmon_core::list_project_dir(project_root, SPECS_DIR)
+        .into_iter()
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
         .collect();
     if entries.is_empty() {
@@ -41,7 +29,8 @@ pub fn load_specs_block_for_prompt(project_root: &Path) -> Option<String> {
     let mut out = String::from("## Saved specs (.akmon/specs)\n\n");
     for p in entries {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-        let body = fs::read_to_string(&p).unwrap_or_default();
+        let body = akmon_core::read_project_file(project_root, Path::new(SPECS_DIR).join(name))
+            .unwrap_or_else(|e| format!("(not loaded: {e})"));
         let trimmed = body.trim_end();
         out.push_str(&format!("### {name}\n\n{trimmed}\n\n"));
     }
@@ -51,8 +40,7 @@ pub fn load_specs_block_for_prompt(project_root: &Path) -> Option<String> {
 /// Handoff preamble for system injection (first lines of [`HANDOFF_FILE`] if present).
 #[must_use]
 pub fn load_handoff_block_for_prompt(project_root: &Path) -> Option<String> {
-    let p = handoff_path(project_root);
-    let s = fs::read_to_string(&p).ok()?;
+    let s = akmon_core::read_project_file(project_root, HANDOFF_FILE).ok()?;
     if s.trim().is_empty() {
         return None;
     }
@@ -76,6 +64,11 @@ where
         && (!session.modified_paths.is_empty() || session.last_assistant_snippet.is_some())
 }
 
+/// Replaces `.akmon/HANDOFF.md`.
+pub(crate) fn save_handoff(project_root: &Path, body: &str) -> std::io::Result<()> {
+    akmon_core::write_project_file(project_root, HANDOFF_FILE, body).map(drop)
+}
+
 /// Writes `.akmon/HANDOFF.md` when [`should_write_handoff`] is true.
 pub fn write_handoff_file<S, G>(
     session: &AgentSession<S, G>,
@@ -89,9 +82,6 @@ where
     if !should_write_handoff(session) {
         return Ok(());
     }
-    let dir = project_root.join(".akmon");
-    fs::create_dir_all(&dir)?;
-    let path = handoff_path(project_root);
     let mut body = String::new();
     body.push_str(&format!("**Model:** {model_label}\n\n"));
     let user_turns = session.user_turns_finished;
@@ -111,7 +101,7 @@ where
         body.push_str(snippet);
         body.push('\n');
     }
-    fs::write(&path, body)
+    save_handoff(project_root, &body)
 }
 
 #[cfg(test)]

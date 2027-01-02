@@ -6,16 +6,16 @@ Akmon is a trust tool: people rely on `agef-verify` and `akmon bundle verify` to
 
 | Version | Status | Security fixes |
 | --- | --- | --- |
-| 3.1.2 | Current | Yes, in the next release |
-| 3.1.0, 3.1.1, 3.0.x | Replaced | No. Upgrade to 3.1.2. |
-| 2.2.x | Old, maintained until **2027-05-01** | It has known security bugs, and none of the fixes below has been backported. Upgrade to 3.1.2 to get them. |
+| 3.1.3 | Current | Yes, in the next release |
+| 3.1.0 to 3.1.2, 3.0.x | Replaced | No. Upgrade to 3.1.3. |
+| 2.2.x | Old, maintained until **2027-05-01** | It has known security bugs, and none of the fixes below has been backported. Upgrade to 3.1.3 to get them. |
 | < 2.2 | Unsupported | No. Please upgrade. |
 
-**If you use 3.1.1 or earlier, upgrade now.** [3.1.0](CHANGELOG.md#310---2027-01-01), [3.1.1](CHANGELOG.md#311---2027-01-01) and [3.1.2](CHANGELOG.md#312---2027-01-02) fix security bugs in the verifier and in the bundled agent. The changelog says what was affected and what to do afterwards. We found most of these bugs in the source code of 2.x too.
+**If you use 3.1.2 or earlier, upgrade now.** [3.1.0](CHANGELOG.md#310---2027-01-01), [3.1.1](CHANGELOG.md#311---2027-01-01), [3.1.2](CHANGELOG.md#312---2027-01-02) and [3.1.3](CHANGELOG.md#313---2027-01-02) fix security bugs in the verifier and in the bundled agent. The changelog says what was affected and what to do afterwards. We found most of these bugs in the source code of 2.x too.
 
-**In 3.1.2 and earlier, `akmon --task` follows policy files in the project,** also in one that you cloned. Read its `.akmon` folder before you run a task there. This is fixed on `main` and will be in the next release.
+**Do not run the agent of 3.1.2 or earlier in a project that you do not trust.** Policy files and symbolic links in the project can approve actions, overwrite files outside it, and send such files to the model provider. 3.1.3 fixes this.
 
-Bundles written by Akmon 2.0.0 and 3.0.0 verify with 3.1.2. Strict mode now refuses some archives that were packed again with other tools.
+Bundles written by Akmon 2.0.0 and 3.0.0 verify with 3.1.3. Strict mode now refuses some archives that were packed again with other tools.
 
 ## Reporting a vulnerability
 

@@ -1,6 +1,6 @@
 # Audit log
 
-Documented for Akmon `3.1.2`.
+Documented for Akmon `3.1.3`.
 
 The audit log is the hash-linked decision trail of a reference-agent session. When Akmon's own bundled agent runs, it writes a per-session JSONL audit log where each row is hash-linked to the row before it. Policy decisions and tool outcomes are recorded in order.
 
@@ -28,6 +28,8 @@ Typical path:
 The session id is shown in the UI and in the run output.
 
 `--audit-log <PATH>` chooses another file. In the terminal UI that file gets the first session that records something. Later sessions, after `/reset` or `/model` for example, use the default path, and the transcript names it.
+
+A path inside the project must not lead out of it through a symbolic link. Akmon then stops before the run, with exit code `2`. See [Files and git](./security.md#files-and-git).
 
 ## Verification
 

@@ -439,7 +439,8 @@ pub fn save_user_config(cfg: &AkmonGlobalConfig) -> Result<PathBuf, ConfigError>
 /// Appends `.akmon/` to `.gitignore` in `cwd` if the file exists and does not already mention it.
 pub fn append_akmon_gitignore_line(cwd: &Path) -> std::io::Result<bool> {
     let gi = cwd.join(".gitignore");
-    if !gi.is_file() {
+    // Not through a link, which could lead out of the project. Git ignores a linked file too.
+    if !fs::symlink_metadata(&gi).is_ok_and(|m| m.is_file()) {
         return Ok(false);
     }
     let existing = fs::read_to_string(&gi)?;

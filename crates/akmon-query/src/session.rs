@@ -414,10 +414,6 @@ where
     }
 
     fn write_rate_limit_handoff_note(&self, task: &str) {
-        let handoff = specs_and_handoff::handoff_path(self.sandbox.primary_root());
-        if let Some(parent) = handoff.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let model = self.provider.completion_model_id();
         let body = format!(
             "**Model:** {model}\n\n\
@@ -425,7 +421,7 @@ where
 **Resume:** Wait a few minutes then continue with: `akmon -c`\n\n\
 **Last task:**\n\n{task}\n"
         );
-        let _ = std::fs::write(handoff, body);
+        let _ = specs_and_handoff::save_handoff(self.sandbox.primary_root(), &body);
     }
 
     async fn handle_model_error_for_run(

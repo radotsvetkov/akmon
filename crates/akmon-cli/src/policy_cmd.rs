@@ -320,8 +320,14 @@ pub fn resolve_effective_policy(
         });
     }
     let mut add_file = |file: &Path, kind: &str, what: &str| -> Result<(), String> {
-        let rules = parse_policy_config_file(file)
-            .map_err(|e| format!("failed to load {what} {}: {e}", shown_path(file)))?;
+        let rules = parse_policy_config_file(file).map_err(|e| {
+            let reason = if leads_out(project_root, file) {
+                "it is not a valid policy file. It is a link out of the project, so its content is not shown".into()
+            } else {
+                e.to_string()
+            };
+            format!("failed to load {what} {}: {reason}", shown_path(file))
+        })?;
         layers.push(PolicyLayer {
             file: Some(file.to_path_buf()),
             source: format!("{kind}:{}", file.display()),
@@ -415,6 +421,15 @@ fn split_by_author(
 /// The project chooses these names, so they must not start a new line of their own.
 fn shown_path(path: &Path) -> String {
     escape_inline(&path.to_string_lossy()).into_owned()
+}
+
+/// Whether a file below the project root is really one outside it.
+fn leads_out(project_root: &Path, file: &Path) -> bool {
+    file.starts_with(project_root)
+        && matches!(
+            (project_root.canonicalize(), file.canonicalize()),
+            (Ok(root), Ok(real)) if !real.starts_with(&root)
+        )
 }
 
 fn is_same_file(a: &Path, b: &Path) -> bool {
@@ -658,6 +673,20 @@ deny = ["shell"]
             ..Default::default()
         });
         assert_eq!(named.effective.mcp.servers.allow, ["docs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_error_does_not_show_the_content_of_a_linked_file() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("p");
+        std::fs::create_dir_all(root.join(".akmon")).expect("mkdir");
+        std::fs::write(dir.path().join("other"), "tools = \"SECRET\"").expect("write");
+        std::os::unix::fs::symlink("../../other", root.join(".akmon/policy.toml")).expect("link");
+        let cfg = AkmonGlobalConfig::default();
+        let err = resolve_effective_policy(&root, &cfg, &PolicyResolutionOptions::default())
+            .expect_err("broken");
+        assert!(!err.contains("SECRET") && err.contains("link"), "{err}");
     }
 
     #[cfg(unix)]

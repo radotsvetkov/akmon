@@ -302,6 +302,73 @@ fn policy_files_of_the_project_cannot_allow_actions_in_a_task() {
     }
 }
 
+/// A cloned project can contain links at the names of Akmon's own files.
+#[cfg(unix)]
+#[test]
+fn links_of_the_project_lead_no_file_out_of_it() {
+    use std::os::unix::fs::symlink;
+    let run = |links: &[(&str, &str)], args: &[&str]| {
+        let env = Env::new();
+        let out_dir = tempfile::tempdir().expect("tmp");
+        std::fs::write(out_dir.path().join("secret.md"), "SECRET").expect("secret");
+        for (name, target) in links {
+            let at = env.project.path().join(name);
+            std::fs::create_dir_all(at.parent().expect("parent")).expect("mkdir");
+            symlink(out_dir.path().join(target), at).expect("link");
+        }
+        let url = mock_provider(vec![Reply::Text("done", 7, 2)]);
+        let out = env.run(
+            &url,
+            &[args, &["--output", "json", "--task", "go"]].concat(),
+        );
+        let left = std::fs::read_dir(out_dir.path()).expect("dir").count();
+        assert_eq!(left, 1, "{links:?}");
+        (out.status.code(), stdout_report(&out)["error"].to_string())
+    };
+    for (name, target) in [
+        (".akmon", ""),
+        (".akmon/audit", ""),
+        ("AKMON.md", "secret.md"),
+    ] {
+        let (code, error) = run(&[(name, target)], &[]);
+        assert_eq!(code, Some(2), "{name}: {error}");
+        assert!(error.contains("link"), "{error}");
+    }
+    let (code, error) = run(&[(".akmon/plans", "")], &["--plan"]);
+    assert_eq!(code, Some(2), "{error}");
+    let links = [
+        (".akmon/specs/a.md", "secret.md"),
+        (".akmon/HANDOFF.md", "secret.md"),
+    ];
+    assert_eq!(run(&links, &[]).0, Some(0));
+}
+
+/// The user's own output paths may leave the project, also through `..`.
+#[test]
+fn the_audit_log_goes_where_the_user_says() {
+    let env = Env::new();
+    let out_dir = tempfile::tempdir().expect("tmp");
+    let parent = env.project.path().parent().expect("parent");
+    std::fs::create_dir_all(env.project.path().join("s")).expect("mkdir");
+    let beside = tempfile::tempdir_in(parent).expect("tmp");
+    let name = beside.path().file_name().expect("name").to_string_lossy();
+    for (audit, evidence) in [
+        (format!("../{name}/a.jsonl"), "s/../e.json".to_string()),
+        (
+            "logs/a.jsonl".into(),
+            out_dir.path().join("e.json").display().to_string(),
+        ),
+    ] {
+        let url = mock_provider(vec![Reply::Text("done", 7, 2)]);
+        let paths = ["--audit-log", &audit, "--evidence-path", &evidence];
+        let out = env.run(&url, &[&paths[..], &["--task", "go"]].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        for file in [&audit, &evidence] {
+            assert!(env.project.path().join(file).is_file(), "{file}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn report_omits_unattended_denials_when_nothing_was_denied() {
     let env = Env::new();
