@@ -45,8 +45,8 @@ pub mod timestamp;
 
 pub use audit::{
     AUDIT_CHAIN_SCHEMA_VERSION, AuditChainError, AuditChainRecord, AuditChainSummary, AuditEvent,
-    InteractivePolicyReply, PolicyVerdict, ToolOutcomeKind, build_audit_chain, verify_audit_chain,
-    verify_audit_jsonl, write_audit_jsonl,
+    InteractivePolicyReply, PolicyVerdict, ToolOutcomeKind, USER_DENIED_REASON, build_audit_chain,
+    verify_audit_chain, verify_audit_jsonl, write_audit_jsonl,
 };
 pub use context_import::{
     CONTEXT_FILE_MAX_BYTES, ContextFile, ContextScan, ToolOrigin, primary_tool_from_files,
@@ -78,13 +78,14 @@ pub use mcp::McpServerConfig;
 pub use net::{redact_url, url_origin};
 pub use permission::Permission;
 pub use policy::{
-    FilesystemPolicyConfig, McpPolicyConfig, NetworkPolicyConfig, PatternRuleSet, PolicyConfig,
-    PolicyDecision, PolicyEngine, PolicyEngineError, PolicyEngineMode, ShellPolicyConfig,
-    ToolPolicyConfig, policy_subject_path, policy_subjects_equivalent, shell_prefix_matches,
+    AutoApproval, FilesystemPolicyConfig, McpPolicyConfig, NetworkPolicyConfig, PatternRuleSet,
+    PolicyConfig, PolicyDecision, PolicyEngine, PolicyEngineError, PolicyEngineMode,
+    ShellPolicyConfig, ToolPolicyConfig, policy_subject_path, policy_subjects_equivalent,
+    shell_prefix_matches,
 };
 pub use policy_profiles::{
     PolicyPackError, PolicyProfileName, built_in_policy_profile, merge_policy_config,
-    parse_policy_config_file,
+    parse_policy_config_file, restrict_policy_config,
 };
 pub use sandbox::{Sandbox, SandboxError};
 pub use secret::Secret;

@@ -6,14 +6,14 @@ Akmon is a trust tool: people rely on `agef-verify` and `akmon bundle verify` to
 
 | Version | Status | Security fixes |
 | --- | --- | --- |
-| 3.1.x | Current | Yes |
-| 3.0.x | Replaced by 3.1.0 | Upgrade to 3.1.0 |
-| 2.2.x | Old | Security fixes only, until **2027-05-01**. The 3.1.0 fixes have **not** been backported. Upgrade to 3.1.0 to get them now. |
+| 3.1.2 | Current | Yes, in the next release |
+| 3.1.0, 3.1.1, 3.0.x | Replaced | No. Upgrade to 3.1.2. |
+| 2.2.x | Old, maintained until **2027-05-01** | It has known security bugs, and none of the fixes below has been backported. Upgrade to 3.1.2 to get them. |
 | < 2.2 | Unsupported | No. Please upgrade. |
 
-**If you use 3.0.0 or earlier, upgrade now.** 3.1.0 fixes security bugs in the verifier and in the bundled agent. The [changelog](CHANGELOG.md#310---2027-01-01) says what was affected and what to do afterwards. This includes 2.2.x: we did not test it, so assume it is affected, and no 2.2.x release has the fixes.
+**If you use 3.1.1 or earlier, upgrade now.** [3.1.0](CHANGELOG.md#310---2027-01-01), [3.1.1](CHANGELOG.md#311---2027-01-01) and [3.1.2](CHANGELOG.md#312---2027-01-02) fix security bugs in the verifier and in the bundled agent. The changelog says what was affected and what to do afterwards. We found most of these bugs in the source code of 2.x too.
 
-Bundles written by Akmon 2.0.0 and 3.0.0 verify with 3.1.0. Strict mode now refuses some archives that were packed again with other tools.
+Bundles written by Akmon 2.0.0 and 3.0.0 verify with 3.1.2. Strict mode now refuses some archives that were packed again with other tools.
 
 ## Reporting a vulnerability
 

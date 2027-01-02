@@ -1374,6 +1374,7 @@ fn draw_frame(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, area: Rect) {
         &app.project_root,
         app.model_name.as_str(),
         app.runtime.provider_display_name.as_str(),
+        app.mode_label == "POLICY",
     );
 
     let vp = clip(rects.viewport);
@@ -1895,8 +1896,8 @@ mod input_mouse_tests {
             ollama_url: "http://x".into(),
             shell_allow: Vec::new(),
             web_fetch: false,
-            yes_web: false,
-            auto_yes: false,
+            policy: akmon_core::PolicyEngine::new(akmon_core::PolicyEngineMode::Interactive),
+            policy_notice: None,
             mcp_servers: Vec::new(),
             audit_log_path: Path::new("/a.jsonl").to_path_buf(),
             akmon_md: None,

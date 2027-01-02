@@ -1,6 +1,6 @@
 # Slash Commands
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 In `akmon chat`, type `/` then command name. Use `/help` in-session as runtime source of truth.
 

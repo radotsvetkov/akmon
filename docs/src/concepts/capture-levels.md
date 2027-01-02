@@ -1,6 +1,6 @@
 # Capture levels
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 Every Akmon session records how much of the original session it actually contains. The level comes from the session record itself, so it cannot be raised after sealing without breaking the signature.
 

@@ -401,8 +401,10 @@ pub fn verify_bundle(contents: &BundleContents) -> BundleVerificationReport {
 
         for object_hash in referenced_object_hashes_for_kind(&event.kind) {
             report.object_references_checked += 1;
-            referenced.insert(object_hash.clone());
-            if !contents.objects.contains_key(&object_hash) {
+            // Hashes of missing objects are not collected: events can name millions of them.
+            if contents.objects.contains_key(&object_hash) {
+                referenced.insert(object_hash);
+            } else {
                 report.push(BundleViolation::MissingObject {
                     object_hash,
                     referenced_by: content_hash.clone(),

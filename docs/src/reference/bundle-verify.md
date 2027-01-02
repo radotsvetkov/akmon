@@ -1,6 +1,6 @@
 # akmon bundle verify
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 Verify a `.akmon` bundle without touching the local journal. It runs the same checks as the standalone [`agef-verify`](./agef-verify.md) and takes the same flags.
 
@@ -43,7 +43,7 @@ akmon bundle verify audit.akmon --verify-key signer.pub --require-signature \
 | `--tsa-cert <PEM>` | Extra TSA certificate, for tokens that do not carry their own. Helps to build the chain and is not trusted by itself. Repeatable. |
 | `--require-timestamp` | Fail unless at least one trusted timestamp is established. |
 | `--allow-extra-files` | Tolerate unknown files and extra tar header data. Default is strict reject. |
-| `--max-decoded-bytes <BYTES>` | Decompression limit. Default `1073741824` (1 GiB). |
+| `--max-decoded-bytes <BYTES>` | Decompression limit. Default `1073741824` (1 GiB). It also bounds memory: a hostile bundle can use somewhat more than this. Set a lower value, such as `67108864`, for files from strangers. |
 | `--max-events <N>` | Refuse bundles with more events (`too_many_events`). Default `1000000`. |
 | `--format human\|json\|markdown` | `human` on stderr (default), `json` on stdout, or a Markdown auditor report on stdout. |
 

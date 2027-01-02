@@ -1,6 +1,6 @@
 # Security model
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 Akmon is an evidence and verification layer for AI agents. Its security model has two halves, and they are deliberately separate.
 
@@ -121,7 +121,7 @@ Precedence is explicit and deterministic:
 
 `profile < packs < project-local < CLI override`
 
-This enables staged hardening from development to production without changing the underlying permission classes. See [Policy profiles and packs](./policy-profiles.md) for the full rollout model.
+This enables staged hardening from development to production without changing the underlying permission classes. See [Policy profiles and packs](./policy-profiles.md) for the full rollout model, and for [where policies apply](./policy-profiles.md#where-policies-apply). Rules that come with a project can allow actions in `akmon --task`, so read the `.akmon` folder of a project that you did not write.
 
 Recommended posture:
 
@@ -148,7 +148,8 @@ Shell rules are weaker than they look. They compare text. A policy that allows `
 Operational guidance:
 
 - the session journal and bundles hold prompts, tool output and file contents in clear text. Remove secrets with [`akmon redact`](../reference/redact.md) before you share a bundle,
-- a new journal is created readable by its owner only (directory `0700`, database `0600` on unix). The `0600` mode also applies to `~/.akmon/config.toml`,
+- a new journal is created readable by its owner only (directory `0700`, database `0600` on unix). The same modes apply to `~/.akmon` and its saved conversations since 3.1.2, and `0600` to `~/.akmon/config.toml`,
+- files that Akmon writes into the project's `.akmon` folder follow your umask. Exported transcripts, plans and the handoff note hold text of the conversation,
 - keep keys in environment variables or secured config paths,
 - never paste production credentials into prompts,
 - rotate credentials immediately if leakage is suspected,

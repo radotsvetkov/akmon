@@ -240,6 +240,35 @@ pub fn merge_policy_config(base: &PolicyConfig, overlay: &PolicyConfig) -> Polic
     merged
 }
 
+/// `chosen` with the deny rules of `other` added, and none of its allow rules.
+///
+/// For rules that the user did not choose, such as a file in a cloned project: they can only take
+/// away. Explicit denies win over every allow rule.
+pub fn restrict_policy_config(chosen: &PolicyConfig, other: &PolicyConfig) -> PolicyConfig {
+    let mut denials = other.clone();
+    for allow in [
+        &mut denials.filesystem.read.allow,
+        &mut denials.filesystem.write.allow,
+        &mut denials.shell.allow_prefixes,
+        &mut denials.network.allow_domains,
+        &mut denials.tools.allow,
+        &mut denials.mcp.servers.allow,
+        &mut denials.mcp.tools.allow,
+    ] {
+        allow.clear();
+    }
+    let mut restricted = merge_policy_config(chosen, &denials);
+    // Without tool rules every tool name passes, but one deny rule turns the list into an allow
+    // list. The deny rules of `other` must not block tools that they do not name.
+    if chosen.tools.allow.is_empty() && chosen.tools.deny.is_empty() {
+        restricted.tools.allow = match restricted.tools.deny.is_empty() {
+            true => Vec::new(),
+            false => vec!["*".into()],
+        };
+    }
+    restricted
+}
+
 fn merge_rule_list(base: &[String], overlay: &[String]) -> Vec<String> {
     let mut all = Vec::with_capacity(base.len().saturating_add(overlay.len()));
     all.extend(base.iter().cloned());
@@ -292,6 +321,19 @@ pub fn parse_policy_config_file(path: &Path) -> Result<PolicyConfig, PolicyPackE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn added_tool_denials_block_only_the_tools_they_name() {
+        use crate::PolicyVerdict;
+        let mut project = PolicyConfig::default();
+        project.tools.deny = vec!["shell".into()];
+        let restricted = restrict_policy_config(&PolicyConfig::default(), &project);
+        let verdict = |tool| restricted.evaluate_tool_name(tool).0;
+        assert_eq!(verdict("write_file"), PolicyVerdict::Allow);
+        assert_eq!(verdict("shell"), PolicyVerdict::Deny);
+        let none = PolicyConfig::default();
+        assert_eq!(restrict_policy_config(&none, &none), none);
+    }
 
     #[test]
     fn built_in_profiles_have_expected_shape() {

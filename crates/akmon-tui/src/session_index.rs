@@ -47,11 +47,8 @@ impl SessionIndex {
 
     /// Writes the index best-effort (ignores most errors).
     pub fn save(&self) {
-        if let Some(parent) = Self::path().parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), json);
+            let _ = akmon_config::write_user_file(&Self::path(), json.as_bytes());
         }
     }
 

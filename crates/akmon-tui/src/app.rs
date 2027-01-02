@@ -143,6 +143,9 @@ impl TuiApp {
         let has_sent_first_message = messages
             .iter()
             .any(|m| matches!(m, TuiMessage::User { .. }));
+        if let Some(content) = config.policy_notice {
+            messages.push(TuiMessage::SystemInfo { content });
+        }
         if let Some(ref md) = config.akmon_md
             && md.len() > AKMON_MD_LARGE_CHARS
         {
@@ -369,6 +372,7 @@ impl TuiApp {
                     self.telemetry.failed_tool_calls =
                         self.telemetry.failed_tool_calls.saturating_add(1);
                 }
+                // Some providers repeat ids, so a card that has its result is never changed.
                 if let Some(TuiMessage::ToolCall {
                     result,
                     success: st,
@@ -377,10 +381,15 @@ impl TuiApp {
                     .messages
                     .iter_mut()
                     .rev()
-                    .find(|m| matches!(m, TuiMessage::ToolCall { id: tid, .. } if tid == &id))
+                    .find(|m| matches!(m, TuiMessage::ToolCall { id: tid, result: None, .. } if tid == &id))
                 {
                     *result = Some(message);
                     *st = Some(success);
+                } else if message.starts_with("policy denied")
+                    && !message.ends_with(akmon_core::USER_DENIED_REASON)
+                {
+                    // Nobody was asked, so nothing else in the transcript shows this denial.
+                    self.push_system_info(format!("{name} did not run: {}", both_ends(&message)));
                 }
             }
             AgentEvent::QuestionRequired {
@@ -665,6 +674,18 @@ impl TuiApp {
     }
 }
 
+/// A long message without its middle: a denial starts with the action and ends with the reason.
+fn both_ends(message: &str) -> String {
+    const KEPT: usize = 240;
+    let count = message.chars().count();
+    if count <= 2 * KEPT {
+        return message.to_owned();
+    }
+    let start: String = message.chars().take(KEPT).collect();
+    let end: String = message.chars().skip(count - KEPT).collect();
+    format!("{start} … {end}")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -693,8 +714,8 @@ pub(crate) mod tests {
             ollama_url: "http://localhost:11434".into(),
             shell_allow: Vec::new(),
             web_fetch: false,
-            yes_web: false,
-            auto_yes: false,
+            policy: akmon_core::PolicyEngine::new(akmon_core::PolicyEngineMode::Interactive),
+            policy_notice: None,
             mcp_servers: Vec::new(),
             audit_log_path: PathBuf::from("/tmp/audit.jsonl"),
             akmon_md: None,
@@ -1004,6 +1025,55 @@ pub(crate) mod tests {
             }
             _ => panic!("expected tool"),
         }
+    }
+
+    /// Without a question, this line is all the user learns about a denial.
+    #[test]
+    fn a_call_that_a_policy_denied_is_shown() {
+        let completed = |message: String| AgentEvent::ToolCallCompleted {
+            id: "t1".into(),
+            name: "write_file".into(),
+            success: false,
+            message,
+        };
+        let mut app = TuiApp::new(sample_config());
+        // A provider can give two calls the same id.
+        app.apply_agent_event(AgentEvent::ToolCallDispatched {
+            id: "t1".into(),
+            name: "write_file".into(),
+            arguments: json!({"path": "a"}),
+        });
+        app.apply_agent_event(AgentEvent::ToolCallCompleted {
+            id: "t1".into(),
+            name: "write_file".into(),
+            success: true,
+            message: "ok".into(),
+        });
+        // The user's own answer is in the transcript already.
+        let count = app.messages.len();
+        app.apply_agent_event(completed(format!(
+            "policy denied for tool: {}",
+            akmon_core::USER_DENIED_REASON
+        )));
+        assert_eq!(app.messages.len(), count);
+        app.apply_agent_event(completed("policy denied for tool: no rule".into()));
+        assert!(matches!(
+            app.messages.last(),
+            Some(TuiMessage::SystemInfo { content }) if content.contains("did not run: policy denied")
+        ));
+        let long = format!("policy denied for tool `{}`: no rule", "x".repeat(5000));
+        app.apply_agent_event(completed(long));
+        assert!(matches!(
+            app.messages.last(),
+            Some(TuiMessage::SystemInfo { content }) if content.len() < 600 && content.ends_with("no rule")
+        ));
+        assert!(app.messages.iter().any(|m| matches!(
+            m,
+            TuiMessage::ToolCall {
+                success: Some(true),
+                ..
+            }
+        )));
     }
 
     #[test]

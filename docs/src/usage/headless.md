@@ -1,6 +1,6 @@
 # Headless mode
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 Headless mode is for CI and scripted runs.
 

@@ -335,11 +335,72 @@ fn unknown_top_level_entries(raw: &str) -> Vec<(String, toml::Value)> {
         .collect()
 }
 
+/// Writes a file under `~/.akmon` that only its owner can read, such as a saved conversation.
+///
+/// Its directory is created, and closed to other accounts if an older release left it open. The
+/// file is replaced in one step, so a full disk or a crash leaves the earlier content in place.
+pub fn write_user_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        create_private_dir(dir)?;
+    }
+    // A file linked from elsewhere, as dotfile managers do, stays a link.
+    let target =
+        path.canonicalize()
+            .unwrap_or_else(|_| match (path.parent(), fs::read_link(path)) {
+                (Some(dir), Ok(link)) => dir.join(link),
+                _ => path.to_path_buf(),
+            });
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_extension(format!("{}-{count}.tmp", std::process::id()));
+    let written = write_private_file(&tmp, bytes).and_then(|()| fs::rename(&tmp, &target));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    match written {
+        // The file may be writable where its directory is not.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && target.is_file() => {
+            write_private_file(&target, bytes)
+        }
+        other => other,
+    }
+}
+
+/// Creates `dir` and its parents for the owner only. An existing `dir` that is open to other
+/// accounts is closed, and so are the files in it, when that is possible.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        builder.mode(0o700);
+        builder.create(dir)?;
+        let mode = fs::metadata(dir)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700));
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                // Does not follow links.
+                let Ok(meta) = entry.metadata() else { continue };
+                let mode = meta.permissions().mode();
+                if meta.is_file() && mode & 0o077 != 0 {
+                    let closed = fs::Permissions::from_mode(mode & 0o700);
+                    let _ = fs::set_permissions(entry.path(), closed);
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    builder.create(dir)
+}
+
 /// Writes `bytes` to `path`, truncating it, with owner-only permissions on unix.
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // Emptied only after the mode is set, so that a refusal does not destroy the content.
+    opts.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -351,6 +412,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    f.set_len(0)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -361,7 +423,7 @@ pub fn load_user_config() -> Result<(PathBuf, AkmonGlobalConfig), ConfigError> {
     let Some(dir) = akmon_config_dir() else {
         return Err(ConfigError::Toml("no home directory".into()));
     };
-    fs::create_dir_all(&dir)?;
+    create_private_dir(&dir)?;
     let path = dir.join("config.toml");
     let cfg = load_config_from(&path)?;
     Ok((path, cfg))
@@ -633,5 +695,56 @@ min_tool_success_rate = 0.95
             Some(akmon_core::PolicyProfileName::Staging)
         );
         assert_eq!(l.policy.packs.len(), 1);
+    }
+
+    /// Releases up to 3.1.1 left saved conversations readable by every account.
+    #[cfg(unix)]
+    #[test]
+    fn a_user_file_and_its_directory_are_private_even_if_they_existed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().expect("tmp");
+        let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        let dir = home.path().join(".akmon").join("sessions");
+        let file = dir.join("a.json");
+        write_user_file(&file, b"1").expect("new");
+        assert_eq!((mode(&file), mode(&dir)), (0o600, 0o700));
+        assert_eq!(mode(&home.path().join(".akmon")), 0o700);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("loosen");
+        let old = dir.join("old.json");
+        fs::write(&old, b"old").expect("old");
+        for path in [&file, &old] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("loosen");
+        }
+        write_user_file(&file, b"2").expect("existing");
+        assert_eq!(mode(&old), 0o600);
+        assert_eq!(
+            fs::read_dir(&dir).expect("dir").count(),
+            2,
+            "no temporary file"
+        );
+        assert_eq!((mode(&file), mode(&dir)), (0o600, 0o700));
+        assert_eq!(fs::read(&file).expect("read"), b"2");
+
+        let linked = home.path().join("linked.json");
+        std::os::unix::fs::symlink(&file, &linked).expect("link");
+        write_user_file(&linked, b"3").expect("through a link");
+        assert!(linked.is_symlink());
+        assert_eq!(fs::read(&file).expect("read"), b"3");
+
+        let dangling = home.path().join("dangling.json");
+        std::os::unix::fs::symlink("later.json", &dangling).expect("link");
+        write_user_file(&dangling, b"5").expect("through a dangling link");
+        assert!(dangling.is_symlink() && home.path().join("later.json").is_file());
+
+        // A save that fails keeps what was there.
+        let blocked = dir.join("blocked.json");
+        fs::create_dir(&blocked).expect("directory in the way");
+        write_user_file(&blocked, b"4").expect_err("cannot replace a directory");
+        assert_eq!(
+            fs::read_dir(&dir).expect("dir").count(),
+            3,
+            "no temporary file"
+        );
     }
 }

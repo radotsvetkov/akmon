@@ -1,22 +1,41 @@
 //! `akmon inspect`: shows a session's events and contents.
 
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use akmon_journal::SessionGraph;
 use akmon_query::{default_journal_dir, open_journal_read_only};
 use clap::ValueEnum;
+use serde::Serialize;
 
 use crate::cli_args::{BinaryMode, InspectFormat};
 use crate::inspect_format::format_event;
 use crate::inspect_report::{InspectError, InspectReportV1, inspect_report_v1};
 use crate::journal_errors;
 
-fn print_inspect_json_report(report: &InspectReportV1) -> std::io::Result<()> {
-    let json =
-        serde_json::to_string_pretty(report).map_err(|e| std::io::Error::other(e.to_string()))?;
-    println!("{}", akmon_bundle::escape_json_text(&json));
-    Ok(())
+/// Applies [`akmon_bundle::escape_json_text`] to JSON while it is written.
+struct EscapedJson<W>(W);
+
+impl<W: Write> Write for EscapedJson<W> {
+    fn write(&mut self, json: &[u8]) -> std::io::Result<usize> {
+        // serde_json writes whole characters.
+        let text = std::str::from_utf8(json).map_err(std::io::Error::other)?;
+        self.0
+            .write_all(akmon_bundle::escape_json_text(text).as_bytes())?;
+        Ok(json.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn print_inspect_json_report(report: &InspectReportV1<impl Serialize>) -> std::io::Result<()> {
+    let mut out = EscapedJson(BufWriter::new(std::io::stdout().lock()));
+    serde_json::to_writer_pretty(&mut out, report)?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 fn print_inspect_json_error(category: &'static str, error: String) -> std::io::Result<()> {

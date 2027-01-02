@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value as JsonValue;
 
 use super::code::{code_block_bg, highlight_line};
-use super::wrap::{expand_tabs, wrap_text};
+use super::wrap::{columns, expand_tabs, hard_wrap, wrap_text};
 use crate::message::TuiMessage;
 
 const AMBER: ratatui::style::Color = ratatui::style::Color::Rgb(245, 158, 11);
@@ -273,18 +273,36 @@ fn split_fences(content: &str) -> Vec<Segment> {
     out
 }
 
+/// A notice on as many rows as it needs: a cut-off one could hide what a policy does.
 fn system_line(content: &str, w: u16) -> Vec<Line<'static>> {
-    let text = format!("─ {} ", safe_row(content));
-    let line = if text.chars().count() > w as usize {
-        text.chars().take(w as usize).collect::<String>()
-    } else {
-        let pad = w as usize - text.chars().count();
-        format!("{text}{}", "─".repeat(pad))
-    };
-    vec![Line::from(Span::styled(
-        line,
-        Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-    ))]
+    let style = Style::default().fg(DIM).add_modifier(Modifier::ITALIC);
+    let rows: Vec<String> = safe(content)
+        .split('\n')
+        .flat_map(|line| {
+            let width = w.saturating_sub(3);
+            // `wrap_text` cuts long words, which may be the path that matters.
+            if line
+                .split_whitespace()
+                .any(|word| columns(word) > width as usize)
+            {
+                hard_wrap(line, width as usize)
+            } else {
+                wrap_text(line, width)
+            }
+        })
+        .collect();
+    let single = rows.len() == 1;
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mut text = format!("{} {row} ", if i == 0 { "─" } else { " " });
+            if single {
+                let pad = (w as usize).saturating_sub(text.chars().count());
+                text.push_str(&"─".repeat(pad));
+            }
+            Line::from(Span::styled(text, style))
+        })
+        .collect()
 }
 
 fn tool_card(
@@ -619,6 +637,18 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|sp| sp.content.to_string()))
             .collect();
         assert!(s.contains("fn"));
+    }
+
+    #[test]
+    fn a_long_notice_is_wrapped_and_not_cut() {
+        let path = format!("{}end.txt", "directory/".repeat(12));
+        let content = format!("{}last words\n{path}", "policy ".repeat(40));
+        let message = TuiMessage::SystemInfo { content };
+        let lines = flatten_message(&message, 60, true, false);
+        let text: String = lines.iter().map(|l| l.to_string()).collect();
+        let text = text.replace(' ', "");
+        assert!(text.contains("lastwords") && text.contains(&path), "{text}");
+        assert!(lines.iter().all(|l| l.width() <= 56));
     }
 
     #[test]

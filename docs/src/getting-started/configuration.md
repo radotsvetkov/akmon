@@ -1,6 +1,6 @@
 # Configuration
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 ## Who this is for
 
@@ -64,7 +64,7 @@ planner_model = "llama3.2"
 
 [policy]
 profile = "dev"
-packs = [".akmon/policy-packs/team.toml"]
+packs = ["/path/to/team.toml"] # an absolute path; every project uses this file
 ```
 
 ## Verification

@@ -426,6 +426,27 @@ fn t_redact_fails_for_existing_output() {
 }
 
 #[test]
+fn t_redact_refuses_a_reason_that_verifiers_would_not_read() {
+    let tmp = tempdir().expect("tempdir");
+    let sid = Uuid::new_v4();
+    let fixture = create_clean_session(tmp.path(), sid);
+    let out_path = tmp.path().join("long.akmon");
+    let run = |length| {
+        run_redact_with(
+            tmp.path(),
+            sid,
+            out_path.as_path(),
+            &[&fixture.prompt_hash.to_hex()],
+            &"r".repeat(length),
+            &[],
+        )
+    };
+    assert_eq!(run(16 * 1024 + 1).status.code(), Some(2));
+    assert!(!out_path.exists());
+    assert_eq!(run(16 * 1024).status.code(), Some(0));
+}
+
+#[test]
 fn t_redact_fails_for_invalid_object_hash() {
     let tmp = tempdir().expect("tempdir");
     let sid = Uuid::new_v4();

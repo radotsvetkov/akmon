@@ -1,6 +1,6 @@
 # Hand evidence to an auditor
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 You have a sealed bundle. This page covers what to send, how to send it, and what to tell the person who checks it.
 

@@ -94,6 +94,7 @@
 
 # Releases
 
+- [v3.1.2](./releases/v3.1.2.md)
 - [v3.1.1](./releases/v3.1.1.md)
 - [v3.1.0](./releases/v3.1.0.md)
 - [v3.0.0](./releases/v3.0.0.md)

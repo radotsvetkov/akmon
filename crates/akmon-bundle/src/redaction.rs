@@ -21,7 +21,7 @@ const MAX_REASON_CHARS: usize = 500;
 
 /// Objects larger than this are not decoded as CBOR when looking for sentinels: decoding expands a
 /// crafted object many times over, and a real sentinel is a few hundred bytes plus its reason.
-const MAX_SENTINEL_BYTES: usize = 1 << 20;
+const MAX_SENTINEL_BYTES: usize = 64 << 10;
 
 /// The key that makes a CBOR map a sentinel candidate.
 const MARKER_KEY: &[u8] = b"akmon_redacted";
@@ -119,11 +119,15 @@ pub struct RedactionSummary {
 /// Scans every object of a bundle for redaction sentinels.
 #[must_use]
 pub fn scan_redactions(contents: &BundleContents) -> RedactionSummary {
-    let mut found: Vec<(&Hash, SentinelStatus)> = contents
+    // Only the verdict is kept: a hostile bundle can hold many sentinels with a huge reason.
+    let mut found: Vec<(&Hash, bool)> = contents
         .objects
         .iter()
-        .map(|(hash, bytes)| (hash, sentinel_status(bytes)))
-        .filter(|(_, status)| *status != SentinelStatus::NotSentinel)
+        .filter_map(|(hash, bytes)| match sentinel_status(bytes) {
+            SentinelStatus::NotSentinel => None,
+            SentinelStatus::Redacted(_) => Some((hash, true)),
+            SentinelStatus::Malformed(_) => Some((hash, false)),
+        })
         .collect();
     if found.is_empty() {
         return RedactionSummary::default();
@@ -160,23 +164,23 @@ pub fn scan_redactions(contents: &BundleContents) -> RedactionSummary {
     }
 
     let mut summary = RedactionSummary::default();
-    for (hash, status) in found {
+    for (hash, well_formed) in found {
         let role = roles
             .get(hash)
             .copied()
             .unwrap_or(RedactedRole::Unreferenced);
         summary.count += 1;
         summary.content_count += u64::from(role == RedactedRole::Content);
-        let marker = match status {
-            SentinelStatus::Redacted(marker) => Some(marker),
-            _ => None,
-        };
-        summary.malformed_count += u64::from(marker.is_none());
+        summary.malformed_count += u64::from(!well_formed);
         if summary.objects.len() < MAX_LISTED_REDACTIONS {
+            let marker = match contents.objects.get(hash).map(|b| sentinel_status(b)) {
+                Some(SentinelStatus::Redacted(marker)) => Some(marker),
+                _ => None,
+            };
             summary.objects.push(RedactedObject {
                 object_hash: hash.to_hex(),
                 role,
-                well_formed: marker.is_some(),
+                well_formed,
                 original_hash: marker
                     .as_ref()
                     .map(|m| sanitize_bounded(&m.original_hash, 64)),

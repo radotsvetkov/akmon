@@ -5,8 +5,7 @@ use std::path::Path;
 
 use akmon_core::{
     AgentError, AgentEvent, ConfirmationRequest, InteractivePolicyReply, Permission,
-    PolicyDecision, PolicyEngineError, PolicyEngineMode, PolicyVerdict, Sandbox, SandboxError,
-    escape_inline,
+    PolicyDecision, PolicyEngineError, PolicyVerdict, Sandbox, SandboxError, escape_inline,
 };
 use akmon_journal::{ObjectStore, SessionGraph};
 use akmon_models::{ModelToolCall, invalid_tool_arguments};
@@ -670,145 +669,86 @@ Complete and verify the current file(s), then continue in the next turn.";
                     continue;
                 }
 
-                let decision = match self.policy.mode() {
-                    PolicyEngineMode::Interactive
-                    | PolicyEngineMode::AutoApproveReads { .. }
-                    | PolicyEngineMode::AutoApproveReadsAndFetch { .. } => {
-                        match self.policy.evaluate_automatic_for_tool(
-                            session_id.as_str(),
-                            perm.clone(),
-                            Some(name.as_str()),
-                        ) {
-                            Ok(decision) => {
-                                self.audit_log.push(decision.audit.clone());
-                                self.warn_emit_permission_gate(
-                                    "tool:auto",
-                                    decision_label(&decision),
-                                    name.as_str(),
-                                    &args,
-                                    "evaluate_automatic_for_tool (interactive or auto-read modes)",
-                                );
-                                decision
-                            }
-                            Err(PolicyEngineError::InteractiveRequiresCaller) => {
-                                self.apply_event(
-                                    event_tx,
-                                    AgentEvent::ConfirmationRequired {
-                                        request: match &git_command {
-                                            Some(command) => ConfirmationRequest::Git {
-                                                command: command.clone(),
-                                                cwd: self
-                                                    .sandbox
-                                                    .primary_root()
-                                                    .display()
-                                                    .to_string(),
-                                            },
-                                            None => ConfirmationRequest::for_permission(&perm),
-                                        },
-                                        diff_preview: preview.clone(),
-                                    },
-                                    task,
-                                )
-                                .await?;
-                                let Some(rx) = interactive_policy_rx.as_mut() else {
-                                    return self
-                                        .fail_tool_batch(
-                                            event_tx,
-                                            "interactive policy requires a verdict channel",
-                                            task,
-                                        )
-                                        .await;
-                                };
-                                let reply = match rx.recv().await {
-                                    Some(v) => v,
-                                    None => {
-                                        return self
-                                            .fail_tool_batch(
-                                                event_tx,
-                                                "policy verdict channel closed",
-                                                task,
-                                            )
-                                            .await;
-                                    }
-                                };
-                                let (gate, reason) = match (reply.verdict, &reply.denial_reason) {
-                                    (PolicyVerdict::Allow, _) if reply.remember_for_session => (
-                                        "interactive",
-                                        "user approved; remembered for this session".to_string(),
-                                    ),
-                                    (PolicyVerdict::Allow, _) => {
-                                        ("interactive", "user approved (interactive)".to_string())
-                                    }
-                                    (PolicyVerdict::Deny, None) => {
-                                        ("interactive", "user denied (interactive)".to_string())
-                                    }
-                                    (PolicyVerdict::Deny, Some(why)) => {
-                                        ("unattended", format!("denied: {why}"))
-                                    }
-                                };
-                                let decision_path = if gate == "unattended" {
-                                    reason.clone()
-                                } else {
-                                    "resolve_interactive after user confirmation".to_string()
-                                };
-                                let decision = self.policy.resolve_interactive(
-                                    session_id.as_str(),
-                                    perm.clone(),
-                                    reply.verdict,
-                                    reason,
-                                );
-                                let decision = match decision {
-                                    Ok(d) => d,
-                                    Err(e) => {
-                                        return self
-                                            .fail_tool_batch(event_tx, e.to_string(), task)
-                                            .await;
-                                    }
-                                };
-                                self.audit_log.push(decision.audit.clone());
-                                self.warn_emit_permission_gate(
-                                    gate,
-                                    decision_label(&decision),
-                                    name.as_str(),
-                                    &args,
-                                    &decision_path,
-                                );
-                                if reply.remember_for_session
-                                    && decision.allowed
-                                    && !self.permission_session_allowlist.contains(&remembered)
-                                {
-                                    self.permission_session_allowlist.push(remembered);
-                                }
-                                if reply.allow_all_writes_session && decision.allowed {
-                                    self.permission_allow_all_writes = true;
-                                }
-                                if decision.allowed
-                                    && let Some(prefix) = reply.shell_allow_prefix.clone()
-                                    && !prefix.trim().is_empty()
-                                {
-                                    self.permission_shell_prefixes.push(prefix);
-                                }
-                                self.apply_event(
-                                    event_tx,
-                                    AgentEvent::TextDelta {
-                                        text: String::new(),
-                                    },
-                                    task,
-                                )
-                                .await?;
-                                decision
-                            }
-                            Err(e) => {
-                                return self.fail_tool_batch(event_tx, e.to_string(), task).await;
-                            }
-                        }
+                let decision = match self.policy.evaluate_automatic_for_tool(
+                    session_id.as_str(),
+                    perm.clone(),
+                    Some(name.as_str()),
+                ) {
+                    Ok(decision) => {
+                        self.audit_log.push(decision.audit.clone());
+                        self.warn_emit_permission_gate(
+                            "tool:auto",
+                            decision_label(&decision),
+                            name.as_str(),
+                            &args,
+                            "evaluate_automatic_for_tool",
+                        );
+                        decision
                     }
-                    _ => {
-                        let decision = match self.policy.evaluate_automatic_for_tool(
+                    Err(PolicyEngineError::InteractiveRequiresCaller) => {
+                        self.apply_event(
+                            event_tx,
+                            AgentEvent::ConfirmationRequired {
+                                request: match &git_command {
+                                    Some(command) => ConfirmationRequest::Git {
+                                        command: command.clone(),
+                                        cwd: self.sandbox.primary_root().display().to_string(),
+                                    },
+                                    None => ConfirmationRequest::for_permission(&perm),
+                                },
+                                diff_preview: preview.clone(),
+                            },
+                            task,
+                        )
+                        .await?;
+                        let Some(rx) = interactive_policy_rx.as_mut() else {
+                            return self
+                                .fail_tool_batch(
+                                    event_tx,
+                                    "interactive policy requires a verdict channel",
+                                    task,
+                                )
+                                .await;
+                        };
+                        let reply = match rx.recv().await {
+                            Some(v) => v,
+                            None => {
+                                return self
+                                    .fail_tool_batch(
+                                        event_tx,
+                                        "policy verdict channel closed",
+                                        task,
+                                    )
+                                    .await;
+                            }
+                        };
+                        let (gate, reason) = match (reply.verdict, &reply.denial_reason) {
+                            (PolicyVerdict::Allow, _) if reply.remember_for_session => (
+                                "interactive",
+                                "user approved; remembered for this session".to_string(),
+                            ),
+                            (PolicyVerdict::Allow, _) => {
+                                ("interactive", "user approved (interactive)".to_string())
+                            }
+                            (PolicyVerdict::Deny, None) => {
+                                ("interactive", akmon_core::USER_DENIED_REASON.to_string())
+                            }
+                            (PolicyVerdict::Deny, Some(why)) => {
+                                ("unattended", format!("denied: {why}"))
+                            }
+                        };
+                        let decision_path = if gate == "unattended" {
+                            reason.clone()
+                        } else {
+                            "resolve_interactive after user confirmation".to_string()
+                        };
+                        let decision = self.policy.resolve_interactive(
                             session_id.as_str(),
                             perm.clone(),
-                            Some(name.as_str()),
-                        ) {
+                            reply.verdict,
+                            reason,
+                        );
+                        let decision = match decision {
                             Ok(d) => d,
                             Err(e) => {
                                 return self.fail_tool_batch(event_tx, e.to_string(), task).await;
@@ -816,13 +756,39 @@ Complete and verify the current file(s), then continue in the next turn.";
                         };
                         self.audit_log.push(decision.audit.clone());
                         self.warn_emit_permission_gate(
-                            "tool:auto",
+                            gate,
                             decision_label(&decision),
                             name.as_str(),
                             &args,
-                            "evaluate_automatic_for_tool (configured or deny-all mode)",
+                            &decision_path,
                         );
+                        if reply.remember_for_session
+                            && decision.allowed
+                            && !self.permission_session_allowlist.contains(&remembered)
+                        {
+                            self.permission_session_allowlist.push(remembered);
+                        }
+                        if reply.allow_all_writes_session && decision.allowed {
+                            self.permission_allow_all_writes = true;
+                        }
+                        if decision.allowed
+                            && let Some(prefix) = reply.shell_allow_prefix.clone()
+                            && !prefix.trim().is_empty()
+                        {
+                            self.permission_shell_prefixes.push(prefix);
+                        }
+                        self.apply_event(
+                            event_tx,
+                            AgentEvent::TextDelta {
+                                text: String::new(),
+                            },
+                            task,
+                        )
+                        .await?;
                         decision
+                    }
+                    Err(e) => {
+                        return self.fail_tool_batch(event_tx, e.to_string(), task).await;
                     }
                 };
 

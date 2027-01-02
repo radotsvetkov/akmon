@@ -1,6 +1,6 @@
 # Record who approved an AI change
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 ## Who this is for
 

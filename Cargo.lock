@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agef-verify"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-bundle",
  "akmon-journal",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-bundle"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-journal",
  "ciborium",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-cli"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-bundle",
  "akmon-config",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-config"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-core",
  "dirs 5.0.1",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-core"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "dunce",
  "glob",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-diff"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-journal",
  "serde",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-journal"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "blake3",
  "bytes",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-models"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-core",
  "akmon-journal",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-otel"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-journal",
  "serde",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-query"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-bundle",
  "akmon-config",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-replay"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-core",
  "akmon-journal",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-tools"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-core",
  "akmon-journal",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "akmon-tui"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "akmon-config",
  "akmon-core",

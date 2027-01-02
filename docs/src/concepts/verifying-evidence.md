@@ -1,6 +1,6 @@
 # What verification proves
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 This page is for the person who received a `.akmon` bundle and a public key and has to decide what it is worth. You may be air-gapped, you may not run Akmon, and you do not need to trust whoever produced the bundle. For the underlying guarantees, see [Trust model](./trust-model.md).
 

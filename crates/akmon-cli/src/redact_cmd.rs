@@ -119,6 +119,9 @@ pub(crate) struct RedactArgs {
     pub(crate) format: RedactFormat,
 }
 
+/// Verifiers do not read sentinels above 64 KiB, and a report shows 500 characters of the reason.
+const MAX_REASON_BYTES: usize = 16 * 1024;
+
 pub(crate) fn run_redact(
     session_id: uuid::Uuid,
     output: PathBuf,
@@ -144,6 +147,17 @@ pub(crate) fn run_redact(
             format,
             "output_exists",
             format!("output path already exists: {}", output.display()),
+            None,
+            None,
+        );
+        return ExitCode::from(2);
+    }
+
+    if reason.len() > MAX_REASON_BYTES {
+        emit_redact_error(
+            format,
+            "reason_too_long",
+            format!("--reason is longer than {MAX_REASON_BYTES} bytes"),
             None,
             None,
         );

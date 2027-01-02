@@ -183,7 +183,7 @@ async fn main() -> ExitCode {
 
     match &cli.task {
         Some(task) => headless::run_headless(&cli, task, &project_root, has_git_root, &cwd).await,
-        None => run_chat(&cli, &project_root, has_git_root).await,
+        None => run_chat(&cli, &project_root, &cwd, has_git_root).await,
     }
 }
 

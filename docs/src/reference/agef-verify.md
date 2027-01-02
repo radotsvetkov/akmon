@@ -1,6 +1,6 @@
 # agef-verify
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 `agef-verify` is a small, standalone verifier for `.akmon` bundles. It is what you give an auditor. It does not include the agent or any network code, and it runs offline.
 
@@ -41,7 +41,7 @@ The same verification flags as [`akmon bundle verify`](./bundle-verify.md):
 | `--tsa-cert <PEM>` | Extra TSA certificate for tokens that do not carry their own. Not trusted by itself. Repeatable. |
 | `--require-timestamp` | Fail unless a trusted timestamp is established. |
 | `--allow-extra-files` | Tolerate unknown files in the archive. |
-| `--max-decoded-bytes <BYTES>` | Decompression limit. Default `1073741824` (1 GiB). |
+| `--max-decoded-bytes <BYTES>` | Decompression limit. Default `1073741824` (1 GiB). It also bounds memory: a hostile bundle can use somewhat more than this. Set a lower value, such as `67108864`, for files from strangers. |
 | `--max-events <N>` | Refuse bundles with more events. Default `1000000`. |
 | `--format human\|json\|markdown` | `human` on stderr (default), `json` on stdout, or a Markdown auditor report on stdout. |
 
@@ -63,7 +63,7 @@ Errors use the shared error object:
 ```json
 {
   "tool": "agef-verify",
-  "akmon_version": "3.1.1",
+  "akmon_version": "3.1.2",
   "passed": false,
   "error": "<message>",
   "category": "io_error"

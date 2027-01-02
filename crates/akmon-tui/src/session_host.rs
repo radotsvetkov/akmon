@@ -9,10 +9,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use akmon_core::{
-    AgentConfig, AgentError, AgentEvent, InteractivePolicyReply, McpServerConfig, PolicyEngine,
-    PolicyEngineMode, Sandbox, redact_url,
-};
+use akmon_core::{AgentConfig, AgentError, AgentEvent, InteractivePolicyReply, Sandbox};
 use akmon_models::{Message, MessageRole};
 use akmon_query::{AgentSession, DefaultAgentSession, open_default_journal_handle};
 use akmon_tools::{
@@ -104,13 +101,8 @@ async fn full_tools(config: &TuiLaunchConfig) -> Vec<Box<dyn akmon_tools::Tool>>
         config.sandbox_has_git_root,
         false,
     );
-    for url in &config.mcp_servers {
-        let server = McpServerConfig {
-            name: redact_url(url),
-            url: url.clone(),
-            description: String::new(),
-        };
-        if let Ok(mcp_tools) = discover_mcp_tools(&server).await {
+    for server in &config.mcp_servers {
+        if let Ok(mcp_tools) = discover_mcp_tools(server).await {
             for t in mcp_tools {
                 tools.push(Box::new(t));
             }
@@ -146,19 +138,6 @@ async fn open_session(
         .llm_connect_for_model(spec.model.to_string())
         .resolve()
         .map_err(|e| e.to_string())?;
-    let policy_mode = if config.auto_yes {
-        if config.web_fetch && config.yes_web {
-            PolicyEngineMode::AutoApproveReadsAndFetch {
-                confirm_writes: true,
-            }
-        } else {
-            PolicyEngineMode::AutoApproveReads {
-                confirm_writes: true,
-            }
-        }
-    } else {
-        PolicyEngineMode::Interactive
-    };
     let sandbox = Arc::new(Sandbox::with_git_root(
         config.project_root.clone(),
         config.sandbox_has_git_root,
@@ -180,7 +159,7 @@ async fn open_session(
     journal.continues = spec.continues;
     let mut session = AgentSession::new(
         agent_config,
-        Arc::new(PolicyEngine::new(policy_mode)),
+        Arc::new(config.policy.clone()),
         provider,
         tools,
         sandbox,

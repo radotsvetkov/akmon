@@ -224,7 +224,7 @@ impl Manifest {
 
     /// Parses manifest from JSON bytes and validates semantic constraints.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, BundleError> {
-        let manifest: Manifest = crate::json_bounds::refuse_reserved_key(bytes)
+        let manifest: Manifest = crate::json_bounds::check_manifest(bytes)
             .and_then(|()| serde_json::from_slice(bytes))
             .map_err(|err| {
                 BundleError::InvalidManifest(format!(

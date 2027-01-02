@@ -78,14 +78,20 @@ Use session-wide allowances carefully; they trade control for speed.
 
 ## Policy profiles in interactive sessions
 
-You can run interactive sessions with enterprise policy profiles/packs:
+Since 3.1.2 the terminal UI follows [policy profiles and packs](../features/policy-profiles.md). Earlier versions accepted the options and ignored them.
 
 ```bash
 akmon chat --policy-profile dev
 akmon chat --policy-profile staging --policy-pack .akmon/policy-packs/org.toml
 ```
 
-Inspect the final merged configured policy before starting:
+**A policy that you choose replaces the questions.** What its rules allow runs without asking, and everything else is denied. You choose a policy with `--policy-profile`, `--policy-pack` or `--policy-override`, or in `~/.akmon/config.toml`. Leave them out if you want to approve each action yourself.
+
+**Policy files that come with the project can only take away.** You have not chosen `.akmon/policy.toml` or the files in `.akmon/policy-packs/` unless you name them on the command line. If you chose other rules, only the deny rules of these files apply. If you chose none, what the files allow still asks you, everything else is denied, and MCP tools are denied. This protects you in a project that you cloned from someone else. To let such a file decide, name it with `--policy-pack` or `--policy-override`.
+
+The UI says at the start which policy applies, and shows every action that a policy denied. `/reset`, `/model`, `/resume` and `/architect` keep the policy.
+
+Look at the merged rules before you start:
 
 ```bash
 akmon policy show-effective --profile staging --policy-pack .akmon/policy-packs/org.toml

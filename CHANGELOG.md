@@ -6,6 +6,41 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.2] - 2027-01-02
+
+Fixes three security problems that were still open in 3.1.1. We found them in our own review. The bundle format does not change.
+
+### Security
+
+- **The terminal UI ignored every policy option.** `akmon` and `akmon chat` accepted `--policy-profile`, `--policy-pack` and `--policy-override`, and the policy in the config, and applied none of them. There was no message, and the handbook recommended these commands. Only the approval prompts protected you, and `--yes` approved reads that the policy denied. This affects every version up to 3.1.1. `akmon --task` always applied policies. The terminal UI now applies them too, shows at the start which rules are in force, shows `POLICY` in the header, and shows each action that a policy denied. MCP rules now match the configured server name there.
+- **Saved conversations were readable by other local users** who can enter your home directory. `~/.akmon` and its `sessions` folder are now `0700` and the files `0600`. The next conversation you save closes existing ones too. This affects every version up to 3.1.1.
+- **A small hostile bundle could still use several gigabytes of memory.** 3.1.0 reduced this but did not remove it. In 3.1.1, a bundle of 224 KB used about 4 GB, and the most we measured was 4.5 GB. `akmon inspect --resolve` on an imported bundle of 11 KB used more than 10 GB. The worst case we can build now uses about 1.5 GB at the default limit, and a lower `--max-decoded-bytes` reduces it in proportion. A crafted bundle under 100 KB could also keep the verifier busy for minutes. The slowest case we still know of takes about 46 seconds.
+
+### Changed
+
+- **In the terminal UI, a policy that you choose replaces the questions.** What it allows runs without asking, and everything else is denied. If you have a policy in `~/.akmon/config.toml`, the terminal UI follows it from now on.
+- Policy files that only the project brings can take permissions away in the terminal UI, but cannot grant any. See [Where policies apply](docs/src/features/policy-profiles.md#where-policies-apply). `akmon --task` still follows them as before.
+- The terminal UI does not start when a policy file is missing or broken. `akmon --task` already refused.
+- A manifest with more than 50,000 JSON values is refused. A normal one has a few dozen.
+- `akmon redact` refuses a `--reason` longer than 16 KiB. Redactions made earlier with a reason of about 64 KiB or more are now reported as malformed. This is a warning; such bundles still verify.
+- `akmon inspect` says when an object is a malformed redaction record. It showed it as binary data.
+
+### Fixed
+
+- A full disk no longer destroys a saved conversation. The earlier version stays.
+- Long notices in the terminal UI are wrapped. They were cut off at the edge.
+- With providers that repeat tool call ids, a denied call no longer marks an earlier, successful one as failed.
+- Error messages about policy files show control characters instead of sending them to the terminal.
+
+### Corrections to earlier notes
+
+- The hidden shell command and the `git` bug in 3.1.0 were marked "critical". By CVSS they are High, 7.5 and 8.6. The hidden command needed `--shell-allow`.
+- We said that 2.x should be assumed to be affected. We have since read the source code of 2.0.0 to 2.2.1: most of the bugs fixed in 3.1.0 and 3.1.1 are in all of them. The bugs about signer names, operator names and the capture level need 2.2.0 or later.
+- We said that we reproduced most of the 3.1.0 bugs on 3.0.0. For the prompt bugs we used a build made shortly before 3.1.0 and compared the code.
+- 3.1.0 tightens an existing journal the next time Akmon writes to it, not when it only reads. A directory given with `--journal` keeps its mode.
+- `memory_write` had no approval prompt before 3.1.0. It ran without asking.
+- Two of the prompt bugs fixed in 3.1.1 were new in 3.1.0: the cut-off "commands starting with" choice, and replacing a memory.
+
 ## [3.1.1] - 2027-01-01
 
 Fixes the approval prompts of the bundled agent. Sealing, verifying and the bundle format do not change.
@@ -31,7 +66,7 @@ Fixes the approval prompts of the bundled agent. Sealing, verifying and the bund
 
 ### Security
 
-We found these problems in our own review and reproduced most of them on 3.0.0. We did not test older releases, so assume that 2.x is affected too.
+We found these problems in our own review. Most of them are in 2.x too. Some statements below were corrected in [3.1.2](#312---2027-01-02).
 
 **Verifier and bundles** (`agef-verify`, `akmon bundle`, `akmon redact`)
 
@@ -39,12 +74,12 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **Redacted bundles could be shown as full capture.** Reports did not mention redaction, and `--require-capture full` accepted bundles with content removed. Redacting the session's config object could even make a metadata-only import look like a full native recording. Now every report lists redacted objects and says so in the headline, `--require-capture full` rejects redacted content and unknown capture, and `akmon redact` refuses to remove the config object. The capture level still describes the original recording, so a redacted copy can still say `FULL`. Read the redaction line too, `redacted_objects` in JSON, or use `--require-capture full`.
 - **Unsigned text could forge a "key verified" line.** Anyone who can edit a bundle can add an operator statement with a crafted name. In text and Markdown reports, that name could look like a second operator whose key had been verified. JSON and exit codes were correct. Text from a bundle is now quoted, escaped and shortened in one way in every format, and the result comes before the claim. Manifest fields that the verifier does not know now give a warning.
 - **An archive could carry hidden data and still pass.** Strict mode ignored data after the end of the archive and in archive metadata, and accepted some malformed object names. The signed contents were not changed, but the file could hold something the report did not mention. Strict mode now refuses all of this.
-- **A small hostile bundle could use gigabytes of memory.** Event count, manifest size and the number of reported violations are now limited.
+- **A small hostile bundle could use gigabytes of memory.** Event count, manifest size and the number of reported violations are now limited. This reduced the problem; 3.1.2 fixes the rest.
 - **A failed write could be reported as success.** With a full disk, `akmon bundle sign` could replace a bundle with an empty file and exit `0`. Commands that write bundles now check the final write, and `sign` and `attest` re-verify the new file before they replace the old one.
 
 **Bundled agent.** These matter if you ran the agent on untrusted input, or relied on its policy rules.
 
-- **The `git` tool could write outside the sandbox (critical).** Some read-only git commands accept an output option, and policy treated them as reads. A misled model could write files anywhere the user can, without being asked. The tool now accepts a fixed list of options per command. The `shell` tool refuses a list of known git options that write files, start programs or read outside the workspace. That list is not complete protection: a rule that allows all of `git` still lets git run programs, for example through `-c`, aliases, hooks or `rebase --exec`. Allow narrow prefixes, or use the `git` tool.
+- **The `git` tool could write outside the sandbox.** Some read-only git commands accept an output option, and policy treated them as reads. A misled model could write files anywhere the user can, without being asked. The tool now accepts a fixed list of options per command. The `shell` tool refuses a list of known git options that write files, start programs or read outside the workspace. That list is not complete protection: a rule that allows all of `git` still lets git run programs, for example through `-c`, aliases, hooks or `rebase --exec`. Allow narrow prefixes, or use the `git` tool.
 - **`search` returned text from files that read rules deny,** such as `.env`. That text went to the model provider and into the journal. Each file is now checked. `.git` is never searched unless you name it. If you have no policy rules, environment files are skipped too. The `git` tool also withholds denied files.
 - **`web_fetch` could reach internal addresses** through redirects and alternative spellings of an address. Every redirect and every resolved address is now checked.
 - **Network rules could be bypassed** with a URL that places an allowed host name in front of the real one. Rules now match the host that is contacted.
@@ -52,11 +87,11 @@ We found these problems in our own review and reproduced most of them on 3.0.0. 
 - **`memory_write` skipped policy,** including profiles that deny it. It is now checked as a file write.
 - **`todo_write` could follow a symlink out of the sandbox.** It no longer does.
 - **MCP server URLs, including any key in them, could be written to the journal** and sent to the model provider when a request failed. They are now redacted, also in `akmon config` output.
-- **The terminal UI asked for approval of a shell command without showing it (critical).** It now shows the whole command and its working directory, which you can scroll with PgUp and PgDn, and offers the "commands starting with" choice only when it can name the first word. When the window is too small to show a request, you can only deny it.
-- **Approval prompts for `git` and `memory_write` did not say what would happen.** They now show the full git command, or the text to be stored. "Allow all file writes" no longer covers git, and "remember for session" covers only the same git command.
+- **The terminal UI asked for approval of a shell command without showing it.** It now shows the whole command and its working directory, which you can scroll with PgUp and PgDn, and offers the "commands starting with" choice only when it can name the first word. When the window is too small to show a request, you can only deny it.
+- **Approval prompts for `git` did not say what would happen.** They now show the full git command. The new prompt for `memory_write` shows the text to be stored. "Allow all file writes" no longer covers git, and "remember for session" covers only the same git command.
 - **Model text could disguise itself on the terminal.** A command, path or answer with escape sequences could erase part of an approval prompt, and bidirectional characters could reorder it. Such characters, and invisible ones in commands, paths and URLs, are now shown as `\x1b` or `\u{202e}`, in text mode and in the terminal UI, and the prompt warns about them. The record keeps the original text. The `shell` tool refuses arguments with control characters.
 - **An API key that a provider repeated in an error message reached the journal,** and bundles made from it. Configured credentials, including a user name and password in a base URL, and bearer and basic authentication values are now removed from the errors of every provider.
-- **The journal was readable by other local users** under common default permissions. The directory is now `0700` and the database `0600`. An existing default journal is tightened the next time it is opened.
+- **The journal was readable by other local users** under common default permissions. The directory is now `0700` and the database `0600`. An existing default journal is tightened the next time Akmon writes to it. On a shared computer, run `chmod 700` on the journal directory now.
 
 **Dependencies.** `serde_json` is now 1.0.158 and `url` 2.5.9. This covers RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and RUSTSEC-2026-0592. We did not find a way to reach these through 3.0.0: the `serde_json` feature behind the first two was not enabled there. The unmaintained `chrono` crate (RUSTSEC-2026-0543) is replaced by `time`. Dates in files written by 3.0.0 are still read, and audit logs from 3.0.0 still verify.
 

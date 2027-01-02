@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use akmon_config::AkmonGlobalConfig;
-use akmon_core::{McpServerConfig, Sandbox, redact_url};
+use akmon_core::{
+    AutoApproval, McpServerConfig, PolicyEngine, PolicyEngineMode, Sandbox, escape_text, redact_url,
+};
 use akmon_models::{
     LlmConnectConfig, LlmProvider, Message, ProviderError, ProviderResolutionTrace,
 };
@@ -16,6 +18,7 @@ use akmon_tools::{
 };
 
 use crate::cli_args::{Cli, OutputFormat};
+use crate::policy_cmd::{PolicyResolutionOptions, ResolvedPolicy, resolve_effective_policy};
 use crate::run_report::print_json_early_error_and_exit;
 use crate::{cli_project, journal_errors, session_transcript};
 
@@ -25,7 +28,7 @@ pub(crate) fn exit_early_config_error(cli: &Cli, error: String, text_exit_code: 
     if cli.output == OutputFormat::Json {
         print_json_early_error_and_exit(error);
     }
-    eprintln!("akmon: {error}");
+    eprintln!("akmon: {}", escape_text(&error));
     std::process::exit(text_exit_code);
 }
 
@@ -129,6 +132,43 @@ pub(crate) fn effective_ollama_url(cli: &Cli, global: &AkmonGlobalConfig) -> Str
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| cli.ollama_url.clone())
+}
+
+/// The policy from the command line, the user's config and the project; `None` when there is none.
+pub(crate) fn resolve_cli_policy(
+    cli: &Cli,
+    project_root: &Path,
+    cwd: &Path,
+    global: &AkmonGlobalConfig,
+) -> Result<Option<ResolvedPolicy>, String> {
+    let options = PolicyResolutionOptions {
+        profile: cli.policy_profile.map(Into::into),
+        pack_paths: cli.policy_pack.clone(),
+        override_path: cli.policy_override.clone(),
+    }
+    .with_cli_paths_relative_to(cwd);
+    resolve_effective_policy(project_root, global, &options)
+        .map_err(|e| format!("failed to resolve effective policy: {e}"))
+}
+
+/// What runs without a question when no policy is configured: nothing, or what `--yes` covers.
+pub(crate) fn policy_without_rules(cli: &Cli) -> PolicyEngine {
+    let confirm_writes = true;
+    PolicyEngine::new(match auto_approval(cli) {
+        AutoApproval { fetches: true, .. } => {
+            PolicyEngineMode::AutoApproveReadsAndFetch { confirm_writes }
+        }
+        AutoApproval { reads: true, .. } => PolicyEngineMode::AutoApproveReads { confirm_writes },
+        AutoApproval { .. } => PolicyEngineMode::Interactive,
+    })
+}
+
+/// What `--yes` and `--yes-web` approve.
+pub(crate) fn auto_approval(cli: &Cli) -> AutoApproval {
+    AutoApproval {
+        reads: cli.yes,
+        fetches: cli.yes && cli.web_fetch && cli.yes_web,
+    }
 }
 
 pub(crate) fn merged_mcp_server_configs(

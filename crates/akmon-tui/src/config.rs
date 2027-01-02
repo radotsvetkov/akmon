@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use akmon_config::TerminalTheme;
-use akmon_core::ModelCostEstimateRow;
+use akmon_core::{McpServerConfig, ModelCostEstimateRow, PolicyEngine};
 use akmon_models::LlmConnectConfig;
 use uuid::Uuid;
 
@@ -50,12 +50,12 @@ pub struct TuiLaunchConfig {
     pub shell_allow: Vec<String>,
     /// `--web-fetch`
     pub web_fetch: bool,
-    /// `--yes-web`
-    pub yes_web: bool,
-    /// `--yes` (auto-approve reads path in policy).
-    pub auto_yes: bool,
-    /// `--mcp-server` URLs.
-    pub mcp_servers: Vec<String>,
+    /// Decides what the agent may do and when it asks. Every session of this run uses it.
+    pub policy: PolicyEngine,
+    /// What to tell the user about the policy in force when the UI opens.
+    pub policy_notice: Option<String>,
+    /// Configured MCP servers. Policy rules match their names.
+    pub mcp_servers: Vec<McpServerConfig>,
     /// Resolved JSONL audit path for this session.
     pub audit_log_path: PathBuf,
     /// Optional `AKMON.md` body.

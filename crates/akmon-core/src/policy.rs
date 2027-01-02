@@ -648,12 +648,41 @@ pub struct PolicyDecision {
 #[derive(Debug, Clone)]
 pub struct PolicyEngine {
     mode: PolicyEngineMode,
+    asks: Option<AutoApproval>,
+}
+
+/// What may run without a question when a policy can only restrict, see [`PolicyEngine::asking`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoApproval {
+    /// Reads and directory listings that the policy allows (`--yes`).
+    pub reads: bool,
+    /// Web fetches that the policy allows (`--yes` with `--yes-web`).
+    pub fetches: bool,
 }
 
 impl PolicyEngine {
     /// Creates an engine with the given [`PolicyEngineMode`].
     pub fn new(mode: PolicyEngineMode) -> Self {
-        Self { mode }
+        Self { mode, asks: None }
+    }
+
+    /// Creates an engine for rules that the user did not choose, such as a file in a project that
+    /// was just cloned. They can deny, but what they allow still needs the user's approval, except
+    /// for `approval`. MCP calls cannot be asked for, so these rules never allow them.
+    pub fn asking(policy: PolicyConfig, approval: AutoApproval) -> Self {
+        Self {
+            mode: PolicyEngineMode::Configured(policy),
+            asks: Some(approval),
+        }
+    }
+
+    /// Whether an action that the rules allow must still be approved by the user.
+    fn must_ask(&self, permission: &Permission) -> bool {
+        self.asks.is_some_and(|approval| match permission {
+            Permission::ReadFile { .. } | Permission::ListDirectory { .. } => !approval.reads,
+            Permission::NetworkFetch { .. } => !approval.fetches,
+            Permission::WriteFile { .. } | Permission::ExecuteCommand { .. } => true,
+        })
     }
 
     /// Returns the active mode.
@@ -783,6 +812,9 @@ impl PolicyEngine {
                 }
             }
         };
+        if allowed && self.must_ask(&permission) {
+            return Err(PolicyEngineError::InteractiveRequiresCaller);
+        }
 
         Ok(Self::decision_from_parts(
             session_id, timestamp, permission, verdict, allowed, reason,
@@ -802,6 +834,12 @@ impl PolicyEngine {
     ) -> PolicyDecision {
         let timestamp = UtcTimestamp::now();
         let (allowed, reason, verdict) = match &self.mode {
+            PolicyEngineMode::Configured(_) if self.asks.is_some() => (
+                false,
+                "denied: MCP needs a policy that you chose, not one found in the project"
+                    .to_string(),
+                PolicyVerdict::Deny,
+            ),
             PolicyEngineMode::Configured(cfg) => {
                 let server = mcp_server.map(str::trim).unwrap_or_default();
                 let tool = mcp_tool.map(str::trim).unwrap_or_default();
@@ -943,7 +981,8 @@ impl PolicyEngine {
 
     /// Records a caller-supplied verdict in [`PolicyEngineMode::Interactive`],
     /// [`PolicyEngineMode::AutoApproveReads`], or [`PolicyEngineMode::AutoApproveReadsAndFetch`]
-    /// (e.g. write confirmation after `--yes`). Always emits an audit event.
+    /// (e.g. write confirmation after `--yes`), or for an engine from [`Self::asking`], whose rules
+    /// still deny what the user approved. Always emits an audit event.
     pub fn resolve_interactive(
         &self,
         session_id: &str,
@@ -956,10 +995,20 @@ impl PolicyEngine {
             PolicyEngineMode::Interactive
                 | PolicyEngineMode::AutoApproveReads { .. }
                 | PolicyEngineMode::AutoApproveReadsAndFetch { .. }
-        ) {
+        ) && self.asks.is_none()
+        {
             return Err(PolicyEngineError::NotInteractive);
         }
-        let reason = reason.into();
+        let mut reason = reason.into();
+        let mut verdict = verdict;
+        if let PolicyEngineMode::Configured(cfg) = &self.mode
+            && matches!(verdict, PolicyVerdict::Allow)
+        {
+            let (by_rules, rule) = cfg.evaluate_permission(&permission);
+            if !matches!(by_rules, PolicyVerdict::Allow) {
+                (verdict, reason) = (by_rules, rule);
+            }
+        }
         let allowed = matches!(verdict, PolicyVerdict::Allow);
         let timestamp = UtcTimestamp::now();
         Ok(Self::decision_from_parts(
@@ -997,6 +1046,57 @@ impl PolicyEngine {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Rules the user did not choose can deny, but never approve for the user.
+    #[test]
+    fn asking_rules_deny_but_do_not_approve() {
+        let policy: PolicyConfig = toml::from_str(
+            "[filesystem]\nread.allow=[\"**\"]\nwrite.allow=[\"**\"]\nwrite.deny=[\"secret/**\"]\n\
+             [mcp]\nservers.allow=[\"srv\"]\ntools.allow=[\"t\"]\n",
+        )
+        .expect("policy");
+        let write = |path: &str| Permission::WriteFile { path: path.into() };
+        let read = Permission::ReadFile { path: "a".into() };
+        let engine = PolicyEngine::asking(policy.clone(), AutoApproval::default());
+        for permission in [write("a"), read.clone()] {
+            assert_eq!(
+                engine.evaluate_automatic("s", permission),
+                Err(PolicyEngineError::InteractiveRequiresCaller)
+            );
+        }
+        let denied = engine.evaluate_automatic("s", write("secret/a"));
+        assert!(!denied.expect("decided").allowed);
+        // "Allow all file writes" answers for later calls too, so the rules are checked again.
+        let approve = |path| {
+            engine
+                .resolve_interactive("s", write(path), PolicyVerdict::Allow, "user")
+                .expect("decided")
+                .allowed
+        };
+        assert!(approve("a"));
+        assert!(!approve("secret/a"));
+        let mcp = engine.evaluate_mcp_automatic("s", Some("t"), Some("srv"), Some("t"));
+        assert!(!mcp.allowed);
+        let chosen = PolicyEngine::new(PolicyEngineMode::Configured(policy.clone()));
+        assert!(
+            chosen
+                .evaluate_mcp_automatic("s", Some("t"), Some("srv"), Some("t"))
+                .allowed
+        );
+
+        let reads = AutoApproval {
+            reads: true,
+            fetches: false,
+        };
+        let engine = PolicyEngine::asking(policy, reads);
+        assert!(
+            engine
+                .evaluate_automatic("s", read)
+                .expect("decided")
+                .allowed
+        );
+        assert!(engine.evaluate_automatic("s", write("a")).is_err());
+    }
 
     #[test]
     fn deny_all_emits_audit() {

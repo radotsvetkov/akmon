@@ -1,6 +1,6 @@
 # Policy profiles and packs
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 Policy profiles and packs govern Akmon's own reference agent. They decide what side effects the bundled agent may take and how strictly each environment is locked down. This is a producer-side control. Each decision is recorded in the session. It does not apply to imported third-party OpenTelemetry traces, which carry only what the producing agent emitted.
 
@@ -43,6 +43,19 @@ Effective policy merge order:
 4. CLI override (`--policy-override`).
 
 Within each layer, list fields append and deduplicate while keeping the last occurrence, so higher-precedence layers keep later rule order. Evaluation within a rule list is deterministic: explicit deny wins, and the most specific matching rule is selected.
+
+## Where policies apply
+
+| | Rules you chose | Rules only the project brings |
+| --- | --- | --- |
+| `akmon --task` | decide alone | decide like rules you chose |
+| Terminal UI (`akmon`, `akmon chat`), since 3.1.2 | decide alone | can only take away |
+
+You choose rules with the command-line options, or in `~/.akmon/config.toml` with a profile or an absolute pack path. A relative pack path in the config names a different file in each project, so it does not count as your choice. The project brings `.akmon/policy.toml`, `.akmon/policy.json` and the files in `.akmon/policy-packs/`. If you name one of these files with `--policy-pack` or `--policy-override`, you have chosen it.
+
+"Decide alone" means that nothing is asked: what the rules allow runs, and everything else is denied. "Only take away" means that the deny rules of the project's files are added to yours. If you chose no rules, an action that the files allow still asks you, apart from reads and web fetches that `--yes` and `--yes-web` cover. Everything else is denied, and so are MCP tools.
+
+**Before you run `akmon --task` in a project that you did not write, read its `.akmon` folder.** Its rules can allow more than your profile does, except for what your profile denies.
 
 ## How rules match
 

@@ -53,7 +53,6 @@ pub fn save_headless_session_file(snap: HeadlessSessionSnapshot<'_>) -> io::Resu
             "HOME/USERPROFILE not set; cannot save session",
         )
     })?;
-    fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.json", snap.session_id));
     let mut rows: Vec<FileMsg> = Vec::new();
     for m in snap.messages {
@@ -79,7 +78,7 @@ pub fn save_headless_session_file(snap: HeadlessSessionSnapshot<'_>) -> io::Resu
     };
     let json = serde_json::to_string_pretty(&doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(&path, json)?;
+    akmon_config::write_user_file(&path, json.as_bytes())?;
     Ok(path)
 }
 

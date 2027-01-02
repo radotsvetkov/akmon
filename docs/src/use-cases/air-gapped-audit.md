@@ -1,6 +1,6 @@
 # Verify evidence on an air-gapped machine
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 ## Who this is for
 

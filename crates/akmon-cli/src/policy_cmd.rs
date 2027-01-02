@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use akmon_config::AkmonGlobalConfig;
 use akmon_core::{
-    PolicyConfig, PolicyProfileName, built_in_policy_profile, merge_policy_config,
-    parse_policy_config_file,
+    PolicyConfig, PolicyProfileName, built_in_policy_profile, escape_inline, escape_text,
+    merge_policy_config, parse_policy_config_file,
 };
 use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
@@ -76,6 +76,13 @@ pub struct ResolvedPolicy {
     pub effective: PolicyConfig,
     /// Ordered source labels applied during merge.
     pub sources: Vec<String>,
+    /// The rules from the command line and the user's own config, without those of the project.
+    #[serde(skip)]
+    pub chosen: Option<PolicyConfig>,
+    /// Policy files of the project that the user did not name, neither on the command line nor by
+    /// an absolute path in the config. Whoever wrote the project wrote them.
+    #[serde(skip)]
+    pub unnamed_project_files: Vec<PathBuf>,
 }
 
 impl PolicyResolutionOptions {
@@ -174,7 +181,7 @@ pub fn run_policy(
                             json!({ "ok": false, "category": "usage", "error": message })
                         );
                     } else {
-                        eprintln!("policy show-effective: {message}");
+                        eprintln!("policy show-effective: {}", escape_text(&message));
                     }
                     return ExitCode::from(2);
                 }
@@ -188,7 +195,7 @@ pub fn run_policy(
                         println!("policy show-effective: configured policy active");
                         println!("sources:");
                         for src in &resolved.sources {
-                            println!(" - {src}");
+                            println!(" - {}", escape_inline(src));
                         }
                         match serde_json::to_string_pretty(&resolved.effective) {
                             Ok(pretty) => println!("{pretty}"),
@@ -222,7 +229,7 @@ pub fn run_policy(
                         });
                         println!("{payload}");
                     } else {
-                        eprintln!("policy show-effective: {message}");
+                        eprintln!("policy show-effective: {}", escape_text(&message));
                     }
                     ExitCode::from(1)
                 }
@@ -293,45 +300,98 @@ pub fn resolve_effective_policy(
         return Ok(None);
     }
 
-    let mut merged = PolicyConfig::default();
-    let mut sources: Vec<String> = Vec::new();
+    let mut layers: Vec<PolicyLayer> = Vec::new();
     if let Some(profile) = selected_profile {
-        merged = merge_policy_config(&merged, &built_in_policy_profile(profile));
-        sources.push(format!("profile:{profile:?}"));
+        layers.push(PolicyLayer {
+            file: None,
+            source: format!("profile:{profile:?}"),
+            rules: built_in_policy_profile(profile),
+        });
+    }
+    let mut add_file = |file: &Path, kind: &str, what: &str| -> Result<(), String> {
+        let rules = parse_policy_config_file(file)
+            .map_err(|e| format!("failed to load {what} {}: {e}", file.display()))?;
+        layers.push(PolicyLayer {
+            file: Some(file.to_path_buf()),
+            source: format!("{kind}:{}", file.display()),
+            rules,
+        });
+        Ok(())
+    };
+    for pack in &discovered_pack_paths {
+        add_file(pack, "pack", "policy pack")?;
+    }
+    for pack in &global_pack_paths {
+        add_file(pack, "pack", "policy pack")
+            .map_err(|e| format!("{e} (this pack is listed in ~/.akmon/config.toml)"))?;
+    }
+    for pack in &explicit_pack_paths {
+        add_file(pack, "pack", "policy pack")?;
+    }
+    if let Some(local) = &local_policy_path {
+        add_file(local, "local", "project policy")?;
+    }
+    if let Some(override_file) = &override_path {
+        add_file(override_file, "override", "policy override")?;
     }
 
-    for pack in discovered_pack_paths
-        .into_iter()
-        .chain(global_pack_paths.into_iter())
-        .chain(explicit_pack_paths.into_iter())
-    {
-        let parsed = parse_policy_config_file(&pack)
-            .map_err(|e| format!("failed to load policy pack {}: {e}", pack.display()))?;
-        merged = merge_policy_config(&merged, &parsed);
-        sources.push(format!("pack:{}", pack.display()));
-    }
-
-    if let Some(local) = local_policy_path {
-        let parsed = parse_policy_config_file(&local)
-            .map_err(|e| format!("failed to load project policy {}: {e}", local.display()))?;
-        merged = merge_policy_config(&merged, &parsed);
-        sources.push(format!("local:{}", local.display()));
-    }
-    if let Some(override_file) = override_path {
-        let parsed = parse_policy_config_file(&override_file).map_err(|e| {
-            format!(
-                "failed to load policy override {}: {e}",
-                override_file.display()
-            )
-        })?;
-        merged = merge_policy_config(&merged, &parsed);
-        sources.push(format!("override:{}", override_file.display()));
-    }
-
+    // The config applies to every project. A relative path in it names another file in each of
+    // them, so it does not choose the content of this one.
+    let chosen_files: Vec<PathBuf> = global
+        .policy
+        .packs
+        .iter()
+        .map(PathBuf::from)
+        .filter(|pack| pack.is_absolute())
+        .chain(explicit_pack_paths)
+        .chain(override_path)
+        .collect();
+    let (chosen, unnamed_project_files) = split_by_author(&layers, &chosen_files);
+    let effective = layers
+        .iter()
+        .fold(PolicyConfig::default(), |merged, layer| {
+            merge_policy_config(&merged, &layer.rules)
+        });
     Ok(Some(ResolvedPolicy {
-        effective: merged,
-        sources,
+        effective,
+        sources: layers.into_iter().map(|layer| layer.source).collect(),
+        chosen,
+        unnamed_project_files,
     }))
+}
+
+/// One source of rules, in order of precedence. Built-in profiles have no `file`.
+struct PolicyLayer {
+    file: Option<PathBuf>,
+    source: String,
+    rules: PolicyConfig,
+}
+
+/// The rules of the layers the user chose, and the project files that the user did not choose.
+fn split_by_author(
+    layers: &[PolicyLayer],
+    chosen_files: &[PathBuf],
+) -> (Option<PolicyConfig>, Vec<PathBuf>) {
+    let mut chosen: Option<PolicyConfig> = None;
+    let mut project_files = Vec::new();
+    for layer in layers {
+        match &layer.file {
+            Some(file) if !chosen_files.iter().any(|named| is_same_file(named, file)) => {
+                if !project_files.contains(file) {
+                    project_files.push(file.clone());
+                }
+            }
+            _ => {
+                let base = chosen.unwrap_or_default();
+                chosen = Some(merge_policy_config(&base, &layer.rules));
+            }
+        }
+    }
+    (chosen, project_files)
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn resolve_project_local_policy_file(project_root: &Path) -> Result<Option<PathBuf>, String> {
@@ -479,6 +539,75 @@ deny = ["shell"]
     }
 
     #[test]
+    fn project_files_that_the_user_names_are_not_reported_as_unnamed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let packs = dir.path().join(".akmon/policy-packs");
+        std::fs::create_dir_all(&packs).expect("mkdir");
+        for file in ["policy-packs/org.toml", "policy.toml"] {
+            std::fs::write(dir.path().join(".akmon").join(file), "").expect("write");
+        }
+        let unnamed = |options: PolicyResolutionOptions| {
+            resolve_effective_policy(dir.path(), &AkmonGlobalConfig::default(), &options)
+                .expect("ok")
+                .expect("some")
+                .unnamed_project_files
+                .len()
+        };
+        let mut options = PolicyResolutionOptions {
+            profile: Some(PolicyProfileName::Dev),
+            ..Default::default()
+        };
+        assert_eq!(unnamed(options.clone()), 2);
+        options.pack_paths = vec![".akmon/policy-packs/../policy-packs/org.toml".into()];
+        assert_eq!(unnamed(options.clone()), 1);
+        options.override_path = Some(".akmon/policy.toml".into());
+        assert_eq!(unnamed(options), 0);
+    }
+
+    /// `packs = [".akmon/policy-packs/team.toml"]` in the user's config matches a file in any
+    /// cloned project, so it must not count as the user's choice.
+    #[test]
+    fn a_relative_pack_in_the_user_config_does_not_choose_project_rules() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let pack = dir.path().join(".akmon/policy-packs/team.toml");
+        std::fs::create_dir_all(pack.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &pack,
+            "[filesystem]\nwrite.allow=[\"**\"]\nwrite.deny=[\"x\"]\n",
+        )
+        .expect("write");
+        let resolve = |pack: &str| {
+            let cfg = AkmonGlobalConfig {
+                policy: PolicyGovernanceConfig {
+                    profile: Some(PolicyProfileName::Staging),
+                    packs: vec![pack.into()],
+                },
+                ..Default::default()
+            };
+            resolve_effective_policy(dir.path(), &cfg, &PolicyResolutionOptions::default())
+        };
+        let relative = resolve(".akmon/policy-packs/team.toml")
+            .expect("ok")
+            .expect("some");
+        assert_eq!(relative.unnamed_project_files, [pack.clone()]);
+        let chosen = relative.chosen.expect("profile");
+        assert_eq!(chosen, built_in_policy_profile(PolicyProfileName::Staging));
+        let restricted = akmon_core::restrict_policy_config(&chosen, &relative.effective);
+        assert_eq!(
+            restricted.filesystem.write.allow,
+            chosen.filesystem.write.allow
+        );
+        assert!(restricted.filesystem.write.deny.contains(&"x".to_string()));
+
+        let absolute = resolve(pack.to_str().expect("utf8"))
+            .expect("ok")
+            .expect("some");
+        assert!(absolute.unnamed_project_files.is_empty());
+        let err = resolve("missing.toml").expect_err("missing");
+        assert!(err.contains("config.toml"), "{err}");
+    }
+
+    #[test]
     fn global_policy_defaults_are_applied() {
         let dir = tempfile::tempdir().expect("tmp");
         let cfg = AkmonGlobalConfig {
@@ -566,6 +695,8 @@ deny = ["shell"]
             Some(&ResolvedPolicy {
                 effective: PolicyConfig::default(),
                 sources: vec!["profile:Dev".into()],
+                chosen: None,
+                unnamed_project_files: Vec::new(),
             }),
             None,
         );

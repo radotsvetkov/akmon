@@ -1,16 +1,35 @@
 //! `akmon inspect --format json`: the versioned report types and how they are built from events.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
-use akmon_bundle::{SentinelMarker, is_sentinel, try_parse_sentinel};
+use akmon_bundle::{SentinelMarker, SentinelStatus, sentinel_status};
 use akmon_journal::ObjectStore;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::display::format_iso_utc;
 
+/// Content text that several fields can share without a copy.
+#[derive(Clone, Debug)]
+struct SharedText(Rc<str>);
+
+impl From<String> for SharedText {
+    fn from(text: String) -> Self {
+        Self(text.into())
+    }
+}
+
+impl Serialize for SharedText {
+    fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
 /// Stable JSON shape for `akmon inspect --format json`.
-#[derive(Debug, Serialize, serde::Deserialize)]
-pub(crate) struct InspectReportV1 {
+#[derive(Debug, Serialize)]
+pub(crate) struct InspectReportV1<E> {
     /// CLI crate version that produced this report.
     akmon_version: String,
     /// AGEF specification version implemented by the journal substrate.
@@ -20,11 +39,11 @@ pub(crate) struct InspectReportV1 {
     /// Resolved journal directory used for inspection.
     journal_path: String,
     /// Session events in sequence order.
-    events: Vec<InspectEvent>,
+    events: E,
 }
 
 /// One inspected event in machine-readable format.
-#[derive(Debug, Serialize, serde::Deserialize)]
+#[derive(Debug, Serialize)]
 struct InspectEvent {
     /// Monotonic per-session sequence.
     sequence: u64,
@@ -39,7 +58,7 @@ struct InspectEvent {
 }
 
 /// Kind-specific event payload for `InspectEvent`.
-#[derive(Debug, Serialize, serde::Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum InspectEventKind {
     /// Session start payload.
@@ -47,51 +66,51 @@ enum InspectEventKind {
         cwd_hash: String,
         config_hash: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        cwd_text: Option<String>,
+        cwd_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        cwd_redaction_reason: Option<String>,
+        cwd_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        cwd_original_hash: Option<String>,
+        cwd_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        cwd_redacted_at: Option<String>,
+        cwd_redacted_at: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        config_text: Option<String>,
+        config_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         config_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         config_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        config_redaction_reason: Option<String>,
+        config_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        config_original_hash: Option<String>,
+        config_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         config_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        config_redacted_at: Option<String>,
+        config_redacted_at: Option<SharedText>,
     },
     /// User turn payload.
     UserTurn {
         prompt_hash: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        prompt_text: Option<String>,
+        prompt_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        prompt_redaction_reason: Option<String>,
+        prompt_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        prompt_original_hash: Option<String>,
+        prompt_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        prompt_redacted_at: Option<String>,
+        prompt_redacted_at: Option<SharedText>,
     },
     /// Provider call payload.
     ProviderCall {
@@ -99,19 +118,19 @@ enum InspectEventKind {
         attempts: Vec<InspectAttempt>,
         stream_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        stream_text: Option<String>,
+        stream_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stream_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stream_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        stream_redaction_reason: Option<String>,
+        stream_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        stream_original_hash: Option<String>,
+        stream_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stream_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        stream_redacted_at: Option<String>,
+        stream_redacted_at: Option<SharedText>,
     },
     /// Tool call payload.
     ToolCall {
@@ -120,47 +139,47 @@ enum InspectEventKind {
         output_hash: String,
         side_effects_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        input_text: Option<String>,
+        input_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         input_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         input_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        input_redaction_reason: Option<String>,
+        input_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        input_original_hash: Option<String>,
+        input_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         input_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        input_redacted_at: Option<String>,
+        input_redacted_at: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        output_text: Option<String>,
+        output_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        output_redaction_reason: Option<String>,
+        output_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        output_original_hash: Option<String>,
+        output_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        output_redacted_at: Option<String>,
+        output_redacted_at: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        side_effects_text: Option<String>,
+        side_effects_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         side_effects_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         side_effects_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        side_effects_redaction_reason: Option<String>,
+        side_effects_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        side_effects_original_hash: Option<String>,
+        side_effects_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         side_effects_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        side_effects_redacted_at: Option<String>,
+        side_effects_redacted_at: Option<SharedText>,
     },
     /// Retrieval call payload.
     RetrievalCall {
@@ -168,33 +187,33 @@ enum InspectEventKind {
         query_hash: String,
         results_hash: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        query_text: Option<String>,
+        query_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         query_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         query_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        query_redaction_reason: Option<String>,
+        query_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        query_original_hash: Option<String>,
+        query_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         query_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        query_redacted_at: Option<String>,
+        query_redacted_at: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        results_text: Option<String>,
+        results_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         results_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         results_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        results_redaction_reason: Option<String>,
+        results_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        results_original_hash: Option<String>,
+        results_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         results_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        results_redacted_at: Option<String>,
+        results_redacted_at: Option<SharedText>,
     },
     /// Permission gate payload.
     PermissionGate {
@@ -202,75 +221,75 @@ enum InspectEventKind {
         decision: String,
         context_hash: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        context_text: Option<String>,
+        context_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         context_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         context_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        context_redaction_reason: Option<String>,
+        context_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        context_original_hash: Option<String>,
+        context_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         context_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        context_redacted_at: Option<String>,
+        context_redacted_at: Option<SharedText>,
     },
     /// Assistant turn payload.
     AssistantTurn {
         message_hash: String,
         tool_calls_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        message_text: Option<String>,
+        message_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        message_redaction_reason: Option<String>,
+        message_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        message_original_hash: Option<String>,
+        message_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        message_redacted_at: Option<String>,
+        message_redacted_at: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        tool_calls_text: Option<String>,
+        tool_calls_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_calls_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_calls_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        tool_calls_redaction_reason: Option<String>,
+        tool_calls_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        tool_calls_original_hash: Option<String>,
+        tool_calls_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_calls_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        tool_calls_redacted_at: Option<String>,
+        tool_calls_redacted_at: Option<SharedText>,
     },
     /// Session end payload.
     SessionEnd {
         summary_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        summary_text: Option<String>,
+        summary_text: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary_redacted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        summary_redaction_reason: Option<String>,
+        summary_redaction_reason: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        summary_original_hash: Option<String>,
+        summary_original_hash: Option<SharedText>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary_original_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        summary_redacted_at: Option<String>,
+        summary_redacted_at: Option<SharedText>,
     },
 }
 
 /// Provider attempt details for JSON inspect output.
-#[derive(Debug, Serialize, serde::Deserialize)]
+#[derive(Debug, Serialize)]
 struct InspectAttempt {
     /// 1-indexed attempt number.
     attempt_number: u32,
@@ -285,55 +304,55 @@ struct InspectAttempt {
     /// Response payload hash when present.
     response_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    response_text: Option<String>,
+    response_text: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_redacted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    response_redaction_reason: Option<String>,
+    response_redaction_reason: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    response_original_hash: Option<String>,
+    response_original_hash: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_original_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    response_redacted_at: Option<String>,
+    response_redacted_at: Option<SharedText>,
     /// Stream transcript hash when present.
     stream_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stream_text: Option<String>,
+    stream_text: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_redacted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stream_redaction_reason: Option<String>,
+    stream_redaction_reason: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stream_original_hash: Option<String>,
+    stream_original_hash: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_original_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stream_redacted_at: Option<String>,
+    stream_redacted_at: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_text: Option<String>,
+    request_text: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_redacted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_redaction_reason: Option<String>,
+    request_redaction_reason: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_original_hash: Option<String>,
+    request_original_hash: Option<SharedText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_original_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_redacted_at: Option<String>,
+    request_redacted_at: Option<SharedText>,
     /// Human-readable error message when present.
     error_message: Option<String>,
 }
 
 /// JSON shape emitted when inspect cannot read the session/journal.
-#[derive(Debug, Serialize, serde::Deserialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct InspectError {
     /// CLI crate version that produced this error.
     pub(crate) akmon_version: String,
@@ -369,14 +388,14 @@ pub(crate) enum ResolvedContentClass {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ResolvedContent {
-    pub(crate) text: Option<String>,
-    pub(crate) size: Option<u64>,
-    pub(crate) redacted: Option<bool>,
-    pub(crate) redaction_reason: Option<String>,
-    pub(crate) original_hash: Option<String>,
-    pub(crate) original_size: Option<u64>,
-    pub(crate) redacted_at: Option<String>,
+struct ResolvedContent {
+    text: Option<SharedText>,
+    size: Option<u64>,
+    redacted: Option<bool>,
+    redaction_reason: Option<SharedText>,
+    original_hash: Option<SharedText>,
+    original_size: Option<u64>,
+    redacted_at: Option<SharedText>,
 }
 
 pub(crate) fn resolve_object<S: ObjectStore>(
@@ -398,9 +417,7 @@ fn classify_content(bytes: &[u8]) -> ContentClass {
 }
 
 pub(crate) fn classify_resolved(bytes: &[u8]) -> ResolvedContentClass {
-    if is_sentinel(bytes)
-        && let Ok(Some(marker)) = try_parse_sentinel(bytes)
-    {
+    if let SentinelStatus::Redacted(marker) = sentinel_status(bytes) {
         return ResolvedContentClass::Sentinel(marker, bytes.len());
     }
     match classify_content(bytes) {
@@ -410,20 +427,35 @@ pub(crate) fn classify_resolved(bytes: &[u8]) -> ResolvedContentClass {
     }
 }
 
-fn resolved_content<S: ObjectStore>(
-    store: &S,
-    hash: &akmon_journal::Hash,
+/// The contents that one event refers to. An event can name the same object many times, so each
+/// object is read and kept only once.
+struct Contents<'a, S> {
+    store: &'a S,
     resolve: bool,
-) -> ResolvedContent {
-    if !resolve {
-        return ResolvedContent::default();
+    seen: RefCell<HashMap<akmon_journal::Hash, ResolvedContent>>,
+}
+
+impl<S: ObjectStore> Contents<'_, S> {
+    fn get(&self, hash: &akmon_journal::Hash) -> ResolvedContent {
+        if !self.resolve {
+            return ResolvedContent::default();
+        }
+        self.seen
+            .borrow_mut()
+            .entry(hash.clone())
+            .or_insert_with(|| {
+                resolve_object(self.store, hash)
+                    .map(|bytes| resolved_content(&bytes))
+                    .unwrap_or_default()
+            })
+            .clone()
     }
-    let Some(bytes) = resolve_object(store, hash) else {
-        return ResolvedContent::default();
-    };
-    match classify_resolved(&bytes) {
+}
+
+fn resolved_content(bytes: &[u8]) -> ResolvedContent {
+    match classify_resolved(bytes) {
         ResolvedContentClass::Text(text, size) => ResolvedContent {
-            text: Some(text),
+            text: Some(text.into()),
             size: Some(u64::try_from(size).unwrap_or(u64::MAX)),
             ..ResolvedContent::default()
         },
@@ -441,26 +473,25 @@ fn resolved_content<S: ObjectStore>(
             text: None,
             size: Some(u64::try_from(size).unwrap_or(u64::MAX)),
             redacted: Some(true),
-            redaction_reason: Some(marker.reason),
-            original_hash: Some(marker.original_hash),
+            redaction_reason: Some(marker.reason.into()),
+            original_hash: Some(marker.original_hash.into()),
             original_size: Some(marker.original_size),
-            redacted_at: Some(marker.redacted_at),
+            redacted_at: Some(marker.redacted_at.into()),
         },
     }
 }
 
 fn inspect_event_kind<S: ObjectStore>(
     kind: &akmon_journal::EventKind,
-    store: &S,
-    resolve: bool,
+    contents: &Contents<'_, S>,
 ) -> InspectEventKind {
     match kind {
         akmon_journal::EventKind::SessionStart {
             cwd_hash,
             config_hash,
         } => {
-            let cwd = resolved_content(store, cwd_hash, resolve);
-            let config = resolved_content(store, config_hash, resolve);
+            let cwd = contents.get(cwd_hash);
+            let config = contents.get(config_hash);
             InspectEventKind::SessionStart {
                 cwd_hash: cwd_hash.to_hex(),
                 config_hash: config_hash.to_hex(),
@@ -481,7 +512,7 @@ fn inspect_event_kind<S: ObjectStore>(
             }
         }
         akmon_journal::EventKind::UserTurn { prompt_hash } => {
-            let prompt = resolved_content(store, prompt_hash, resolve);
+            let prompt = contents.get(prompt_hash);
             InspectEventKind::UserTurn {
                 prompt_hash: prompt_hash.to_hex(),
                 prompt_text: prompt.text,
@@ -500,23 +531,23 @@ fn inspect_event_kind<S: ObjectStore>(
         } => {
             let stream_resolved = stream_hash
                 .as_ref()
-                .map(|h| resolved_content(store, h, resolve))
+                .map(|h| contents.get(h))
                 .unwrap_or_default();
             InspectEventKind::ProviderCall {
                 provider_id: provider_id.clone(),
                 attempts: attempts
                     .iter()
                     .map(|attempt| {
-                        let request = resolved_content(store, &attempt.request_hash, resolve);
+                        let request = contents.get(&attempt.request_hash);
                         let response = attempt
                             .response_hash
                             .as_ref()
-                            .map(|h| resolved_content(store, h, resolve))
+                            .map(|h| contents.get(h))
                             .unwrap_or_default();
                         let stream = attempt
                             .stream_hash
                             .as_ref()
-                            .map(|h| resolved_content(store, h, resolve))
+                            .map(|h| contents.get(h))
                             .unwrap_or_default();
                         InspectAttempt {
                             attempt_number: attempt.attempt_number,
@@ -579,11 +610,11 @@ fn inspect_event_kind<S: ObjectStore>(
             output_hash,
             side_effects_hash,
         } => {
-            let input = resolved_content(store, input_hash, resolve);
-            let output = resolved_content(store, output_hash, resolve);
+            let input = contents.get(input_hash);
+            let output = contents.get(output_hash);
             let side_effects = side_effects_hash
                 .as_ref()
-                .map(|h| resolved_content(store, h, resolve))
+                .map(|h| contents.get(h))
                 .unwrap_or_default();
             InspectEventKind::ToolCall {
                 tool_id: tool_id.clone(),
@@ -618,8 +649,8 @@ fn inspect_event_kind<S: ObjectStore>(
             query_hash,
             results_hash,
         } => {
-            let query = resolved_content(store, query_hash, resolve);
-            let results = resolved_content(store, results_hash, resolve);
+            let query = contents.get(query_hash);
+            let results = contents.get(results_hash);
             InspectEventKind::RetrievalCall {
                 index_id: index_id.clone(),
                 query_hash: query_hash.to_hex(),
@@ -645,7 +676,7 @@ fn inspect_event_kind<S: ObjectStore>(
             decision,
             context_hash,
         } => {
-            let context = resolved_content(store, context_hash, resolve);
+            let context = contents.get(context_hash);
             InspectEventKind::PermissionGate {
                 policy_id: policy_id.clone(),
                 decision: decision.clone(),
@@ -663,10 +694,10 @@ fn inspect_event_kind<S: ObjectStore>(
             message_hash,
             tool_calls_hash,
         } => {
-            let message = resolved_content(store, message_hash, resolve);
+            let message = contents.get(message_hash);
             let tool_calls = tool_calls_hash
                 .as_ref()
-                .map(|h| resolved_content(store, h, resolve))
+                .map(|h| contents.get(h))
                 .unwrap_or_default();
             InspectEventKind::AssistantTurn {
                 message_hash: message_hash.to_hex(),
@@ -690,7 +721,7 @@ fn inspect_event_kind<S: ObjectStore>(
         akmon_journal::EventKind::SessionEnd { summary_hash } => {
             let summary = summary_hash
                 .as_ref()
-                .map(|h| resolved_content(store, h, resolve))
+                .map(|h| contents.get(h))
                 .unwrap_or_default();
             InspectEventKind::SessionEnd {
                 summary_hash: summary_hash.as_ref().map(akmon_journal::Hash::to_hex),
@@ -706,37 +737,57 @@ fn inspect_event_kind<S: ObjectStore>(
     }
 }
 
-pub(crate) fn inspect_report_v1<S: ObjectStore>(
+/// Builds each event only when it is written, so that a long session does not fill the memory.
+struct InspectEvents<'a, S> {
+    store: &'a S,
+    resolve: bool,
+    history: &'a [(akmon_journal::Hash, akmon_journal::Event)],
+}
+
+impl<S: ObjectStore> Serialize for InspectEvents<'_, S> {
+    fn serialize<T: Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+        serializer.collect_seq(self.history.iter().map(|(hash, event)| {
+            let contents = Contents {
+                store: self.store,
+                resolve: self.resolve,
+                seen: RefCell::default(),
+            };
+            InspectEvent {
+                sequence: event.sequence,
+                event_hash: hash.to_hex(),
+                parent_hashes: event
+                    .parents
+                    .iter()
+                    .map(akmon_journal::Hash::to_hex)
+                    .collect(),
+                emitted_at: format_iso_utc(
+                    event.emitted_at.unix_timestamp(),
+                    event.emitted_at.nanosecond(),
+                ),
+                kind: inspect_event_kind(&event.kind, &contents),
+            }
+        }))
+    }
+}
+
+pub(crate) fn inspect_report_v1<'a, S: ObjectStore>(
     session_id: uuid::Uuid,
     journal_path: &Path,
-    store: &S,
+    store: &'a S,
     resolve: bool,
-    history: &[(akmon_journal::Hash, akmon_journal::Event)],
-) -> InspectReportV1 {
+    history: &'a [(akmon_journal::Hash, akmon_journal::Event)],
+) -> InspectReportV1<impl Serialize + use<'a, S>> {
     let journal_path =
         dunce::canonicalize(journal_path).unwrap_or_else(|_| journal_path.to_path_buf());
-    let events = history
-        .iter()
-        .map(|(hash, event)| InspectEvent {
-            sequence: event.sequence,
-            event_hash: hash.to_hex(),
-            parent_hashes: event
-                .parents
-                .iter()
-                .map(akmon_journal::Hash::to_hex)
-                .collect(),
-            emitted_at: format_iso_utc(
-                event.emitted_at.unix_timestamp(),
-                event.emitted_at.nanosecond(),
-            ),
-            kind: inspect_event_kind(&event.kind, store, resolve),
-        })
-        .collect();
     InspectReportV1 {
         akmon_version: env!("CARGO_PKG_VERSION").to_owned(),
         agef_version: akmon_journal::AGEF_SPEC_VERSION.to_owned(),
         session_id: session_id.to_string(),
         journal_path: journal_path.display().to_string(),
-        events,
+        events: InspectEvents {
+            store,
+            resolve,
+            history,
+        },
     }
 }

@@ -51,9 +51,11 @@ pub fn render_header_bar(
     cwd: &Path,
     model_name: &str,
     provider: &str,
+    policy_active: bool,
 ) {
     let inner_w = area.width as usize;
-    let left = format!("▓▓ AKMON v{version}");
+    let policy = if policy_active { " · POLICY" } else { "" };
+    let left = format!("▓▓ AKMON v{version}{policy}");
     let right = format!("{model_name}  │  {provider}");
     let line = three_column_line(&left, &cwd_shortened(cwd), &right, inner_w);
     f.render_widget(Paragraph::new(line).style(Style::default().bg(BG)), area);

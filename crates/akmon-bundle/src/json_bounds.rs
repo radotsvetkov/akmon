@@ -39,6 +39,37 @@ pub(crate) fn refuse_reserved_key(json: &[u8]) -> Result<(), serde_json::Error> 
 /// Any JSON value without [`RESERVED_KEY`]; keeps nothing.
 struct NoReservedKey;
 
+/// Most commas, colons and opening brackets outside the strings of a manifest, which is at least its
+/// number of JSON values. A parsed value needs up to a few hundred bytes of memory, so a few
+/// megabytes of tiny ones would need gigabytes. A real manifest has some dozens.
+const MAX_MANIFEST_SEPARATORS: usize = 50_000;
+
+/// Refuses a manifest that could not be parsed safely: one with a reserved key at any depth, or
+/// with more than [`MAX_MANIFEST_SEPARATORS`]. Needs no memory for the values itself.
+pub(crate) fn check_manifest(json: &[u8]) -> Result<(), serde_json::Error> {
+    if count_separators(json) > MAX_MANIFEST_SEPARATORS {
+        return Err(serde_json::Error::custom(format!(
+            "too many JSON values (more than {MAX_MANIFEST_SEPARATORS})"
+        )));
+    }
+    refuse_reserved_key(json)
+}
+
+/// Every JSON value but the first follows one of the bytes counted here.
+fn count_separators(json: &[u8]) -> usize {
+    let (mut count, mut in_string, mut escaped) = (0, false, false);
+    for &byte in json {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b',' | b':' | b'[' if !in_string => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
 impl<'de> Deserialize<'de> for NoReservedKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(Self)
@@ -143,6 +174,21 @@ fn escape(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manifest_with_too_many_values_is_refused_before_it_is_parsed() {
+        let list = |n: usize, item: &str| format!("{{\"x\":[{}]}}", vec![item; n].join(","));
+        // Separators inside strings are no values, also after an escaped quote.
+        assert!(
+            check_manifest(list(1, &format!("\"\\\"{}\"", "[,:".repeat(90_000))).as_bytes())
+                .is_ok()
+        );
+        assert!(check_manifest(list(9_000, "{\"a\":1}").as_bytes()).is_ok());
+        for item in ["0", "[]", "{}", "\"\"", "{\"\":0}"] {
+            let err = check_manifest(list(60_000, item).as_bytes()).expect_err(item);
+            assert!(err.to_string().contains("too many JSON values"), "{err}");
+        }
+    }
 
     #[test]
     fn t_reserved_key_is_refused_at_any_position() {

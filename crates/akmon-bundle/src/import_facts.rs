@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -257,17 +257,18 @@ pub(crate) struct ParsedOtelConfig {
 }
 
 /// A JSON array of which only the first `N` well-formed elements are kept; the rest are counted.
+/// After `N` malformed elements no more are parsed, because each failed attempt costs time.
 struct BoundedList<T, const N: usize> {
     items: Vec<T>,
     total: u64,
     malformed: bool,
 }
 
-impl<'de, T: DeserializeOwned, const N: usize> Deserialize<'de> for BoundedList<T, N> {
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for BoundedList<T, N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ListVisitor<T, const N: usize>(PhantomData<T>);
 
-        impl<'de, T: DeserializeOwned, const N: usize> Visitor<'de> for ListVisitor<T, N> {
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for ListVisitor<T, N> {
             type Value = BoundedList<T, N>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -275,6 +276,7 @@ impl<'de, T: DeserializeOwned, const N: usize> Deserialize<'de> for BoundedList<
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut failed = 0;
                 let mut list = BoundedList {
                     items: Vec::new(),
                     total: 0,
@@ -282,10 +284,13 @@ impl<'de, T: DeserializeOwned, const N: usize> Deserialize<'de> for BoundedList<
                 };
                 while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                     list.total = list.total.saturating_add(1);
-                    if list.items.len() < N {
+                    if list.items.len() < N && failed < N {
                         match serde_json::from_str(raw.get()) {
                             Ok(item) => list.items.push(item),
-                            Err(_) => list.malformed = true,
+                            Err(_) => {
+                                list.malformed = true;
+                                failed += 1;
+                            }
                         }
                     }
                 }
@@ -299,6 +304,7 @@ impl<'de, T: DeserializeOwned, const N: usize> Deserialize<'de> for BoundedList<
 
 #[derive(Deserialize)]
 struct WireSkipped {
+    #[serde(deserialize_with = "short_string")]
     operation: String,
     spans: u64,
     #[serde(default)]
@@ -309,26 +315,29 @@ struct WireSkipped {
 #[derive(Deserialize)]
 struct WireTiming {
     sequence: u64,
+    #[serde(deserialize_with = "short_string")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "short_string")]
     span_id: String,
+    #[serde(deserialize_with = "short_string")]
     started_at: String,
+    #[serde(deserialize_with = "short_string")]
     ended_at: String,
 }
 
 /// One `calls[]` element: its fixed fields plus whatever metadata the importer added.
-struct WireCall {
+struct WireCall<'a> {
     timing: WireTiming,
-    metadata: Vec<(String, Box<RawValue>)>,
+    metadata: Vec<(String, &'a RawValue)>,
     metadata_keys: u64,
 }
 
-impl<'de> Deserialize<'de> for WireCall {
+impl<'de> Deserialize<'de> for WireCall<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct MetadataVisitor;
 
         impl<'de> Visitor<'de> for MetadataVisitor {
-            type Value = (Vec<(String, Box<RawValue>)>, u64);
+            type Value = (Vec<(String, &'de RawValue)>, u64);
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an object")
@@ -343,7 +352,7 @@ impl<'de> Deserialize<'de> for WireCall {
                     }
                     total = total.saturating_add(1);
                     if kept.len() < MAX_METADATA_KEYS {
-                        kept.push((key, value.to_owned()));
+                        kept.push((key, value));
                     }
                 }
                 Ok((kept, total))
@@ -368,8 +377,46 @@ const TIMING_FIELDS: [&str; 5] = ["sequence", "kind", "span_id", "started_at", "
 
 #[derive(Deserialize)]
 struct WireWindow {
+    #[serde(deserialize_with = "short_string")]
     start: String,
+    #[serde(deserialize_with = "short_string")]
     end: String,
+}
+
+/// Longest JSON text of a string field. Akmon writes a few dozen bytes.
+const MAX_STRING_FIELD_BYTES: usize = 64 * 1024;
+
+/// Reads a string without copying one that is longer than [`MAX_STRING_FIELD_BYTES`].
+fn short_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = <&'de RawValue>::deserialize(deserializer)?.get();
+    if raw.len() > MAX_STRING_FIELD_BYTES {
+        return Err(serde::de::Error::custom("string is too long"));
+    }
+    serde_json::from_str(raw).map_err(serde::de::Error::custom)
+}
+
+/// Whether an object key anywhere in `json` is longer than [`MAX_STRING_FIELD_BYTES`]. Decoding
+/// a key copies it, even when the field is then ignored.
+fn has_huge_key(json: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(start) = json[at..].iter().position(|b| *b == b'"') {
+        let text = at + start + 1;
+        let mut end = text;
+        while let Some(byte) = json.get(end) {
+            match byte {
+                b'"' => break,
+                b'\\' => end += 2,
+                _ => end += 1,
+            }
+        }
+        at = (end + 1).min(json.len());
+        if end - text > MAX_STRING_FIELD_BYTES
+            && json[at..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Type-checks one field, recording its name when it is present but malformed.
@@ -378,7 +425,12 @@ fn field<'a, T: Deserialize<'a>>(
     name: &'static str,
     ignored: &mut Vec<&'static str>,
 ) -> Option<T> {
-    let parsed = serde_json::from_str(raw?.get()).ok();
+    let raw = raw?.get();
+    // Decoding a string with an escape copies it, so a huge one is refused first.
+    let huge_string = raw.starts_with('"') && raw.len() > MAX_STRING_FIELD_BYTES;
+    let parsed = (!huge_string)
+        .then(|| serde_json::from_str(raw).ok())
+        .flatten();
     if parsed.is_none() {
         ignored.push(name);
     }
@@ -392,7 +444,7 @@ fn parse_window(start: &str, end: &str) -> Option<(OffsetDateTime, OffsetDateTim
     (start <= end).then_some((start, end))
 }
 
-fn recorded_call(wire: WireCall, budget: &mut JsonBudget) -> Option<RecordedCall> {
+fn recorded_call(wire: WireCall<'_>, budget: &mut JsonBudget) -> Option<RecordedCall> {
     let timing = wire.timing;
     if !matches!(timing.kind.as_str(), "provider_call" | "tool_call") {
         return None;
@@ -408,7 +460,7 @@ fn recorded_call(wire: WireCall, budget: &mut JsonBudget) -> Option<RecordedCall
         metadata: wire
             .metadata
             .into_iter()
-            .map(|(key, raw)| (sanitize_bounded(&key, MAX_TEXT_CHARS), budget.admit(&raw)))
+            .map(|(key, raw)| (sanitize_bounded(&key, MAX_TEXT_CHARS), budget.admit(raw)))
             .collect(),
         metadata_keys_omitted: wire.metadata_keys - kept,
     })
@@ -421,8 +473,7 @@ fn free_form_records(
     budget: &mut JsonBudget,
     ignored: &mut Vec<&'static str>,
 ) -> (Vec<Value>, u64) {
-    let Some(list) =
-        field::<BoundedList<Box<RawValue>, MAX_STRUCTURAL_RECORDS>>(raw, name, ignored)
+    let Some(list) = field::<BoundedList<&RawValue, MAX_STRUCTURAL_RECORDS>>(raw, name, ignored)
     else {
         return (Vec::new(), 0);
     };
@@ -435,6 +486,9 @@ fn free_form_records(
 /// A config object that repeats one of the recognized keys is ambiguous and is not recognized.
 pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    if has_huge_key(bytes) {
         return None;
     }
     let raw: RawConfig<'_> = serde_json::from_slice(bytes).ok()?;
@@ -469,12 +523,9 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
     let structural_spans_omitted = count(raw.structural_spans_omitted, "structural_spans_omitted");
 
     // Only counted: the values are content, and a report does not repeat content.
-    let content_variants_total = field::<BoundedList<Box<RawValue>, 0>>(
-        raw.content_variants,
-        "content_variants",
-        &mut ignored,
-    )
-    .map_or(0, |list| list.total);
+    let content_variants_total =
+        field::<BoundedList<&RawValue, 0>>(raw.content_variants, "content_variants", &mut ignored)
+            .map_or(0, |list| list.total);
 
     let dropped = field::<DroppedCounts>(raw.dropped, "dropped", &mut ignored).unwrap_or_default();
 
@@ -499,7 +550,7 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
     });
 
     let recorded =
-        field::<BoundedList<WireCall, MAX_RECORDED_CALLS>>(raw.calls, "calls", &mut ignored);
+        field::<BoundedList<WireCall<'_>, MAX_RECORDED_CALLS>>(raw.calls, "calls", &mut ignored);
     let calls_total = recorded.as_ref().map_or(0, |list| list.total);
     let mut calls = Vec::new();
     let mut budget = JsonBudget::default();
@@ -571,6 +622,29 @@ pub(crate) fn parse_otel_config(bytes: &[u8]) -> Option<ParsedOtelConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decoding would copy the string or key, which can fill most of the archive.
+    #[test]
+    fn huge_strings_and_keys_are_not_decoded() {
+        let huge = "k".repeat(MAX_STRING_FIELD_BYTES + 1);
+        let parse = |rest: &str| {
+            parse_otel_config(format!("{{\"akmon_otel_config\":true,{rest}}}").as_bytes())
+        };
+        assert!(parse(&format!("\"{huge}\" : 1")).is_none());
+        assert!(parse(&format!("\"calls\":[{{\"\\\"{huge}\":1}}]")).is_none());
+        // Long values, such as recorded content, are fine.
+        assert!(parse(&format!("\"content_variants\":[\"{huge}\"],\"x\":1")).is_some());
+        let skipped = |name: &str| {
+            parse(&format!(
+                "\"skipped_operations\":[{{\"operation\":\"{name}\",\"spans\":1}}]"
+            ))
+            .expect("config")
+            .facts
+            .skipped_operations
+            .len()
+        };
+        assert_eq!((skipped("a"), skipped(&huge)), (1, 0));
+    }
     use serde_json::json;
 
     fn parse(value: &serde_json::Value) -> ParsedOtelConfig {

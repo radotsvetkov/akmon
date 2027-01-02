@@ -12,6 +12,17 @@ async fn prompts(
     calls: &[(&str, serde_json::Value)],
     answer: &InteractivePolicyReply,
 ) -> (Vec<Prompt>, Vec<PathBuf>) {
+    let policy = PolicyEngine::new(PolicyEngineMode::Interactive);
+    prompts_under(policy, root, tools, calls, answer).await
+}
+
+async fn prompts_under(
+    policy: PolicyEngine,
+    root: &std::path::Path,
+    tools: Vec<Box<dyn Tool>>,
+    calls: &[(&str, serde_json::Value)],
+    answer: &InteractivePolicyReply,
+) -> (Vec<Prompt>, Vec<PathBuf>) {
     let done = |stop_reason, tool_calls| {
         vec![Ok(StreamEvent::Done {
             stop_reason,
@@ -33,7 +44,7 @@ async fn prompts(
     script.push(done(StopReason::EndTurn, vec![]));
     let mut session = AgentSession::new(
         default_test_agent_config(),
-        Arc::new(PolicyEngine::new(PolicyEngineMode::Interactive)),
+        Arc::new(policy),
         Arc::new(SeqProvider::new(script)),
         tools,
         test_sandbox(root),
@@ -216,4 +227,28 @@ async fn replacing_a_file_that_cannot_be_shown_does_not_look_like_a_new_file() {
     assert!(previews[1].starts_with("This path could not be read"));
     assert!(previews[2].starts_with("---") && previews[2].contains("-old"));
     assert!(previews[3].starts_with("---") && previews[3].contains("+new"));
+}
+
+/// A file in a cloned project may forbid things, but it may not answer for the user.
+#[tokio::test]
+async fn rules_that_the_user_did_not_choose_deny_but_still_ask() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let write = |path: &str| ("write_file", json!({"path": path, "content": "x"}));
+    let calls = [write("a.txt"), write("b.txt"), write("secret/c.txt")];
+    let rules = json!({"filesystem": {"write": {"allow": ["**"], "deny": ["secret/**"]}}});
+    let policy: akmon_core::PolicyConfig = serde_json::from_value(rules).expect("policy");
+    let yes = InteractivePolicyReply::allow_once();
+    let all_writes = InteractivePolicyReply {
+        allow_all_writes_session: true,
+        ..yes.clone()
+    };
+    for (answer, asked) in [(yes, 2), (all_writes, 1)] {
+        let engine = PolicyEngine::asking(policy.clone(), akmon_core::AutoApproval::default());
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(akmon_tools::WriteFileTool::new())];
+        let (shown, _) = prompts_under(engine, tmp.path(), tools, &calls, &answer).await;
+        assert_eq!(shown.len(), asked);
+        assert!(tmp.path().join("b.txt").exists());
+        assert!(!tmp.path().join("secret/c.txt").exists());
+        std::fs::remove_file(tmp.path().join("b.txt")).expect("reset");
+    }
 }

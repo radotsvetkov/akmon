@@ -221,7 +221,6 @@ pub fn save_session_snapshot(
             )
         })?,
     };
-    fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.json", config.session_id));
     let messages = transcript_messages(app);
     let doc = PersistedSession {
@@ -236,7 +235,7 @@ pub fn save_session_snapshot(
     };
     let json = serde_json::to_string_pretty(&doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("session json: {e}")))?;
-    fs::write(&path, json)?;
+    akmon_config::write_user_file(&path, json.as_bytes())?;
     Ok(path)
 }
 
@@ -376,8 +375,8 @@ mod tests {
             ollama_url: "http://x".into(),
             shell_allow: Vec::new(),
             web_fetch: false,
-            yes_web: false,
-            auto_yes: false,
+            policy: akmon_core::PolicyEngine::new(akmon_core::PolicyEngineMode::Interactive),
+            policy_notice: None,
             mcp_servers: Vec::new(),
             audit_log_path: Path::new("/a").to_path_buf(),
             akmon_md: None,
@@ -412,8 +411,8 @@ mod tests {
             ollama_url: "http://x".into(),
             shell_allow: Vec::new(),
             web_fetch: false,
-            yes_web: false,
-            auto_yes: false,
+            policy: akmon_core::PolicyEngine::new(akmon_core::PolicyEngineMode::Interactive),
+            policy_notice: None,
             mcp_servers: Vec::new(),
             audit_log_path: Path::new("/a").to_path_buf(),
             akmon_md: None,

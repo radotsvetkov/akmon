@@ -1,6 +1,6 @@
 # akmon bundle timestamp
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 Adds an RFC 3161 trusted timestamp to a bundle. A time-stamping authority (TSA) signs a hash together with its own clock reading, so a verifier who trusts that TSA can check that the signature, or the session head, existed no later than that time.
 
@@ -64,7 +64,7 @@ To seal and timestamp in one step, use [`akmon seal --tsa-url`](./seal.md).
 ```json
 {
   "tool": "akmon",
-  "akmon_version": "3.1.1",
+  "akmon_version": "3.1.2",
   "bundle_path": "/work/audit.akmon",
   "session_id": "c94d9d46-7553-48f8-a524-5b1d883a21e5",
   "target": "signature",

@@ -1,6 +1,6 @@
 # akmon redact
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 ## Who this is for
 
@@ -86,6 +86,8 @@ agef-verify sanitized.akmon --verify-key signer.pub --require-signature
 The derivative is a new record with a new head. Signatures, operator attestations and timestamps of the original do not carry over.
 
 ## What cannot be redacted
+
+A `--reason` longer than 16 KiB is refused (`reason_too_long`, exit `2`).
 
 The session's **config object** is refused (`config_object_protected`, exit `2`). It says how the session was captured, and without it a verifier could not tell a full recording from an empty one. For imported traces it can also hold sensitive data: differing copies of messages (`content_variants`), stack traces (`calls[].exceptions`) and links. If you need those gone, clean the trace and import it again.
 

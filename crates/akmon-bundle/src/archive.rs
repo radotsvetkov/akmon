@@ -9,7 +9,7 @@ use crate::tar_header::check_header;
 use crate::unknown_fields::{UnknownManifestFields, unknown_manifest_fields};
 use akmon_journal::{AGEF_SPEC_VERSION, Event, Hash, HashAlgorithm};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Cursor, Read, Write};
 use std::ops::Range;
 use std::rc::Rc;
@@ -95,6 +95,39 @@ pub struct WriteBundleOptions {
 impl Default for WriteBundleOptions {
     fn default() -> Self {
         Self { zstd_level: 19 }
+    }
+}
+
+/// Bytes that are freed while they are read, so that `events.bin` and the events decoded from it are
+/// not in memory at the same time. The events cannot be decoded right away, because the manifest,
+/// which names the hash algorithm, may come later in the archive.
+struct Chunks(VecDeque<Cursor<Vec<u8>>>);
+
+impl Chunks {
+    const SIZE: u64 = 1 << 20;
+
+    fn read(reader: &mut impl Read) -> std::io::Result<Self> {
+        let mut chunks = VecDeque::new();
+        loop {
+            let mut chunk = Vec::new();
+            if reader.by_ref().take(Self::SIZE).read_to_end(&mut chunk)? == 0 {
+                return Ok(Self(chunks));
+            }
+            chunks.push_back(Cursor::new(chunk));
+        }
+    }
+}
+
+impl Read for Chunks {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some(chunk) = self.0.front_mut() {
+            let count = chunk.read(buf)?;
+            if count > 0 || buf.is_empty() {
+                return Ok(count);
+            }
+            self.0.pop_front();
+        }
+        Ok(0)
     }
 }
 
@@ -258,7 +291,7 @@ pub fn read_bundle_with_limits<R: Read>(
     let mut archive = tar::Archive::new(reader);
 
     let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut events_bytes: Option<Vec<u8>> = None;
+    let mut events_bytes: Option<Chunks> = None;
     let mut objects_raw: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen_object_names: HashSet<String> = HashSet::new();
 
@@ -308,7 +341,21 @@ pub fn read_bundle_with_limits<R: Read>(
         if strict {
             check_header(entry.header().as_bytes())?;
         }
+        if path_str == "events.bin" {
+            let chunks = Chunks::read(&mut entry)
+                .map_err(|err| archive_read_error(err, max_decoded_bytes, "tar entry payload"))?;
+            if events_bytes.replace(chunks).is_some() {
+                return Err(BundleError::InvalidArchive(
+                    "duplicate events.bin entry".to_owned(),
+                ));
+            }
+            continue;
+        }
         let mut bytes = Vec::new();
+        // Growing step by step could need twice the size. The declared size is only a hint.
+        if let Ok(size) = usize::try_from(entry.size().min(max_decoded_bytes)) {
+            let _ = bytes.try_reserve_exact(size);
+        }
         entry
             .read_to_end(&mut bytes)
             .map_err(|err| archive_read_error(err, max_decoded_bytes, "tar entry payload"))?;
@@ -318,13 +365,6 @@ pub fn read_bundle_with_limits<R: Read>(
                 if manifest_bytes.replace(bytes).is_some() {
                     return Err(BundleError::InvalidArchive(
                         "duplicate manifest.json entry".to_owned(),
-                    ));
-                }
-            }
-            ("events.bin", _) => {
-                if events_bytes.replace(bytes).is_some() {
-                    return Err(BundleError::InvalidArchive(
-                        "duplicate events.bin entry".to_owned(),
                     ));
                 }
             }
@@ -372,7 +412,7 @@ pub fn read_bundle_with_limits<R: Read>(
 
     let mut events = Vec::new();
     let mut er = EventsReader::with_hash_algorithm_and_max_frame_len(
-        Cursor::new(events_bytes),
+        events_bytes,
         algorithm,
         options.max_event_frame_len,
     );
@@ -452,6 +492,12 @@ fn append_bytes<W: Write>(
 /// Decodes a raw tar entry name. Names are matched byte for byte and never normalized: a name that
 /// another reader could resolve differently (a backslash, bytes that are not UTF-8) is refused.
 fn entry_path(raw: &[u8]) -> Result<String, BundleError> {
+    // The longest name in a bundle has 72 bytes. A GNU long name could fill the whole archive.
+    if raw.len() > 4096 {
+        return Err(BundleError::InvalidArchive(
+            "entry name is too long".to_owned(),
+        ));
+    }
     let shown = || quote_untrusted(&String::from_utf8_lossy(raw), MAX_SHOWN_CHARS);
     match std::str::from_utf8(raw) {
         Ok(path) if !path.contains('\\') => Ok(path.to_owned()),

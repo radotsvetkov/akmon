@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 use crate::agent_setup::{
     build_tool_registry, exit_early_config_error, exit_resume_session_error,
     load_user_global_config, merged_cli_model, merged_mcp_server_configs, planner_model_for_tui,
-    register_mcp_tools, resolve_audit_log_path, resolve_llm, resolve_resumed_session,
-    sandbox_for_cli, seed_project_dot_akmon_if_applicable,
+    policy_without_rules, register_mcp_tools, resolve_audit_log_path, resolve_cli_policy,
+    resolve_llm, resolve_resumed_session, sandbox_for_cli, seed_project_dot_akmon_if_applicable,
 };
 use crate::cli_args::{Cli, OutputFormat};
 use crate::project_root::load_akmon_md;
@@ -31,7 +31,7 @@ use crate::run_report::{
     RunTotals, UnattendedDenial, build_run_report, exit_code_for_agent_error, print_run_report,
     write_evidence_artifact,
 };
-use crate::{approval_prompt, policy_cmd, session_transcript};
+use crate::{approval_prompt, session_transcript};
 
 /// Everything the sessions of one headless invocation share.
 struct HeadlessContext<'a> {
@@ -402,7 +402,11 @@ pub(crate) async fn run_headless(
     };
 
     let global = load_user_global_config();
-    let policy_mode = headless_policy_mode(cli, project_root, cwd, &global);
+    let policy = match resolve_cli_policy(cli, project_root, cwd, &global) {
+        Ok(Some(resolved)) => PolicyEngine::new(PolicyEngineMode::Configured(resolved.effective)),
+        Ok(None) => policy_without_rules(cli),
+        Err(e) => exit_early_config_error(cli, e, 2),
+    };
     let spec = SessionSpec {
         config: AgentConfig {
             session_id,
@@ -425,7 +429,7 @@ pub(crate) async fn run_headless(
         project_root,
         has_git_root,
         akmon_md,
-        policy: Arc::new(PolicyEngine::new(policy_mode)),
+        policy: Arc::new(policy),
         sandbox: sandbox_for_cli(project_root.to_path_buf(), has_git_root, &cli.add_dirs),
         no_approver: no_approver_reason(cli.output, std::io::stdin().is_terminal()),
         audit_log_path: resolve_audit_log_path(project_root, session_id, cli.audit_log.clone()),
@@ -443,46 +447,6 @@ pub(crate) async fn run_headless(
     let finished = ctx.run_session(spec).await;
     let result = finished.session.result_text().to_string();
     ctx.finish(finished, None, result)
-}
-
-/// Policy for a headless run: configured profiles and packs first, then `--yes`, then ask.
-fn headless_policy_mode(
-    cli: &Cli,
-    project_root: &Path,
-    cwd: &Path,
-    global: &AkmonGlobalConfig,
-) -> PolicyEngineMode {
-    let resolved_policy = policy_cmd::resolve_effective_policy(
-        project_root,
-        global,
-        &policy_cmd::PolicyResolutionOptions {
-            profile: cli.policy_profile.map(Into::into),
-            pack_paths: cli.policy_pack.clone(),
-            override_path: cli.policy_override.clone(),
-        }
-        .with_cli_paths_relative_to(cwd),
-    );
-    match resolved_policy {
-        Ok(Some(resolved)) => PolicyEngineMode::Configured(resolved.effective),
-        Ok(None) => {
-            if cli.yes {
-                if cli.web_fetch && cli.yes_web {
-                    PolicyEngineMode::AutoApproveReadsAndFetch {
-                        confirm_writes: true,
-                    }
-                } else {
-                    PolicyEngineMode::AutoApproveReads {
-                        confirm_writes: true,
-                    }
-                }
-            } else {
-                PolicyEngineMode::Interactive
-            }
-        }
-        Err(e) => {
-            exit_early_config_error(cli, format!("failed to resolve effective policy: {e}"), 2);
-        }
-    }
 }
 
 /// Why a headless run cannot ask for approval, or `None` when it can prompt on the terminal.

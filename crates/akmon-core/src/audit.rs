@@ -54,6 +54,9 @@ pub struct InteractivePolicyReply {
     pub denial_reason: Option<String>,
 }
 
+/// The recorded reason when the user answered an approval prompt with no.
+pub const USER_DENIED_REASON: &str = "user denied (interactive)";
+
 impl InteractivePolicyReply {
     /// Allow this action once (default for stdin / CLI).
     pub fn allow_once() -> Self {

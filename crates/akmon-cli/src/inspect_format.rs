@@ -1,5 +1,7 @@
 //! Human-readable rendering of journal events, hashes, timestamps and resolved content.
 
+use akmon_bundle::{SentinelStatus, sentinel_status};
+
 use crate::bundle_cmd::{content_line, shown};
 use crate::cli_args::BinaryMode;
 use crate::display::{
@@ -88,8 +90,12 @@ fn format_resolved_human(
         ],
         ResolvedContentClass::Empty => vec!["  | <empty>".to_owned()],
         ResolvedContentClass::Binary(size) => {
+            let what = match sentinel_status(&bytes) {
+                SentinelStatus::Malformed(_) => "malformed redaction sentinel",
+                _ => "binary",
+            };
             let mut out = vec![format!(
-                "  | <binary, {size} bytes, hash: {}>",
+                "  | <{what}, {size} bytes, hash: {}>",
                 format_hash_full(hash)
             )];
             match binary {

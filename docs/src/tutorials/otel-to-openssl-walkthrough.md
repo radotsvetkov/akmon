@@ -1,6 +1,6 @@
 # Walkthrough: a metadata-only OTEL trace to an OpenSSL proof
 
-Documented for Akmon `3.1.1`.
+Documented for Akmon `3.1.2`.
 
 This is the step-by-step version of what [`akmon seal`](../reference/seal.md) does in one command, run against a checked-in fixture so you can see every intermediate result. The one-command equivalent is:
 
@@ -64,7 +64,7 @@ The JSON report (abridged) records the capture level, how many content slots hel
 
 ```json
 {
-  "akmon_version": "3.1.1",
+  "akmon_version": "3.1.2",
   "session_id": "8b994320-e80e-4651-9896-3b1fc3d622b5",
   "capture_level": "structural",
   "content_slots_real": 0,
